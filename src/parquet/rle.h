@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <array>
+#include <cstdint>
+#include <span>
+
+namespace quixote::detail::parquet_scan {
+// Parquet hybrid RLE, with non-owning input retained by the column's page lease.
+class RleDecoder {
+ public:
+  void Reset(std::span<const uint8_t> data, unsigned width);
+  void Read(std::span<uint32_t> out);
+  void Read(std::span<int16_t> out);
+ private:
+  void NextRun();
+  template<class T> void Decode(std::span<T> out);
+  std::span<const uint8_t> input_;
+  const uint8_t* packed_ = nullptr;
+  std::array<uint32_t, 8> tail_{};
+  uint32_t remaining_ = 0, repeated_ = 0;
+  unsigned width_ = 0, tail_begin_ = 0, tail_end_ = 0;
+};
+}  // namespace quixote::detail::parquet_scan

@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "internal.h"
+#include <cerrno>
+#include <limits>
+#include <unordered_set>
+
+namespace quixote::detail::interop {
+void Check(int code, const ArrowError& error) {
+  if (code == 0) return;
+  if (code == ENOMEM) throw std::bad_alloc();
+  throw EngineError(ErrorCode::Invalid, error.message[0] ? error.message : "invalid Arrow C data");
+}
+namespace {
+ArrowSchemaView View(const ArrowSchema* schema) {
+  if (!schema || !schema->release || !schema->format || schema->n_children < 0 ||
+      (schema->n_children && !schema->children)) {
+    throw EngineError(ErrorCode::Invalid, "invalid or released Arrow schema");
+  }
+  if (schema->dictionary) throw EngineError(ErrorCode::NotImplemented, "dictionary arrays are unsupported");
+  for (int64_t i = 0; i < schema->n_children; ++i) {
+    if (!schema->children[i] || !schema->children[i]->release) {
+      throw EngineError(ErrorCode::Invalid, "missing or released child schema");
+    }
+  }
+  ArrowSchemaView view{}; ArrowError error{};
+  Check(ArrowSchemaViewInit(&view, schema, &error), error);
+  if (view.extension_name.data || view.extension_metadata.data) {
+    throw EngineError(ErrorCode::NotImplemented, "extension arrays are unsupported");
+  }
+  return view;
+}
+Metadata ReadMetadata(const char* data) {
+  ArrowMetadataReader reader{}; ArrowError error{};
+  Check(ArrowMetadataReaderInit(&reader, data), error);
+  if (reader.remaining_keys < 0) throw EngineError(ErrorCode::Invalid, "negative metadata entry count");
+  Metadata result;
+  while (reader.remaining_keys) {
+    ArrowStringView key{}, value{};
+    Check(ArrowMetadataReaderRead(&reader, &key, &value), error);
+    if (key.size_bytes < 0 || value.size_bytes < 0) {
+      throw EngineError(ErrorCode::Invalid, "negative metadata length");
+    }
+    result.emplace_back(std::string(key.data, key.size_bytes), std::string(value.data, value.size_bytes));
+  }
+  return result;
+}
+Field ReadField(const ArrowSchema* schema, bool primitive) {
+  auto view = View(schema);
+  Type type;
+  switch (view.type) {
+    case NANOARROW_TYPE_INT64: type = Type::Int64; break;
+    case NANOARROW_TYPE_BOOL: type = Type::Boolean; break;
+    case NANOARROW_TYPE_DATE32: type = Type::Date32; break;
+    case NANOARROW_TYPE_DECIMAL128:
+      if (view.decimal_scale < 0 || view.decimal_scale > view.decimal_precision)
+        throw EngineError(ErrorCode::NotImplemented, "unsupported decimal scale");
+      type = Type::Decimal128(view.decimal_precision, view.decimal_scale); break;
+    default: throw EngineError(ErrorCode::NotImplemented, "only flat int64, boolean, date32 and decimal128 columns are supported");
+  }
+  return {schema->name && schema->name[0] ? schema->name : (primitive ? "value" : ""), type,
+          bool(schema->flags & ARROW_FLAG_NULLABLE), ReadMetadata(schema->metadata)};
+}
+void WriteMetadata(const Metadata& metadata, ArrowSchema* out) {
+  if (metadata.empty()) return;
+  struct MetadataBuffer {
+    ArrowBuffer data;
+    MetadataBuffer() { ArrowBufferInit(&data); }
+    ~MetadataBuffer() { ArrowBufferReset(&data); }
+  } buffer;
+  ArrowError error{};
+  Check(ArrowMetadataBuilderInit(&buffer.data, nullptr), error);
+  for (const auto& [key, value] : metadata) {
+    if (key == "ARROW:extension:name" || key == "ARROW:extension:metadata") {
+      throw EngineError(ErrorCode::NotImplemented, "extension metadata is unsupported");
+    }
+    if (key.size() > INT32_MAX || value.size() > INT32_MAX) {
+      throw EngineError(ErrorCode::Invalid, "metadata entry exceeds the C Data length limit");
+    }
+    Check(ArrowMetadataBuilderAppend(&buffer.data,
+      {key.data(), static_cast<int64_t>(key.size())},
+      {value.data(), static_cast<int64_t>(value.size())}), error);
+  }
+  Check(ArrowSchemaSetMetadata(out, reinterpret_cast<const char*>(buffer.data.data)), error);
+}
+}  // namespace
+
+Schema ReadSchema(const ArrowSchema* schema) {
+  auto view = View(schema);
+  Schema result;
+  if (view.type == NANOARROW_TYPE_STRUCT) {
+    result.metadata = ReadMetadata(schema->metadata);
+    for (int64_t i = 0; i < schema->n_children; ++i) result.fields.push_back(ReadField(schema->children[i], false));
+  } else {
+    result.fields.push_back(ReadField(schema, true));
+  }
+  std::unordered_set<std::string> names;
+  for (const auto& field : result.fields) {
+    if (!names.insert(field.name).second) throw EngineError(ErrorCode::Invalid, "duplicate column name");
+  }
+  return result;
+}
+void WriteSchema(const Schema& schema, ArrowSchema* out) {
+  Owned<ArrowSchema> result;
+  ArrowSchemaInit(&result.value); ArrowError error{};
+  Check(ArrowSchemaSetTypeStruct(&result.value, schema.fields.size()), error);
+  result.value.flags = 0;
+  WriteMetadata(schema.metadata, &result.value);
+  for (std::size_t i = 0; i < schema.fields.size(); ++i) {
+    const auto& field = schema.fields[i];
+    auto* child = result.value.children[i];
+    if (field.name.find('\0') != std::string::npos) {
+      throw EngineError(ErrorCode::Invalid, "C Data column names cannot contain NUL");
+    }
+    switch (field.type.id()) {
+      case TypeId::Int64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT64), error); break;
+      case TypeId::Boolean: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BOOL), error); break;
+      case TypeId::Date32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DATE32), error); break;
+      case TypeId::Decimal128:
+        Check(ArrowSchemaSetTypeDecimal(child, NANOARROW_TYPE_DECIMAL128,
+                                       field.type.precision(), field.type.scale()), error); break;
+      default: throw EngineError(ErrorCode::NotImplemented, "unsupported output column type");
+    }
+    Check(ArrowSchemaSetName(child, field.name.c_str()), error);
+    child->flags = field.nullable ? ARROW_FLAG_NULLABLE : 0;
+    WriteMetadata(field.metadata, child);
+  }
+  result.MoveTo(out);
+}
+}  // namespace quixote::detail::interop

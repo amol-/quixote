@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "runtime.h"
+#include "quixote/query.h"
+
+namespace quixote::detail {
+struct OutputState;
+// Exclusively owned preparation contexts and one ordered I/O context. Consume the
+// pipeline slot without exporting its buffers; all sink payloads stay in Q.
+class QuerySink {
+ public:
+  virtual ~QuerySink() = default;
+  virtual InvokeResult Prepare(QueryState&, OutputState&, std::size_t index) = 0;
+  virtual InvokeResult Write(QueryState&, std::size_t context) = 0;
+  virtual void RequestCancel() noexcept = 0;
+};
+using SinkFactory = std::function<std::shared_ptr<QuerySink>(const Schema&, std::shared_ptr<QueryBudget>, std::size_t preparations)>;
+
+class SinkExecution {
+ public:
+  ~SinkExecution();
+  SinkExecution(SinkExecution&&) noexcept;
+  SinkExecution& operator=(SinkExecution&&) noexcept;
+  bool WaitFor(std::chrono::milliseconds);
+  void Finish();
+  void Close();
+ private:
+  friend struct QueryAccess;
+  explicit SinkExecution(std::unique_ptr<StreamData>);
+  std::unique_ptr<StreamData> data_;
+};
+}  // namespace quixote::detail

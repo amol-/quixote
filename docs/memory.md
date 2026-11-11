@@ -1,0 +1,71 @@
+# Allocation and ownership
+
+Each admitted execution owns a `QueryBudget`. Its reservation contributes
+to `active_reserved_bytes` until the runtime drains and closes that execution.
+Allocation owners retain a separate budget state and ledger, with no worker,
+Session or Runtime handle. Keeping output alive does not keep a reservation alive.
+The runtime admission queue and notifications are described in `runtime.md`.
+
+Aligned data buffers and PMR allocations must fit the budget. Allocating growth
+temporarily charges both the old and new storage until the old storage is freed.
+Budget failure throws `EngineError(ResourceLimit)` before calling the upstream
+allocator. A physical allocation failure propagates `std::bad_alloc` and rolls
+back the provisional charge. Allocators run outside the ledger mutex.
+
+`MutableBuffer` is move-only. Consuming `Freeze()` relinquishes the writable owner
+and creates immutable shared views; previously obtained writable pointers must
+no longer be used. Use `Buffer::Copy` when output still aliases mutable scratch.
+`Buffer::Slice` retains the whole backing allocation, not just the visible range.
+
+At handoff, `Export()` atomically moves an allocation from working usage to held
+usage once. Multiple slices, repeated exports and concurrent exports cannot count
+the allocation twice. The full retained capacity remains charged until the last
+owner is released. No check against a runtime limit occurs here: already admitted
+queries must keep progressing while the caller retains earlier output.
+
+Batch column descriptors use a separate `BudgetResource` and PMR vector. Export
+seals that resource and transfers its live storage as well as the payloads. It
+rejects further allocation and export during an in-flight allocation. The Batch
+owns its resource longer than its vector; general PMR users must likewise keep
+the resource alive until their containers are destroyed. Scratch and exported
+descriptors must never share the same resource.
+
+`MemoryStats` reports distinct categories:
+
+- `active_reserved_bytes`: capacity reserved for active executions.
+- `working_live_bytes`: requested payload and PMR storage bytes still charged
+  to those executions, including undelivered batches.
+- `held_bytes`: full engine allocation bytes handed to consumers.
+- `imported_logical_bytes`: declared imported buffer lengths, counted once per
+  imported owner across its slices. Separate imports can describe overlapping
+  external storage; this metric makes no claim about its physical capacity.
+- `metadata_logical_bytes`: retained budget-state, allocator, allocation-owner
+  and batch object sizes, plus copied schema descriptors and text lengths. This
+  is logical bookkeeping size, not allocator capacity or RSS. Shared-pointer
+  control blocks, allocator rounding, the ledger itself and caller-owned input
+  Table/Schema containers are outside these counters. A caller-created Table is
+  immutable input metadata. The collecting sink uses a separate budgeted PMR
+  descriptor vector and hands its resource to the Table; that vector and its
+  payloads transfer to held usage together.
+
+The runtime also reports logical scheduler metadata; `runtime.md` defines its
+exclusions. Held-storage release uses a weak admission observer, called only
+after unlocking the ledger. It does not retain the runtime through output owners.
+
+The working budget covers execution data and containers; it is not a process
+memory cap. The source plan/schema and an external producer can allocate outside
+it. Batch schemas are copied so mutating a caller's schema cannot alter a batch.
+Fields support only int64 and bit-packed boolean values and optional validity.
+Internal construction checks buffer extents, offsets and non-nullable fields;
+it cannot validate arbitrary foreign pointers. See [Arrow interchange](interchange.md)
+for the C Data lifetime and validation contract. C adapter descriptors, cached
+stream-schema copies and nanoarrow validation/schema allocation overhead are
+currently outside the runtime counters; imported payload lengths are reported.
+They are also outside Q, as are caller-owned plans and foreign producer state.
+
+The Python lifecycle qualification retains 8 MiB through list, PyArrow read_all
+and Polars with one caller/CPU worker, Q=2 MiB and R=4 MiB. Collect on that input
+fails at Q. Aliased columns and staggered slices keep one payload charge until
+the last consumer releases it. H-blocked requests fail with Q/H/R immediately;
+a release on another thread permits caller-controlled retry. A queued source
+rejected at output handoff remains unconsumed and can be retried.

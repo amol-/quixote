@@ -1,0 +1,829 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <atomic>
+#include <array>
+#include <future>
+#include <iostream>
+#include <latch>
+#include <optional>
+#include <thread>
+#include <vector>
+
+#include "check.h"
+#include "runtime_factory.h"
+#include "controlled_source.h"
+#include "runtime.h"
+#include "quixote/error.h"
+#ifdef QUIXOTE_TEST_TBB
+#include <oneapi/tbb/global_control.h>
+#endif
+
+using namespace quixote;
+using namespace quixote::detail;
+constexpr uint64_t MiB = 1024 * 1024;
+using namespace std::chrono_literals;
+
+bool Failed(const std::shared_ptr<QueryState>& query, ErrorCode code) {
+  try { query->Wait(); }
+  catch (const EngineError& error) { return error.code() == code; }
+  return false;
+}
+
+void InitialGrantSafety() {
+  auto runtime = MakeTestRuntime({1, 1, 64 * 1024});
+  Session session(runtime, 32 * 1024);
+  auto binding = RuntimeAccess::Bind(session);
+  for (bool above_budget : {false, true}) {
+    bool entered = false;
+    auto query = RuntimeAccess::Start(binding, [&, above_budget](QueryState& state, std::size_t) {
+      entered = true;
+      BudgetResource resource(state.budget());
+      std::pmr::vector<std::byte> data(&resource);
+      data.resize(above_budget ? 64 * 1024 : 8 * 1024);
+      return InvokeResult::Finished;
+    }, {}, {}, 1, 4 * 1024);
+    CHECK(Failed(query, above_budget ? ErrorCode::ResourceLimit : ErrorCode::Internal) && entered);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+  bool ran = false;
+  auto too_large = RuntimeAccess::Start(binding, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  }, 128 * 1024, {}, 1, 4 * 1024);
+  CHECK(Failed(too_large, ErrorCode::ResourceLimit) && !ran);
+
+  Buffer held;
+  auto owner = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    held = MutableBuffer::Allocate(state.budget(), 24 * 1024).Freeze();
+    state.Export(held);
+    return InvokeResult::Finished;
+  });
+  owner->Wait();
+  auto blocked = RuntimeAccess::Start(binding, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  }, 48 * 1024, {}, 1, 4 * 1024);
+  CHECK(Failed(blocked, ErrorCode::ResourceLimit) && !ran);
+  held = {};
+  auto retry = RuntimeAccess::Start(binding, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  }, 48 * 1024, {}, 1, 4 * 1024);
+  retry->Wait();
+  CHECK(ran && runtime->stats().held_bytes == 0);
+}
+
+void HeldResultsAndRetry() {
+  auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
+  Session session(runtime, 384 * MiB);
+  Buffer output;
+  auto first = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+    auto data = MutableBuffer::Allocate(query.budget(), 256 * MiB);
+    data.data()[0] = std::byte{73};
+    output = std::move(data).Freeze();
+    query.Export(output);
+    return InvokeResult::Finished;
+  });
+  first->Wait();
+  CHECK(runtime->stats().held_bytes == 256 * MiB);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  bool ran = false;
+  auto blocked = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  });
+  CHECK(blocked->WaitFor(0ms));
+  CHECK(Failed(blocked, ErrorCode::ResourceLimit) && !ran);
+  CHECK(output.data()[0] == std::byte{73});
+  std::thread consumer([owned = std::move(output)]() mutable { owned = {}; });
+  consumer.join();
+  auto retry = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  });
+  retry->Wait();
+  CHECK(ran && runtime->stats().held_bytes == 0);
+}
+
+void OldestFittingAdmission() {
+  auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
+  Session session(runtime, 384 * MiB);
+  std::latch active(1);
+  auto long_query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    active.count_down();
+    return InvokeResult::Waiting;
+  });
+  active.wait();
+  std::vector<int> order;
+  auto large = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    order.push_back(2);
+    return InvokeResult::Finished;
+  }, 256 * MiB);
+  auto small = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    order.push_back(1);
+    return InvokeResult::Finished;
+  }, 64 * MiB);
+  small->Wait();
+  CHECK(!large->WaitFor(0ms));
+  CHECK(order == std::vector<int>{1});
+  long_query->Cancel();
+  CHECK(Failed(long_query, ErrorCode::Cancelled));
+  large->Wait();
+  CHECK(order == (std::vector<int>{1, 2}));
+}
+
+void QueuedAdmissionSurvivesFailuresAndCancellation() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, MiB);
+  std::latch entered(1);
+  auto blocker = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    entered.count_down();
+    return InvokeResult::Waiting;
+  });
+  entered.wait();
+  std::vector<int> order;
+  std::atomic<int> cancelled{0}, rejected{0};
+  std::vector<std::shared_ptr<QueryState>> queued;
+  for (int i = 0; i < 5; ++i) {
+    queued.push_back(RuntimeAccess::Start(session, [&, i](QueryState&, std::size_t) {
+      order.push_back(i);
+      return InvokeResult::Finished;
+    }, MiB / 4, [&] { ++cancelled; }));
+  }
+  auto invalid = RuntimeAccess::Start(session, [](QueryState&, std::size_t) -> InvokeResult {
+    throw std::runtime_error("infeasible query executed");
+  }, 2 * MiB, [&] { ++rejected; });
+  CHECK(Failed(invalid, ErrorCode::ResourceLimit));
+  for (int i : {0, 2, 4}) { queued[i]->Cancel(); queued[i]->Cancel(); }
+  invalid->Cancel();
+  blocker->Cancel();
+  CHECK(Failed(blocker, ErrorCode::Cancelled));
+  for (int i = 0; i < 5; ++i) {
+    if (i % 2 == 0) CHECK(Failed(queued[i], ErrorCode::Cancelled));
+    else queued[i]->Wait();
+  }
+  CHECK(order == (std::vector<int>{1, 3}));
+  CHECK(cancelled == 3 && rejected == 1);
+  auto retry = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+    return InvokeResult::Finished;
+  });
+  retry->Wait();
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
+void CancellationHookAllowsUnrelatedCompletion() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session first(runtime, 4096), other(runtime, 4096);
+  std::latch started(1);
+  ControlledCall hook;
+  auto waiting = RuntimeAccess::Start(first, [&](QueryState&, std::size_t) {
+    started.count_down();
+    return InvokeResult::Waiting;
+  }, {}, [&] { hook(); });
+  started.wait();
+  std::jthread cancel([&] { waiting->Cancel(); });
+  hook.entered.wait();
+  std::packaged_task<void()> finish([&] {
+    auto query = RuntimeAccess::Start(other, [](QueryState&, std::size_t) {
+      return InvokeResult::Finished;
+    });
+    query->Wait();
+  });
+  auto done = finish.get_future();
+  std::jthread caller(std::move(finish));
+  const bool progressed = done.wait_for(1s) == std::future_status::ready;
+  hook.release.count_down();
+  cancel.join(); caller.join();
+  done.get();
+  CHECK(progressed && Failed(waiting, ErrorCode::Cancelled));
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
+void HandoffRechecksQueuedAdmission() {
+  auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
+  Session session(runtime, 384 * MiB);
+  std::latch started(1);
+  std::atomic<bool> handoff{false};
+  Buffer output;
+  auto producer = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+    if (!handoff) {
+      output = MutableBuffer::Allocate(query.budget(), 320 * MiB).Freeze();
+      started.count_down();
+      return InvokeResult::Waiting;
+    }
+    query.Export(output);
+    return InvokeResult::Finished;
+  });
+  started.wait();
+  bool ran = false;
+  auto queued = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  }, 256 * MiB);
+  CHECK(!queued->WaitFor(0ms));
+  handoff = true;
+  producer->Wake();
+  producer->Wait();
+  CHECK(Failed(queued, ErrorCode::ResourceLimit) && !ran);
+  CHECK(runtime->stats().held_bytes == 320 * MiB);
+  output = {};
+}
+
+void HeldReleaseWakesAdmission() {
+  auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
+  Session session(runtime, 256 * MiB);
+  Buffer held;
+  auto producer = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+    held = MutableBuffer::Allocate(query.budget(), 128 * MiB).Freeze();
+    query.Export(held);
+    return InvokeResult::Finished;
+  });
+  producer->Wait();
+  std::latch entered(1);
+  auto active = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    entered.count_down();
+    return InvokeResult::Waiting;
+  });
+  entered.wait();
+  bool ran = false;
+  auto queued = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  });
+  CHECK(!queued->WaitFor(0ms));
+  std::thread consumer([owned = std::move(held)]() mutable { owned = {}; });
+  consumer.join();
+  queued->Wait();
+  CHECK(ran && !active->WaitFor(0ms));
+  active->Cancel();
+  CHECK(Failed(active, ErrorCode::Cancelled));
+}
+
+void WakeBeforeSuspensionAndRotation() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, 4096);
+  ControlledCall first_call;
+  int invocations = 0;
+  auto waiting = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    if (++invocations == 1) {
+      first_call();
+      return InvokeResult::Waiting;
+    }
+    return InvokeResult::Finished;
+  });
+  first_call.entered.wait();
+  waiting->Wake();
+  waiting->Wake();
+  first_call.release.count_down();
+  waiting->Wait();
+  CHECK(invocations == 2);
+
+  ControlledCall first_quantum;
+  int a = 0, b = 0;
+  std::vector<int> order;
+  auto left = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    if (a == 0) first_quantum();
+    order.push_back(1);
+    return ++a == 3 ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  first_quantum.entered.wait();
+  auto right = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    order.push_back(2);
+    return ++b == 3 ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  first_quantum.release.count_down();
+  left->Wait();
+  right->Wait();
+  CHECK(order == (std::vector<int>{1, 2, 1, 2, 1, 2}));
+}
+
+void BlockedIOAndFirstFailure() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, 4096);
+  ControlledCall io;
+  std::atomic<int> invocations{0}, cancellations{0};
+  auto blocked = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+    ++invocations;
+    query.StartIO(index, [&] { io(); });
+    return InvokeResult::Waiting;
+  }, {}, [&] { ++cancellations; });
+  io.entered.wait();
+  bool short_ran = false;
+  auto short_query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    short_ran = true;
+    return InvokeResult::Finished;
+  });
+  short_query->Wait();
+  CHECK(short_ran);
+  try { throw EngineError(ErrorCode::IO, "first failure"); }
+  catch (...) { blocked->Fail(std::current_exception()); }
+  blocked->Cancel();
+  try { throw EngineError(ErrorCode::Internal, "later failure"); }
+  catch (...) { blocked->Fail(std::current_exception()); }
+  const bool completed_early = blocked->WaitFor(0ms);
+  io.release.count_down();
+  std::string message;
+  try { blocked->Wait(); }
+  catch (const EngineError& error) { message = error.what(); }
+  CHECK(!completed_early && message == "first failure");
+  CHECK(invocations == 1 && cancellations == 1);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+void PendingIOCancellationAndSessionClose() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session first(runtime, 4096), second(runtime, 4096);
+  ControlledCall io;
+  int invocations = 0;
+  auto busy = RuntimeAccess::Start(first, [&](QueryState& query, std::size_t index) {
+    if (++invocations == 1) {
+      query.StartIO(index, [&] { io(); });
+      return InvokeResult::Waiting;
+    }
+    return InvokeResult::Finished;
+  });
+  io.entered.wait();
+  std::latch pending(1);
+  bool pending_ran = false;
+  auto cancelled = RuntimeAccess::Start(second, [&](QueryState& query, std::size_t index) {
+    query.StartIO(index, [&] { pending_ran = true; });
+    pending.count_down();
+    return InvokeResult::Waiting;
+  });
+  pending.wait();
+  second.Close();
+  CHECK(Failed(cancelled, ErrorCode::Cancelled));
+  CHECK(!busy->WaitFor(0ms));
+  io.release.count_down();
+  busy->Wait();
+  CHECK(!pending_ran && invocations == 2);
+  runtime->Close();
+  bool rejected = false;
+  try { RuntimeAccess::Start(first, [](QueryState&, std::size_t) { return InvokeResult::Finished; }); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+  CHECK(rejected);
+}
+
+void ContextFailureAndRuntimeDestruction() {
+  auto runtime = MakeTestRuntime({2, 1, MiB});
+  Session session(runtime, 4096);
+  int invocations = 0;
+  auto failed = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) -> InvokeResult {
+    ++invocations;
+    throw EngineError(ErrorCode::Type, "invalid kernel input");
+  });
+  CHECK(Failed(failed, ErrorCode::Type));
+  failed->Wake();
+  CHECK(invocations == 1);
+  // Public owners disappear while the private completed handle remains usable.
+  session.Close();
+  runtime->Close();
+  CHECK(Failed(failed, ErrorCode::Type));
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
+void AcceptedQueuedTaskStillSettles() {
+  // Two admitted slots on one worker make the successor accepted before cleanup,
+  // independently of whether the scheduler dispatches or cleans up first.
+  class QueuedExecutor final : public Executor {
+   public:
+    bool Submit(std::function<void()> task) override { return inner_->Submit(std::move(task)); }
+    std::size_t capacity() const noexcept override { return 2; }
+    std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + inner_->metadata_bytes(); }
+    bool IsWorker() const noexcept override { return inner_->IsWorker(); }
+    void Drain() override { inner_->Drain(); }
+    void Close() override { inner_->Close(); }
+   private:
+    std::unique_ptr<Executor> inner_ = MakeTestExecutor(1);
+  };
+  auto runtime = RuntimeAccess::Make({2, 1, MiB}, [](std::size_t) -> std::unique_ptr<Executor> {
+    return std::make_unique<QueuedExecutor>();
+  });
+  Session session(runtime, 4096);
+  ControlledCall body, cleanup;
+  // Cleanup of a prior task holds the worker after its successor is accepted.
+  // Reentering Cancel also proves captured host objects die outside admission locks.
+  auto owner = std::shared_ptr<int>(new int(17), [&](int* value) {
+    session.Cancel();
+    cleanup();
+    delete value;
+  });
+  auto first = RuntimeAccess::Start(session, [owner, &body](QueryState&, std::size_t) {
+    body();
+    return InvokeResult::Finished;
+  });
+  owner.reset();
+  body.entered.wait();
+  bool ran = false;
+  auto queued = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  });
+  queued->Cancel();
+  CHECK(!queued->WaitFor(0ms));
+  body.release.count_down();
+  cleanup.entered.wait();
+  const bool completed_early = queued->WaitFor(0ms);
+  cleanup.release.count_down();
+  first->Wait();
+  CHECK(Failed(queued, ErrorCode::Cancelled));
+  CHECK(!ran);
+  CHECK(!completed_early);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+void LastPublicOwnersDrainExternally() {
+  std::shared_ptr<QueryState> query;
+  Buffer output;
+  {
+    auto runtime = MakeTestRuntime({1, 1, MiB});
+    Session session(runtime, 4096);
+    std::latch entered(1);
+    query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+      auto data = MutableBuffer::Allocate(state.budget(), 64);
+      data.data()[0] = std::byte{29};
+      output = std::move(data).Freeze();
+      state.Export(output);
+      entered.count_down();
+      return InvokeResult::Waiting;
+    });
+    entered.wait();
+    runtime.reset();  // The session is now the last public runtime owner.
+  }  // Cancel and drain while the private query and exported bytes remain alive.
+  CHECK(Failed(query, ErrorCode::Cancelled));
+  CHECK(output.data()[0] == std::byte{29});
+  query.reset();
+  CHECK(output.data()[0] == std::byte{29});
+  output = {};
+}
+
+void InvalidLimitsAndContextBudget() {
+  bool rejected = false;
+  try { MakeTestRuntime({0, 1, MiB}); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+  CHECK(rejected);
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, 4096);
+  bool ran = false;
+  auto tiny = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  }, 1);
+  CHECK(Failed(tiny, ErrorCode::ResourceLimit) && !ran);
+  CHECK(runtime->stats().working_live_bytes == 0);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  auto too_large = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    ran = true;
+    return InvokeResult::Finished;
+  }, 2 * MiB);
+  CHECK(Failed(too_large, ErrorCode::ResourceLimit) && !ran);
+}
+
+void AdmittedOutputCanExceedRuntimeLimit() {
+  auto runtime = MakeTestRuntime({1, 1, 4096});
+  Session session(runtime, 4096);
+  std::array<Buffer, 3> output;
+  std::size_t batch = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    auto data = MutableBuffer::Allocate(state.budget(), 2048);
+    data.data()[0] = std::byte{static_cast<unsigned char>(31 + batch)};
+    output[batch] = std::move(data).Freeze();
+    state.Export(output[batch]);
+    return ++batch == 3 ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  query->Wait();
+  CHECK(runtime->stats().held_bytes == 6144);
+  auto rejected = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+    return InvokeResult::Finished;
+  }, 1024);
+  CHECK(Failed(rejected, ErrorCode::ResourceLimit));
+  runtime->Close();
+  CHECK(output[0].data()[0] == std::byte{31});
+  CHECK(output[2].data()[0] == std::byte{33});
+}
+
+void IOFailureAndRuntimeClose() {
+  auto runtime = MakeTestRuntime({2, 1, MiB});
+  Session first(runtime, 4096), second(runtime, 4096);
+  int invocations = 0;
+  auto failure = RuntimeAccess::Start(first, [&](QueryState& query, std::size_t index) {
+    ++invocations;
+    query.StartIO(index, [] { throw EngineError(ErrorCode::IO, "source failed"); });
+    return InvokeResult::Waiting;
+  });
+  CHECK(Failed(failure, ErrorCode::IO) && invocations == 1);
+
+  ControlledCall io;
+  std::latch waiting(1);
+  auto blocked = RuntimeAccess::Start(first, [&](QueryState& query, std::size_t index) {
+    query.StartIO(index, [&] { io(); });
+    return InvokeResult::Waiting;
+  }, {}, [&] { io.release.count_down(); });
+  io.entered.wait();
+  auto other = RuntimeAccess::Start(second, [&](QueryState&, std::size_t) {
+    waiting.count_down();
+    return InvokeResult::Waiting;
+  });
+  waiting.wait();
+  runtime->Close();
+  CHECK(Failed(blocked, ErrorCode::Cancelled));
+  CHECK(Failed(other, ErrorCode::Cancelled));
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
+void ParallelQueriesNeverOverlapTheirOwnContext() {
+  auto runtime = MakeTestRuntime({2, 1, MiB});
+  Session session(runtime, 4096);
+  ControlledCall gates[2];
+  std::atomic<int> calls[2]{}, active[2]{};
+  std::atomic<bool> overlapped{false};
+  auto body = [&](int index, QueryState&) {
+    if (active[index].fetch_add(1) != 0) overlapped = true;
+    const auto call = calls[index].fetch_add(1);
+    if (call == 0) gates[index]();
+    --active[index];
+    return call == 0 ? InvokeResult::Waiting : InvokeResult::Finished;
+  };
+  auto first = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) { return body(0, state); });
+  auto second = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) { return body(1, state); });
+  gates[0].entered.wait();
+  gates[1].entered.wait();  // Two different queries really execute at once.
+  first->Wake();
+  first->Wake();
+  second->Wake();
+  second->Wake();
+  gates[0].release.count_down();
+  first->Wait();  // Leave one worker free while the second invocation is blocked.
+  gates[1].release.count_down();
+  second->Wait();
+  CHECK(!overlapped && calls[0] == 2 && calls[1] == 2);
+}
+
+void CompletedOutputDrainsAndPreservesFailure() {
+  auto runtime = MakeTestRuntime({1, 1, 4 * MiB});
+  Session session(runtime, MiB);
+  for (int mode = 0; mode < 4; ++mode) {
+    ControlledCall io;
+    std::atomic<int> cancelled{0};
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+      auto storage = MutableBuffer::Allocate(state.budget(), 4096);
+      storage.data()[0] = std::byte{42};
+      state.StartIO(index, [&, storage = std::move(storage).Freeze()] {
+        io();
+        CHECK(storage.data()[0] == std::byte{42});
+        if (mode & 1) throw EngineError(ErrorCode::IO, "late accepted I/O failure");
+      });
+      return InvokeResult::Waiting;
+    }, {}, [&] { ++cancelled; });
+    io.entered.wait();
+    query->FinishOutput();
+    CHECK(!query->WaitFor(0ms) && cancelled == 0);
+    CHECK(runtime->stats().active_reserved_bytes == MiB && runtime->stats().working_live_bytes > 0);
+    if (mode & 2) query->Cancel();
+    io.release.count_down();
+    if (mode) CHECK(Failed(query, mode & 2 ? ErrorCode::Cancelled : ErrorCode::IO));
+    else query->Wait();
+    CHECK(cancelled == (mode ? 1 : 0));
+    CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+  }
+}
+
+void CompetingCPUReadiness() {
+  auto runtime = MakeTestRuntime({1, 1, 8 * MiB});
+  Session session(runtime, 3 * MiB);
+  ControlledCall io;
+  auto blocked_io = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+    query.StartIO(index, [&] { io(); });
+    return InvokeResult::Waiting;
+  });
+  io.entered.wait();
+  std::array<ControlledCall, 3> checks;
+  std::vector<bool> observations;
+  auto probe = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+    for (auto& check : checks) {
+      check();
+      observations.push_back(query.ShouldYield());
+    }
+    return InvokeResult::Finished;
+  });
+  checks[0].entered.wait();
+  auto queued = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+    return InvokeResult::Finished;
+  });  // Its 3 MiB reservation cannot fit while I/O and the probe are active.
+  CHECK(!queued->WaitFor(0ms));
+  checks[0].release.count_down();
+  checks[1].entered.wait();
+  auto ready = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+    return InvokeResult::Finished;
+  }, MiB);
+  checks[1].release.count_down();
+  checks[2].entered.wait();
+  ready->Cancel();
+  CHECK(Failed(ready, ErrorCode::Cancelled));
+  checks[2].release.count_down();
+  probe->Wait();
+  CHECK(observations == (std::vector<bool>{false, true, false}));
+  queued->Wait();
+  blocked_io->Cancel();
+  io.release.count_down();
+  CHECK(Failed(blocked_io, ErrorCode::Cancelled));
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+void OwnReadyContextsDoNotCompete() {
+  auto runtime = MakeTestRuntime({1, 1, 8 * MiB});
+  Session session(runtime, MiB);
+  std::array<bool, 2> observations{true, true};
+  auto query = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+    observations[index] = query.ShouldYield();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  query->Wait();
+  CHECK(!observations[0] && !observations[1]);
+}
+
+void AssignedQueryWithReadyContextCompetes() {
+  auto runtime = MakeTestRuntime({2, 1, 8 * MiB});
+  Session session(runtime, MiB);
+  ControlledCall probe_turn, owner_turn;
+  bool observed = false;
+  auto probe = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+    probe_turn();
+    observed = query.ShouldYield();
+    return InvokeResult::Finished;
+  });
+  probe_turn.entered.wait();
+  auto owner = RuntimeAccess::Start(session, [&](QueryState&, std::size_t index) {
+    if (index == 0) owner_turn();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  owner_turn.entered.wait();
+  probe_turn.release.count_down();
+  probe->Wait();
+  owner_turn.release.count_down();
+  owner->Wait();
+  CHECK(observed);
+}
+
+#ifdef QUIXOTE_TEST_TBB
+void ExternalWorkerLimitPreservesQueryFairness() {
+  for (std::size_t parallelism : {1U, 2U}) {
+    ControlledCall first_turn;
+    std::vector<int> order;
+    unsigned calls = 0;
+    bool yielded = false;
+    auto runtime = MakeTestRuntime({5, 1, 8 * MiB});
+    oneapi::tbb::global_control limit(
+        oneapi::tbb::global_control::max_allowed_parallelism, parallelism);
+    Session session(runtime, MiB);
+    auto first = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+      if (++calls == 1) {
+        first_turn();
+      }
+      if (query.ShouldYield()) {
+        yielded = true;
+        return InvokeResult::Ready;
+      }
+      order.push_back(2);
+      return InvokeResult::Finished;
+    });
+    first_turn.entered.wait();
+    std::shared_ptr<QueryState> second;
+    try {
+      second = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+        order.push_back(1);
+        return InvokeResult::Finished;
+      });
+    } catch (...) {
+      first->Cancel();
+      first_turn.release.count_down();
+      try { first->Wait(); } catch (...) {}
+      throw;
+    }
+    first_turn.release.count_down();
+    first->Wait();
+    second->Wait();
+    runtime->Close();
+    CHECK(yielded);
+    CHECK(calls >= 2);
+    CHECK(order == (std::vector<int>{1, 2}));
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
+void ReleasedWorkerLimitAllowsIndependentProgress() {
+  oneapi::tbb::global_control outer_limit(
+      oneapi::tbb::global_control::max_allowed_parallelism, 3);
+  std::optional<oneapi::tbb::global_control> limit(std::in_place,
+      oneapi::tbb::global_control::max_allowed_parallelism, 1);
+  ControlledCall first_turn;
+  auto runtime = MakeTestRuntime({2, 1, 8 * MiB});
+  Session session(runtime, MiB);
+  auto first = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    first_turn();
+    return InvokeResult::Finished;
+  });
+  first_turn.entered.wait();
+  std::shared_ptr<QueryState> second;
+  bool waited_under_limit = false, finished_after_release = false;
+  try {
+    second = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+      return InvokeResult::Finished;
+    });
+    waited_under_limit = !second->WaitFor(0ms);
+    limit.reset();
+    first->Wake();  // Exercise a wake while the first invocation stays held.
+    finished_after_release = second->WaitFor(2s);
+  } catch (...) {
+    first->Cancel();
+    first_turn.release.count_down();
+    try { first->Wait(); } catch (...) {}
+    throw;
+  }
+  first_turn.release.count_down();
+  first->Wait();
+  second->Wait();
+  runtime->Close();
+  CHECK(waited_under_limit && finished_after_release);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
+void SubmittedOwnContextsAndCancellationDoNotStarve() {
+  oneapi::tbb::global_control limit(
+      oneapi::tbb::global_control::max_allowed_parallelism, 1);
+  ControlledCall first_turn;
+  bool child_invoked = false;
+  unsigned calls = 0;
+  auto runtime = MakeTestRuntime({5, 1, 8 * MiB});
+  Session session(runtime, MiB);
+  std::array<bool, 2> own_yielded{true, true};
+  auto own = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+    own_yielded[index] = query.ShouldYield();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  own->Wait();
+  auto first = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+    if (++calls == 1) first_turn();
+    return query.ShouldYield() ? InvokeResult::Ready : InvokeResult::Finished;
+  });
+  first_turn.entered.wait();
+  std::shared_ptr<QueryState> cancelled;
+  try {
+    cancelled = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      child_invoked = true;
+      return InvokeResult::Finished;
+    });
+    cancelled->Cancel();
+  } catch (...) {
+    first->Cancel();
+    first_turn.release.count_down();
+    try { first->Wait(); } catch (...) {}
+    throw;
+  }
+  first_turn.release.count_down();
+  const bool completed = first->WaitFor(2s);
+  if (!completed) first->Cancel();
+  const bool first_failed = Failed(first, ErrorCode::Cancelled);
+  const bool child_cancelled = Failed(cancelled, ErrorCode::Cancelled);
+  runtime->Close();
+  CHECK(completed && !first_failed);
+  CHECK(child_cancelled && !child_invoked);
+  CHECK(!own_yielded[0] && !own_yielded[1]);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+#endif
+
+int main() {
+  try {
+    InitialGrantSafety();
+#ifdef QUIXOTE_TEST_TBB
+    ExternalWorkerLimitPreservesQueryFairness();
+    ReleasedWorkerLimitAllowsIndependentProgress();
+    SubmittedOwnContextsAndCancellationDoNotStarve();
+#endif
+    CompetingCPUReadiness();
+    OwnReadyContextsDoNotCompete();
+    AssignedQueryWithReadyContextCompetes();
+    HeldResultsAndRetry();
+    OldestFittingAdmission();
+    QueuedAdmissionSurvivesFailuresAndCancellation();
+    CancellationHookAllowsUnrelatedCompletion();
+    HandoffRechecksQueuedAdmission();
+    HeldReleaseWakesAdmission();
+    WakeBeforeSuspensionAndRotation();
+    BlockedIOAndFirstFailure();
+    PendingIOCancellationAndSessionClose();
+    ContextFailureAndRuntimeDestruction();
+    AcceptedQueuedTaskStillSettles();
+    LastPublicOwnersDrainExternally();
+    InvalidLimitsAndContextBudget();
+    AdmittedOutputCanExceedRuntimeLimit();
+    IOFailureAndRuntimeClose();
+    ParallelQueriesNeverOverlapTheirOwnContext();
+    CompletedOutputDrainsAndPreservesFailure();
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

@@ -1,0 +1,75 @@
+[build-system]
+requires = ["scikit-build-core==1.1.1", "nanobind==3.1.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "quixote-engine"
+version = "0.1.0a1"
+description = "An embeddable Arrow-compatible query engine"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "nanobind==3.1.0",
+    "scikit-build-core==1.1.1",
+    "pytest==9.1.1",
+    "ty==0.0.100",
+]
+interop = ["pyarrow==26.0.0", "polars==2.0.0"]
+release = ["cibuildwheel==4.3.5", "packaging==26.3", "delocate==0.13.0; sys_platform == 'darwin'"]
+wheel-test = [{include-group = "dev"}, {include-group = "interop"}, "ninja==1.13.2"]
+docs = ["zensical==0.1.1"]
+
+[tool.scikit-build]
+minimum-version = "1.1.1"
+cmake.version = ">=3.28"
+ninja.version = ">=1.13.2"
+build-dir = "build/wheel/{wheel_tag}"
+wheel.packages = ["python/quixote"]
+install.components = ["Python"]
+# Explicit roots keep ignored research builds out of source distributions.
+sdist.inclusion-mode = "explicit"
+sdist.include = [
+  "/CMakeLists.txt", "/CMakePresets.json", "/README.md", "/LICENSE", "/NOTICE",
+  "/pyproject.toml", "/uv.lock", "/.python-version", "/cmake/**", "/include/**",
+  "/src/**", "/python/**", "/third_party/**", "/tests/**", "/examples/**",
+  "/scripts/workspace.py", "/scripts/qualify_install.py", "/scripts/build_wheels.py",
+  "/scripts/loaded_libraries.py",
+  "/scripts/macos_wheels.py",
+  "/scripts/wheel_manifest.py",
+  "/zensical.toml", "/docs/user/**",
+]
+sdist.exclude = ["/tests/tools/**", "**/__pycache__/**", "**/*.pyc"]
+
+[tool.scikit-build.cmake.define]
+QUIXOTE_BUILD_PYTHON = true
+QUIXOTE_BUILD_PARQUET = true
+BUILD_TESTING = false
+
+[[tool.scikit-build.overrides]]
+if.platform-system = "^darwin"
+inherit.cmake.define = "append"
+cmake.define.CMAKE_OSX_DEPLOYMENT_TARGET = "14.0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python", "tests/tools"]
+
+[tool.cibuildwheel]
+build = "cp3{11,12,13,14}-{manylinux_x86_64,macosx_arm64}"
+build-frontend = "uv"
+test-command = "python -I {project}/tests/wheel/run.py --wheel {wheel}"
+config-settings = { "build-dir" = "{project}/build/wheel/portable", "cmake.args" = "--fresh" }
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64"]
+manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3"
+container-engine = { name = "docker", disable-host-mount = true }
+repair-wheel-command = "auditwheel repair --plat manylinux_2_28_x86_64 -w {dest_dir} {wheel}"
+
+[tool.cibuildwheel.macos]
+archs = ["arm64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "14.0", CMAKE_BUILD_PARALLEL_LEVEL = "4" }

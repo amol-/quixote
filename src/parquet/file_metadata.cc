@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "file_metadata.h"
+#include "file.h"
+#include "quixote/error.h"
+#include "vendor/parquet/parquet_types.h"
+#include "vendor/thrift/protocol/TCompactProtocol.h"
+#include "vendor/thrift/transport/TBufferTransports.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <limits>
+#include <string_view>
+#include <unordered_map>
+
+namespace quixote::detail::parquet_scan {
+namespace {
+namespace format = parquet_format;
+namespace thrift = quixote_thrift::thrift;
+[[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
+[[noreturn]] void Unsupported(const char* message) { throw EngineError(ErrorCode::NotImplemented, message); }
+
+Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
+  const auto& logical = field.logicalType;
+  const auto& set = logical.__isset;
+  const bool flags[] = {set.STRING, set.MAP, set.LIST, set.ENUM, set.DECIMAL,
+      set.DATE, set.TIME, set.TIMESTAMP, set.INTEGER, set.UNKNOWN, set.JSON,
+      set.BSON, set.UUID, set.FLOAT16, set.VARIANT, set.GEOMETRY, set.GEOGRAPHY, set.FILE};
+  if (field.__isset.logicalType && std::count(std::begin(flags), std::end(flags), true) > 1)
+    Invalid("multiple Parquet logical type annotations");
+  const bool legacy_decimal = field.__isset.converted_type && field.converted_type == format::ConvertedType::DECIMAL;
+  const bool logical_decimal = field.__isset.logicalType && set.DECIMAL;
+  if (legacy_decimal || logical_decimal) {
+    if ((field.__isset.converted_type && !legacy_decimal) || (field.__isset.logicalType && !logical_decimal))
+      Invalid("conflicting Parquet decimal annotations");
+    if (legacy_decimal && (!field.__isset.precision || !field.__isset.scale))
+      Invalid("missing Parquet decimal precision or scale");
+    const int precision = logical_decimal ? logical.DECIMAL.precision : field.precision;
+    const int scale = logical_decimal ? logical.DECIMAL.scale : field.scale;
+    if (logical_decimal && ((field.__isset.precision && field.precision != precision) ||
+                            (field.__isset.scale && field.scale != scale)))
+      Invalid("conflicting Parquet decimal precision or scale");
+    if (precision < 1 || scale < 0 || scale > precision) Invalid("invalid Parquet decimal precision or scale");
+    if (field.type == format::Type::INT32 || field.type == format::Type::INT64) {
+      const bool narrow = field.type == format::Type::INT32;
+      if (precision > (narrow ? 9 : 18)) Invalid("Parquet decimal precision exceeds integer width");
+      encoding = {uint8_t(narrow ? 4 : 8), false};
+    } else if (field.type == format::Type::FIXED_LEN_BYTE_ARRAY) {
+      if (!field.__isset.type_length || field.type_length < 1) Invalid("invalid Parquet decimal byte width");
+      if (field.type_length > 16) Unsupported("Parquet decimal byte widths above 16 are unsupported");
+      constexpr int capacity[] = {2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38};
+      if (precision > capacity[field.type_length - 1]) Invalid("Parquet decimal precision exceeds byte width");
+      encoding = {static_cast<uint8_t>(field.type_length), true};
+    } else Unsupported("Parquet decimal requires integer or fixed-length bytes");
+    if (precision > 38) Unsupported("Parquet decimal precision above 38 is unsupported");
+    return Type::Decimal128(precision, scale);
+  }
+  if (field.type != format::Type::INT64 && field.type != format::Type::INT32)
+    Unsupported("Parquet scan supports flat signed int64, date32 and decimal columns");
+  if (field.type == format::Type::INT32) {
+    const bool date = (field.__isset.converted_type && field.converted_type == format::ConvertedType::DATE) ||
+                      (field.__isset.logicalType && set.DATE);
+    if (!date || (field.__isset.converted_type && field.converted_type != format::ConvertedType::DATE) ||
+        (field.__isset.logicalType && !set.DATE))
+      Unsupported("Parquet INT32 requires a DATE annotation");
+    encoding = {4, false};
+    return Type::Date32;
+  }
+  if ((field.__isset.converted_type && field.converted_type != format::ConvertedType::INT_64) ||
+      (field.__isset.logicalType && (!set.INTEGER || logical.INTEGER.bitWidth != 64 || !logical.INTEGER.isSigned)))
+    Unsupported("Parquet INT64 must be signed integer data");
+  encoding = {8, false};
+  return Type::Int64;
+}
+}
+
+void ColumnRange::Validate(int64_t rows, int64_t footer_start) const {
+  if (external) Unsupported("external Parquet column files are unsupported");
+  if (encrypted) Unsupported("encrypted Parquet column is unsupported");
+  if (values != rows) Invalid("Parquet column row counts disagree");
+  if (codec == Codec::Unsupported) Unsupported("Parquet scan supports uncompressed and ZSTD pages");
+  if (!supported_encoding) Unsupported("unsupported Parquet encoding");
+  if (offset < 4 || length <= 0 || offset > footer_start || length > footer_start - offset)
+    Invalid("Parquet column range exceeds data region");
+}
+
+FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns) {
+  const auto size = file.size();
+  if (size < 12) Invalid("Parquet file is too short");
+  std::array<std::byte, 4> header;
+  std::array<std::byte, 8> trailer;
+  file.Read(0, header); file.Read(size - 8, trailer);
+  if (!std::memcmp(trailer.data() + 4, "PARE", 4)) Unsupported("encrypted Parquet is unsupported");
+  if (std::memcmp(header.data(), "PAR1", 4) || std::memcmp(trailer.data() + 4, "PAR1", 4))
+    Invalid("invalid Parquet magic");
+  uint32_t length = 0;
+  for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
+  if (!length || length > size - 12) Invalid("invalid Parquet footer length");
+  FileMetadata result;
+  result.footer_start = size - 8 - length;
+  result.footer_bytes = length;
+  std::vector<std::byte> bytes(length);
+  file.Read(result.footer_start, bytes);
+  format::FileMetaData parsed;
+  try {
+    using Transport = thrift::transport::TMemoryBuffer;
+    auto input = std::make_shared<Transport>(reinterpret_cast<uint8_t*>(bytes.data()), length, Transport::OBSERVE);
+    thrift::protocol::TCompactProtocolT<Transport> protocol(input);
+    parsed.read(&protocol);
+    if (input->available_read()) Invalid("trailing bytes in Parquet metadata");
+  } catch (const thrift::TException& error) {
+    Invalid(error.what());
+  }
+  if (parsed.version != 1 && parsed.version != 2) Unsupported("unsupported Parquet metadata version");
+  if (parsed.__isset.encryption_algorithm) Unsupported("encrypted Parquet is unsupported");
+  if (parsed.schema.empty()) Invalid("missing Parquet schema");
+  const auto& root = parsed.schema.front();
+  if (root.__isset.type || !root.__isset.num_children || root.num_children < 0)
+    Invalid("invalid Parquet schema root");
+  std::unordered_map<std::string_view, std::size_t> positions;
+  for (std::size_t i = 1; i < parsed.schema.size(); ++i) {
+    const auto& field = parsed.schema[i];
+    if (!field.__isset.type || field.__isset.num_children) Unsupported("nested Parquet is unsupported");
+    if (!field.__isset.repetition_type) Invalid("missing Parquet field repetition");
+    if (field.repetition_type == format::FieldRepetitionType::REPEATED) Unsupported("nested Parquet is unsupported");
+    if (field.repetition_type != format::FieldRepetitionType::REQUIRED &&
+        field.repetition_type != format::FieldRepetitionType::OPTIONAL) Invalid("invalid Parquet field repetition");
+    if (field.type < format::Type::BOOLEAN || field.type > format::Type::FIXED_LEN_BYTE_ARRAY)
+      Invalid("invalid Parquet physical type");
+    if (!positions.emplace(field.name, i - 1).second) Invalid("duplicate Parquet field name");
+  }
+  if (static_cast<std::size_t>(root.num_children) != parsed.schema.size() - 1)
+    Invalid("Parquet schema child count disagrees");
+  std::vector<std::size_t> selected;
+  if (columns) {
+    selected.reserve(columns->size());
+    for (const auto& name : *columns) {
+      const auto found = positions.find(name);
+      if (found == positions.end()) throw EngineError(ErrorCode::Invalid, "unknown Parquet column: " + name);
+      if (std::find(selected.begin(), selected.end(), found->second) != selected.end())
+        throw EngineError(ErrorCode::Invalid, "duplicate Parquet column: " + name);
+      selected.push_back(found->second);
+    }
+  } else {
+    selected.reserve(positions.size());
+    for (std::size_t i = 0; i < positions.size(); ++i) selected.push_back(i);
+  }
+  for (auto index : selected) {
+    const auto& field = parsed.schema[index + 1];
+    ValueEncoding encoding{};
+    const auto type = ReadType(field, encoding);
+    result.encodings.push_back(encoding);
+    result.schema.fields.push_back({field.name, type,
+        field.repetition_type == format::FieldRepetitionType::OPTIONAL, {}});
+  }
+  int64_t rows = 0;
+  result.groups.reserve(parsed.row_groups.size());
+  for (const auto& group : parsed.row_groups) {
+    if (group.num_rows < 0 || group.num_rows > std::numeric_limits<int64_t>::max() - rows)
+      Invalid("invalid Parquet row count");
+    if (group.columns.size() != positions.size()) Invalid("Parquet column count disagrees with schema");
+    RowGroup out{group.num_rows, static_cast<uint64_t>(rows), {}};
+    out.columns.reserve(selected.size());
+    for (std::size_t i = 0; i < group.columns.size(); ++i) {
+      const auto& chunk = group.columns[i];
+      const bool encrypted = chunk.__isset.crypto_metadata || chunk.__isset.encrypted_column_metadata;
+      if (!chunk.__isset.meta_data && !encrypted) Invalid("missing Parquet column metadata");
+      const auto& column = chunk.meta_data;
+      const auto& field = parsed.schema[i + 1];
+      if (!encrypted && (column.type != field.type || column.path_in_schema.size() != 1 ||
+          column.path_in_schema[0] != field.name)) Invalid("Parquet column disagrees with schema");
+    }
+    for (auto index : selected) {
+      const auto& chunk = group.columns[index];
+      const bool encrypted = chunk.__isset.crypto_metadata || chunk.__isset.encrypted_column_metadata;
+      const auto& column = chunk.meta_data;
+      int64_t offset = column.data_page_offset;
+      if (column.__isset.dictionary_page_offset) offset = std::min(offset, column.dictionary_page_offset);
+      const auto codec = column.codec == format::CompressionCodec::UNCOMPRESSED ? Codec::Uncompressed :
+                         column.codec == format::CompressionCodec::ZSTD ? Codec::Zstd : Codec::Unsupported;
+      const bool supported = std::all_of(column.encodings.begin(), column.encodings.end(), [&](auto encoding) {
+        return encoding == format::Encoding::PLAIN || encoding == format::Encoding::RLE ||
+               encoding == format::Encoding::BIT_PACKED || encoding == format::Encoding::RLE_DICTIONARY ||
+               encoding == format::Encoding::PLAIN_DICTIONARY ||
+               (encoding == format::Encoding::DELTA_BINARY_PACKED &&
+                (column.type == format::Type::INT32 || column.type == format::Type::INT64));
+      });
+      out.columns.push_back({offset, column.total_compressed_size, column.num_values, codec,
+          !chunk.file_path.empty(), encrypted, supported});
+    }
+    rows += group.num_rows;
+    result.groups.push_back(std::move(out));
+  }
+  if (rows != parsed.num_rows) Invalid("Parquet row counts disagree");
+  return result;
+}
+}  // namespace quixote::detail::parquet_scan

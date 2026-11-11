@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include "expression.h"
+#include "kernels.h"
+#include "runtime.h"
+#include "scan.h"
+#include "quixote/query.h"
+
+namespace quixote::detail {
+struct OutputState;
+struct Input {
+  explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
+  explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
+  explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
+  Input(Schema value, std::shared_ptr<OutputState> previous)
+      : schema(std::move(value)), channel(std::move(previous)) {}
+  bool ClaimSource() { return !source->used_.exchange(true); }
+  Schema schema;
+  std::optional<Table> table;
+  std::shared_ptr<BatchSource> source;
+  std::shared_ptr<ScanPlan> scan;
+  std::shared_ptr<OutputState> channel;
+};
+struct OutputState {
+  void Fail() noexcept;
+  void Notify() noexcept { sink_wake = true; changed.notify_all(); }
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::optional<Batch> batch;
+  std::optional<Table> table;
+  // Fixed before execution; private sink storage is never handed to a caller.
+  bool internal_sink = false;
+  bool finished = false, failed = false;
+  std::atomic<bool> source_claimed{false};
+  std::atomic<bool> sink_wake{false};
+  std::atomic<bool> stopped{false}, limit_reached{false};
+};
+
+// One slot per context prevents later row groups from blocking the context
+// producing the next ordinal. The pipeline mutex protects all operations.
+class OrderedBatches {
+ public:
+  OrderedBatches(std::size_t capacity, std::pmr::memory_resource* resource)
+      : slots_(capacity, resource) {}
+  static uint64_t StorageBytes(std::size_t capacity, uint64_t cap) {
+    WorkingBound total(cap);
+    total.Add(capacity, sizeof(Slot));
+    return total.bytes();
+  }
+  bool available(std::size_t slot) const { return !slots_[slot].reserved; }
+  void Reserve(std::size_t slot, uint64_t ordinal, uint64_t extent) {
+    slots_[slot].reserved = true;
+    slots_[slot].ordinal = ordinal;
+    slots_[slot].extent = extent;
+    ++count_;
+  }
+  void Publish(std::size_t slot, std::optional<Batch> batch) {
+    slots_[slot].batch = std::move(batch);
+    slots_[slot].ready = true;
+  }
+  bool front_ready() const {
+    for (const auto& slot : slots_) if (slot.ready && slot.ordinal == next_) return true;
+    return false;
+  }
+  bool empty() const { return count_ == 0; }
+  bool full(std::size_t additional = 0) const { return count_ + additional >= slots_.size(); }
+  std::optional<Batch> Take() {
+    for (auto& slot : slots_) {
+      if (slot.ready && slot.ordinal == next_) {
+        auto batch = std::move(slot.batch);
+        next_ += slot.extent;
+        slot = {};
+        --count_;
+        return batch;
+      }
+    }
+    return {};
+  }
+ private:
+  struct Slot {
+    std::optional<Batch> batch;
+    uint64_t ordinal = 0, extent = 0;
+    bool reserved = false, ready = false;
+  };
+  std::pmr::vector<Slot> slots_;
+  std::size_t count_ = 0;
+  uint64_t next_ = 0;
+};
+
+struct PreparedPipeline {
+  Invocation invoke;
+  uint64_t reservation;
+  // Admit only context zero until shared initialization wakes its peers.
+  bool serial_start = false;
+};
+PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit);
+}  // namespace quixote::detail

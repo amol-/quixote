@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "query.h"
+#include "pipeline.h"
+#include "task_trace.h"
+#include "quixote/error.h"
+#include <algorithm>
+#include <limits>
+
+namespace quixote::detail {
+struct QueryData {
+  SessionBinding binding;
+  std::shared_ptr<Input> input;
+  std::shared_ptr<const BoundPlan> plan;
+};
+Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
+  auto plan = std::make_shared<BoundPlan>(BindInput(input->schema));
+  return Query(std::make_shared<QueryData>(RuntimeAccess::Bind(session), std::move(input), std::move(plan)));
+}
+
+struct StreamData {
+  ~StreamData() { try { Close(); } catch (...) {} }
+  void Close() {
+    if (closed || !query) return;
+    (void)query->WaitFor(std::chrono::milliseconds{0});  // Reject worker-thread drain.
+    closed = true;
+    if (eof) return;
+    query->Cancel();
+    try { query->Wait(); } catch (...) {}
+  }
+  std::shared_ptr<Runtime> runtime;
+  std::shared_ptr<QueryState> query;
+  std::shared_ptr<OutputState> output;
+  Schema schema;
+  bool closed = false, eof = false;
+};
+
+std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
+  auto contexts = options.max_contexts.value_or(RuntimeAccess::CpuCapacity(data.binding));
+  if (!contexts) throw EngineError(ErrorCode::Invalid, "max_contexts must be positive");
+  if (data.input->table) {
+    const auto rows = data.input->table->num_rows();
+    contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / 32768 + (rows % 32768 != 0)));
+  }
+  return contexts;
+}
+
+std::unique_ptr<StreamData> StartExecution(const QueryData& data, ExecutionOptions options, bool collect) {
+  const auto contexts = InputContexts(data, options);
+  auto execution = std::make_unique<StreamData>();
+  execution->runtime = data.binding.runtime;
+  execution->output = std::make_shared<OutputState>();
+  if (!collect) execution->schema = data.plan->schema;
+  auto output = execution->output;
+  auto cancel = [output, source = data.input->source] {
+    output->Fail();
+    if (source && output->source_claimed) source->RequestCancel();
+  };
+  auto pipeline = MakePipeline(data.input, data.plan, output, collect, contexts,
+                              RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
+  execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
+      options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start);
+  return execution;
+}
+}  // namespace quixote::detail
+
+namespace quixote {
+Query Session::FromTable(Table table) const {
+  return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(std::move(table)));
+}
+Query Session::FromSource(std::shared_ptr<BatchSource> source) const {
+  if (!source) throw EngineError(ErrorCode::Invalid, "missing batch source");
+  return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(std::move(source)));
+}
+Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
+
+Query Query::Filter(Expr predicate) const {
+  auto data = std::make_shared<detail::QueryData>(*data_);
+  data->plan = std::make_shared<detail::BoundPlan>(detail::BindFilter(*data_->plan, predicate));
+  return Query(std::move(data));
+}
+Query Query::Select(std::vector<Expr> expressions) const {
+  auto data = std::make_shared<detail::QueryData>(*data_);
+  data->plan = std::make_shared<detail::BoundPlan>(detail::BindSelect(*data_->plan, expressions));
+  return Query(std::move(data));
+}
+Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const {
+  auto data = std::make_shared<detail::QueryData>(*data_);
+  data->plan = std::make_shared<detail::BoundPlan>(detail::BindGroupBy(*data_->plan, keys, aggregates));
+  return Query(std::move(data));
+}
+Query Query::Limit(uint64_t rows) const {
+  auto data = std::make_shared<detail::QueryData>(*data_);
+  data->plan = std::make_shared<detail::BoundPlan>(detail::BindLimit(*data_->plan, rows));
+  return Query(std::move(data));
+}
+const Schema& Query::schema() const noexcept { return data_->plan->schema; }
+
+std::string Query::Explain() const {
+  std::string result = data_->input->table ? "table" : (data_->input->scan ? "scan" : "stream");
+  std::vector<const detail::BoundPlan*> stages;
+  for (auto stage = data_->plan.get(); stage; stage = stage->upstream.get()) stages.push_back(stage);
+  for (auto it = stages.rbegin(); it != stages.rend(); ++it) {
+    const auto& stage = **it;
+    if (stage.row_limit) {
+      result += " -> limit " + std::to_string(*stage.row_limit);
+      continue;
+    }
+    if (!stage.predicates.empty()) result += " -> filter";
+    result += !stage.keys.empty() ? " -> group [" :
+              (stage.aggregate ? " -> reduce [" : " -> select [");
+    for (std::size_t i = 0; i < stage.schema.fields.size(); ++i) {
+      if (i != 0) result += ", ";
+      result += stage.schema.fields[i].name;
+    }
+    result += "]";
+  }
+  return result;
+}
+
+Table Query::Collect(ExecutionOptions options) const {
+  return detail::QueryAccess::StartCollect(*this, options).Finish();
+}
+
+ResultStream Query::Stream(ExecutionOptions options) const {
+  return ResultStream(detail::StartExecution(*data_, options, false));
+}
+ResultStream::ResultStream(std::unique_ptr<detail::StreamData> data) : data_(std::move(data)) {}
+ResultStream::~ResultStream() = default;
+ResultStream::ResultStream(ResultStream&&) noexcept = default;
+ResultStream& ResultStream::operator=(ResultStream&&) noexcept = default;
+const Schema& ResultStream::schema() const {
+  if (!data_) throw EngineError(ErrorCode::Invalid, "stream was moved");
+  return data_->schema;
+}
+bool ResultStream::WaitFor(std::chrono::milliseconds duration) {
+  if (!data_ || data_->closed || data_->eof) return true;
+  (void)data_->query->WaitFor(std::chrono::milliseconds{0});
+  const auto deadline = std::chrono::steady_clock::now() + duration;
+  auto& output = *data_->output;
+  std::unique_lock lock(output.mutex);
+  if (!output.changed.wait_until(lock, deadline, [&] {
+    return output.failed || output.finished || output.batch.has_value();
+  })) return false;
+  if (!output.failed && output.batch) return true;
+  // Terminal pulls drain accepted work. Keep that wait inside the deadline so
+  // callers can continue checking signals while a cancelled producer settles.
+  lock.unlock();
+  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+  return data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}));
+}
+std::optional<Batch> ResultStream::Next() {
+  if (!data_ || data_->closed || data_->eof) return {};
+  (void)data_->query->WaitFor(std::chrono::milliseconds{0});
+  std::optional<Batch> result;
+  try {
+    auto& output = *data_->output;
+    {
+      std::unique_lock lock(output.mutex);
+      output.changed.wait(lock, [&] { return output.failed || output.finished || output.batch.has_value(); });
+      if (!output.failed && output.batch) {
+        data_->query->TransferOutput(*output.batch);
+        result = std::move(output.batch);
+        output.batch.reset();
+      }
+    }
+    if (result) data_->query->Wake();
+    else { data_->query->Wait(); data_->eof = true; }
+  } catch (...) {
+    data_->query->Fail(std::current_exception());
+    data_->query->Wait();
+    throw;
+  }
+  return result;
+}
+void ResultStream::Close() { if (data_) data_->Close(); }
+}  // namespace quixote
+
+namespace quixote::detail {
+Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options) {
+  RuntimeAccess::CheckExternal(query.data_->binding);
+  return Collection(StartExecution(*query.data_, options, true));
+}
+const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
+
+SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options) {
+  const auto& data = *query.data_;
+  const auto producers = InputContexts(data, options);
+  const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
+  preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});
+  if (!factory || !preparations || preparations == std::numeric_limits<std::size_t>::max() ||
+      producers > std::numeric_limits<std::size_t>::max() - preparations - 1)
+    throw EngineError(ErrorCode::Invalid, "invalid query sink or context count");
+  auto execution = std::make_unique<StreamData>();
+  execution->runtime = data.binding.runtime;
+  execution->output = std::make_shared<OutputState>();
+  execution->output->internal_sink = true;
+  auto output = execution->output;
+  struct LazySink {
+    std::mutex mutex;
+    std::shared_ptr<QuerySink> value;
+    bool cancelled = false;
+  };
+  auto lazy = std::make_shared<LazySink>();
+  auto cancel = [output, lazy, source = data.input->source] {
+    output->Fail();
+    std::shared_ptr<QuerySink> sink;
+    {
+      std::lock_guard lock(lazy->mutex);
+      lazy->cancelled = true;
+      sink = lazy->value;
+    }
+    if (sink) sink->RequestCancel();
+    if (source && output->source_claimed) source->RequestCancel();
+  };
+  auto pipeline = MakePipeline(data.input, data.plan, output, false, producers,
+                              RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
+  execution->query = RuntimeAccess::Start(data.binding,
+      [pipeline = std::move(pipeline.invoke), output, lazy, producers, preparations, schema = data.plan->schema,
+       factory = std::move(factory)](QueryState& state, std::size_t index) {
+        if (index < producers) {
+          const auto result = pipeline(state, index);
+          if (output->sink_wake.exchange(false)) state.Wake();
+          return result;
+        }
+        std::shared_ptr<QuerySink> sink;
+        {
+          std::lock_guard lock(lazy->mutex);
+          if (lazy->cancelled) return InvokeResult::Cancelled;
+          if (!lazy->value) lazy->value = factory(schema, state.budget(), preparations);
+          sink = lazy->value;
+        }
+        if (!sink) throw EngineError(ErrorCode::Internal, "missing query sink");
+        return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
+      }, options.memory_limit, std::move(cancel), producers + preparations + 1);
+  return SinkExecution(std::move(execution));
+}
+
+SinkExecution::SinkExecution(std::unique_ptr<StreamData> data) : data_(std::move(data)) {}
+SinkExecution::~SinkExecution() = default;
+SinkExecution::SinkExecution(SinkExecution&&) noexcept = default;
+SinkExecution& SinkExecution::operator=(SinkExecution&&) noexcept = default;
+void SinkExecution::Close() { if (data_) data_->Close(); }
+bool SinkExecution::WaitFor(std::chrono::milliseconds duration) {
+  return !data_ || data_->closed || data_->eof || data_->query->WaitFor(duration);
+}
+void SinkExecution::Finish() {
+  if (!data_ || data_->closed || data_->eof) throw EngineError(ErrorCode::Invalid, "sink is closed or consumed");
+  data_->query->Wait();
+  data_->eof = true;
+}
+
+Collection::Collection(std::unique_ptr<StreamData> data) : data_(std::move(data)) {}
+Collection::~Collection() = default;
+Collection::Collection(Collection&&) noexcept = default;
+Collection& Collection::operator=(Collection&&) noexcept = default;
+void Collection::Close() { if (data_) data_->Close(); }
+bool Collection::WaitFor(std::chrono::milliseconds duration) {
+  if (!data_ || data_->closed || data_->eof) return true;
+  (void)data_->query->WaitFor(std::chrono::milliseconds{0});
+  const auto deadline = std::chrono::steady_clock::now() + duration;
+  auto& output = *data_->output;
+  std::unique_lock lock(output.mutex);
+  if (!output.changed.wait_until(lock, deadline, [&] { return output.failed || output.table.has_value(); })) return false;
+  if (!output.failed) return true;
+  lock.unlock();
+  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+  return data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}));
+}
+Table Collection::Finish() {
+  if (!data_ || data_->closed || data_->eof) throw EngineError(ErrorCode::Invalid, "collection is closed or consumed");
+  (void)data_->query->WaitFor(std::chrono::milliseconds{0});
+  std::optional<Table> result;
+  try {
+    auto& output = *data_->output;
+    QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_begin, data_->query.get());)
+    {
+      std::unique_lock lock(output.mutex);
+      output.changed.wait(lock, [&] { return output.failed || output.table.has_value(); });
+      QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_ready, data_->query.get());)
+      if (!output.failed) {
+        data_->query->TransferOutput(*output.table);
+        result = std::move(output.table);
+        output.table.reset();
+      }
+    }
+    QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_handoff, data_->query.get());)
+    data_->query->FinishOutput();
+  } catch (...) {
+    data_->query->Fail(std::current_exception());
+  }
+  // Wait drains accepted work before reporting the first error. Either outcome
+  // consumes this handle; destruction need not cancel and drain it again.
+  data_->eof = true;
+  data_->query->Wait();
+  if (!result) throw EngineError(ErrorCode::Internal, "query finished without a collected result");
+  return *result;
+}
+
+}  // namespace quixote::detail

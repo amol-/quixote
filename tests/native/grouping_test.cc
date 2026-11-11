@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "array_fixture.h"
+#include "runtime_factory.h"
+#include "quixote/query.h"
+#include "quixote/error.h"
+#include "pipeline.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <iostream>
+#include <latch>
+#include <limits>
+
+using namespace quixote;
+using Rows = std::vector<std::vector<Cell>>;
+Rows SortedRows(const Table& table) {
+  Rows rows(table.num_rows());
+  for (std::size_t c = 0; c < table.schema().fields.size(); ++c) {
+    auto values = Values(table, c);
+    for (std::size_t r = 0; r < values.size(); ++r) rows[r].push_back(values[r]);
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
+}
+
+void NullableTuplesAndExpressions() {
+  const Schema schema{{{"k", Type::Int64, true, {{"unit", "key"}}},
+                        {"b", Type::Boolean, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const std::vector<std::vector<Cell>> pattern{
+      {1, 1, 2, {}, {}, 0, 1, 2}, {1, 1, 0, 0, 0, {}, 0, 0},
+      {10, {}, 7, 3, 4, 5, 20, {}}};
+  std::vector<std::vector<Cell>> columns(3);
+  for (int i = 0; i < 10001; ++i)
+    for (int c = 0; c < 3; ++c) columns[c].insert(columns[c].end(), pattern[c].begin(), pattern[c].end());
+  auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, columns, 5, true)}));
+  auto grouped = query.GroupBy({Col("k").Alias("key"), Col("b")},
+      {Col("v").Sum().Alias("s"), Col("v").Count().Alias("n"), CountRows().Alias("rows")});
+  const Rows expected{{{}, 0, 70007, 20002, 20002}, {0, {}, 50005, 10001, 10001},
+                      {1, 0, 200020, 10001, 10001}, {1, 1, 100010, 10001, 20002},
+                      {2, 0, 70007, 10001, 20002}};
+  for (std::size_t contexts : {1, 4}) {
+    auto result = grouped.Collect({.max_contexts = contexts});
+    CHECK(SortedRows(result) == expected);
+    CHECK(result.schema().fields[0].metadata == schema.fields[0].metadata);
+  }
+  auto computed = query.Select({Col("k").Add(Lit(int64_t{1})).Alias("x"), Col("v")})
+      .Filter(Col("x").Less(Lit(int64_t{3})))
+      .GroupBy({Col("x")}, {Col("v").Add(Lit(int64_t{1})).Sum().Alias("s")});
+  CHECK(SortedRows(computed.Collect()) == (Rows{{1, 60006}, {2, 320032}}));
+  CHECK(SortedRows(query.GroupBy({Col("k")}, {}).Collect()) == (Rows{{{}}, {0}, {1}, {2}}));
+  CHECK(query.Filter(Lit(false)).GroupBy({Col("k")}, {Col("v").Sum()}).Collect().num_rows() == 0);
+  CHECK(SortedRows(query.GroupBy({Lit(true).Alias("key")}, {CountRows()}).Collect()) ==
+        (Rows{{1, 80008}}));
+}
+
+void NullEmptyOverflowAndBinding() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime();
+  Session session(runtime);
+  auto input = session.FromTable(Table::FromBatches(schema,
+      {FixtureBatch(schema, {{{}, {}, 0, 0}, {{}, {}, std::numeric_limits<int64_t>::max(), 1}})}));
+  auto query = input.GroupBy({Col("k")}, {Col("v").Sum(), Col("v").Count(), CountRows()});
+  CHECK(SortedRows(query.Collect()) == (Rows{{{}, {}, 0, 2}, {0, std::numeric_limits<int64_t>::min(), 2, 2}}));
+  auto empty = session.FromTable(Table::FromBatches(schema, {})).GroupBy({Col("k")}, {CountRows()});
+  CHECK(empty.Collect().num_rows() == 0);
+  CHECK(empty.Stream().schema().fields.size() == 2);
+  auto rejected = [&](auto operation, ErrorCode code) {
+    bool failed = false;
+    try { operation(); } catch (const EngineError& e) { CHECK(e.code() == code); failed = true; }
+    CHECK(failed);
+  };
+  rejected([&] { input.GroupBy({}, {CountRows()}); }, ErrorCode::Invalid);
+  rejected([&] { input.GroupBy({Col("missing")}, {CountRows()}); }, ErrorCode::Invalid);
+  rejected([&] { input.GroupBy({Col("k")}, {Col("v")}); }, ErrorCode::Invalid);
+  rejected([&] { input.GroupBy({Col("k").Sum()}, {CountRows()}); }, ErrorCode::Invalid);
+  rejected([&] { input.GroupBy({Col("k")}, {CountRows().Alias("k")}); }, ErrorCode::Invalid);
+  CHECK(SortedRows(query.Select({Col("k")}).Collect()) == (Rows{{{}}, {0}}));
+}
+
+void GrowthStreamingAndBudget() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> input;
+  for (int batch = 0; batch < 17; ++batch) {
+    std::vector<Cell> keys, values;
+    const auto count = batch == 16 ? 1 : 4096;
+    for (int i = 0; i < count; ++i) {
+      keys.push_back(int64_t(batch * 4096 + i) << 32);
+      values.push_back(1);
+    }
+    input.push_back(FixtureBatch(schema, {keys, values}));
+  }
+  std::vector<Batch> held;
+  Schema result_schema;
+  {
+    auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+    Session session(runtime, 24 << 20);
+    auto source = session.FromTable(Table::FromBatches(schema, input));
+    auto query = source.GroupBy({Col("k")}, {Col("v").Sum(), CountRows()});
+    CHECK(Values(source.Select({Col("v").Sum()}).Collect({.memory_limit = 256 << 10})) ==
+          (std::vector<Cell>{65537}));
+    bool failed = false;
+    try { query.Collect({.memory_limit = 256 << 10}); }
+    catch (const EngineError& e) { CHECK(e.code() == ErrorCode::ResourceLimit); failed = true; }
+    CHECK(failed && runtime->stats().working_live_bytes == 0);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+    auto stream = query.Stream({.max_contexts = 4});
+    result_schema = stream.schema();
+    while (auto batch = stream.Next()) {
+      CHECK(batch->num_rows() <= 32768);
+      held.push_back(*batch);
+      // Progress while grouped output waits for this caller's next pull.
+      CHECK(Values(source.Select({CountRows()}).Collect({.memory_limit = 1 << 20})) ==
+            (std::vector<Cell>{65537}));
+    }
+    CHECK(held.size() >= 3);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+  auto rows = SortedRows(Table::FromBatches(result_schema, std::move(held)));
+  CHECK(rows.size() == 65537);
+  for (std::size_t i = 0; i < rows.size(); ++i)
+    CHECK(rows[i] == (std::vector<Cell>{int64_t(i) << 32, 1, 1}));
+}
+
+class PausedSource : public BatchSource {
+ public:
+  explicit PausedSource(Batch batch, bool fail) : batch_(std::move(batch)), fail_(fail) {}
+  const Schema& schema() const override { return batch_.schema(); }
+  std::optional<Batch> Next() override {
+    if (calls_++ == 0) return batch_;
+    if (fail_) throw EngineError(ErrorCode::IO, "grouping source failed");
+    entered.count_down();
+    release_.wait();
+    return {};
+  }
+  void RequestCancel() noexcept override { if (!cancelled_.exchange(true)) release_.count_down(); }
+  std::latch entered{1};
+ private:
+  Batch batch_;
+  bool fail_;
+  int calls_ = 0;
+  std::latch release_{1};
+  std::atomic<bool> cancelled_{false};
+};
+
+void FailureAndCancellation() {
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  for (bool fail : {false, true}) {
+    Session session(runtime, 1 << 20);
+    auto source = std::make_shared<PausedSource>(FixtureBatch(schema, {{1, 2, 1}}), fail);
+    auto stream = session.FromSource(source).GroupBy({Col("k")}, {CountRows()}).Stream();
+    if (!fail) { source->entered.wait(); session.Cancel(); }
+    bool failed = false;
+    try { stream.Next(); }
+    catch (const EngineError& e) {
+      CHECK(e.code() == (fail ? ErrorCode::IO : ErrorCode::Cancelled)); failed = true;
+    }
+    CHECK(failed);
+    stream.Close();
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
+// Two contexts each see three morsels of distinct keys. The merge must yield
+// between bounded pieces, so another query can run and cancel it before output.
+struct MergeInput : quixote::detail::ScanPlan {
+  Batch batch;
+  mutable std::atomic<int> finished{0};
+  explicit MergeInput(Batch value) : batch(std::move(value)) {}
+  const Schema& schema() const override { return batch.schema(); }
+  struct State : quixote::detail::ScanState {
+    const MergeInput& input;
+    std::array<uint64_t, 2> positions{};
+    std::array<quixote::detail::Column, 2> columns;
+    explicit State(const MergeInput& input) : input(input) {}
+    std::optional<std::span<const quixote::detail::Column>> BorrowOutput(std::size_t, uint32_t) override {
+      return {};
+    }
+    quixote::detail::ScanResult Next(quixote::detail::QueryState&, std::size_t index, uint64_t max_rows, quixote::detail::ScanWork&) override {
+      using namespace quixote::detail;
+      auto& position = positions[index];
+      if (position == input.batch.num_rows()) { ++input.finished; return {ScanStatus::Finished, {}, 0, 0}; }
+      const auto rows = std::min(max_rows, input.batch.num_rows() - position);
+      columns[index] = Columns(input.batch)[0];
+      columns[index].offset += position;
+      const auto ordinal = index * input.batch.num_rows() + position;
+      position += rows;
+      return {ScanStatus::Ready, {&columns[index], 1}, rows, ordinal};
+    }
+    quixote::detail::ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override {
+      throw std::runtime_error("unfiltered grouping requested hydration");
+    }
+  };
+  std::unique_ptr<quixote::detail::ScanState> Open(std::shared_ptr<quixote::detail::QueryBudget>,
+      const quixote::detail::ScanProjection&, std::size_t contexts) const override {
+    CHECK(contexts == 2);
+    return std::make_unique<State>(*this);
+  }
+};
+
+void MergeYieldsAndCancels(bool cancel) {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys;
+  for (int64_t i = 0; i < 98304; ++i) keys.push_back(i);
+  auto input = std::make_shared<MergeInput>(FixtureBatch(schema, {keys}));
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 24 << 20);
+  auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+  auto output = std::make_shared<OutputState>();
+  auto body = MakePipeline(std::make_shared<Input>(input), plan, output, false, 2, 24 << 20).invoke;
+  std::latch merged(1), release(1), published(1);
+  std::atomic<int> merges{0};
+  auto query = RuntimeAccess::Start(session, [&, body = std::move(body)](QueryState& state, std::size_t index) {
+    const bool finalizing = index == 0 && input->finished == 2;
+    auto status = body(state, index);
+    if (finalizing && ++merges == 1) { merged.count_down(); release.wait(); }
+    if (finalizing) {
+      std::lock_guard lock(output->mutex);
+      if (output->batch && !published.try_wait()) published.count_down();
+    }
+    return status;
+  }, {}, [output] { output->Fail(); }, 2);
+  merged.wait();
+  auto short_query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    CHECK(merges == 1);
+    if (cancel) query->Cancel();
+    return InvokeResult::Finished;
+  }, 1 << 20);
+  release.count_down();
+  short_query->Wait();
+  if (!cancel) {
+    published.wait();
+    CHECK(merges >= 4);  // Three merge morsels precede the first output batch.
+    {
+      std::lock_guard lock(output->mutex);
+      const auto counts = Values(Table::FromBatches(output->batch->schema(), {*output->batch}), 1);
+      CHECK(counts.size() == 32768 && std::all_of(counts.begin(), counts.end(), [](Cell n) { return n == 2; }));
+    }
+    query->Cancel();
+  }
+  bool cancelled = false;
+  try { query->Wait(); } catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+  CHECK(cancelled && (!cancel || merges == 1));
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+int main() {
+  try {
+    NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
+    GrowthStreamingAndBudget(); FailureAndCancellation();
+    MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
+  } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

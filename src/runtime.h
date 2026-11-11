@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <functional>
+#include <list>
+#include <optional>
+#include <vector>
+
+#include "memory.h"
+#include "executor.h"
+#include "quixote/runtime.h"
+
+namespace quixote {
+class Batch;
+namespace detail {
+enum class InvokeResult { Ready, Waiting, Finished, Cancelled };
+class QueryState;
+struct QueryQueueLink {
+  QueryState* previous = nullptr;
+  QueryState* next = nullptr;
+};
+using Invocation = std::function<InvokeResult(QueryState&, std::size_t)>;
+
+struct ExecutionContext {
+  explicit ExecutionContext(Invocation body) : invoke(std::move(body)) {}
+  enum class Phase { Ready, Running, Waiting, Finished };
+  Invocation invoke;
+  std::function<void()> io;
+  Phase phase = Phase::Ready;
+  bool wake_pending = false, io_pending = false, io_running = false;
+};
+
+class QueryState {
+ public:
+  QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
+             uint64_t limit, uint64_t reservation, Invocation invoke,
+             std::function<void()> cancel_hook, std::size_t contexts, bool serial_start);
+  std::shared_ptr<QueryBudget> budget() const;
+  bool IsTerminal() const noexcept;
+  // A different query currently has runnable CPU work without an I/O dependency.
+  bool ShouldYield() const;
+  void RestrictWorkingMemory(uint64_t additional_bytes);
+  void Wake() noexcept;
+  void StartIO(std::size_t context, std::function<void()> body);
+  void Cancel() noexcept;
+  void Fail(std::exception_ptr error) noexcept;
+  // The complete result was handed off; drain without resuming producers.
+  void FinishOutput() noexcept;
+  bool WaitFor(std::chrono::milliseconds duration) const;
+  void Wait() const;
+  void Export(const Buffer& buffer);
+  void Export(const Batch& batch);
+  void TransferOutput(const Batch& batch);
+  void TransferOutput(const Table& table);
+ private:
+  friend struct RuntimeState;
+  enum class Phase { Admission, Active, Stopping, Finalizing, Done };
+  std::shared_ptr<RuntimeState> runtime_;
+  std::shared_ptr<SessionState> session_;
+  uint64_t limit_, reservation_;
+  MetadataCharge metadata_;
+  Invocation prepared_;
+  std::function<void()> cancel_hook_;
+  std::shared_ptr<QueryBudget> budget_;
+  std::shared_ptr<BudgetResource> context_resource_;
+  std::optional<std::pmr::vector<ExecutionContext>> contexts_;
+  std::size_t context_count_, next_context_ = 0, finished_contexts_ = 0;
+  std::exception_ptr error_;
+  std::size_t pending_ = 0;
+  std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
+  QueryQueueLink cpu_link_, io_link_;
+  std::size_t cpu_running_ = 0, cpu_ready_ = 0, cpu_queued_ = 0, io_ready_ = 0;
+  enum class CpuQueue { None, Unassigned, Assigned };
+  Phase phase_ = Phase::Admission;
+  CpuQueue cpu_queue_ = CpuQueue::None;
+  bool io_queued_ = false;
+  std::atomic<bool> terminal_{false};
+  bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
+  bool serial_start_;
+};
+
+struct SessionBinding {
+  std::shared_ptr<Runtime> runtime;
+  std::shared_ptr<SessionState> session;
+};
+struct RuntimeAccess {
+  static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
+  static std::shared_ptr<Runtime> Make(RuntimeOptions options,
+      std::unique_ptr<Executor> (*make_cpu)(std::size_t));
+  static SessionBinding Bind(const Session& session);
+  static void CheckExternal(const SessionBinding& binding);
+  static std::size_t CpuCapacity(const SessionBinding& binding);
+  static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);
+  static std::shared_ptr<QueryState> Start(Session& session, Invocation invoke,
+      std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
+      std::size_t contexts = 1);
+  static std::shared_ptr<QueryState> Start(const SessionBinding& binding, Invocation invoke,
+      std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
+      std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false);
+};
+}  // namespace detail
+}  // namespace quixote

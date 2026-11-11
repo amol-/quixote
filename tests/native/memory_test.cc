@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <barrier>
+#include <array>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <exception>
+#include <latch>
+#include <thread>
+#include <vector>
+
+#include "batch.h"
+#include "check.h"
+#include "failing_resource.h"
+#include "memory.h"
+#include "table_input.h"
+#include "quixote/error.h"
+
+using namespace quixote;
+using namespace quixote::detail;
+
+void ConcurrentWorkingCeilings() {
+  for (int round = 0; round < 16; ++round) {
+    auto ledger = std::make_shared<MemoryLedger>();
+    std::array budgets{std::make_shared<QueryBudget>(ledger, 128),
+                       std::make_shared<QueryBudget>(ledger, 128)};
+    std::array<bool, 8> accepted{};
+    std::barrier phases(9);
+    std::vector<std::thread> workers;
+    for (std::size_t i = 0; i < accepted.size(); ++i) workers.emplace_back([&, i] {
+      BudgetResource resource(budgets[i / 4]);
+      MutableBuffer buffer;
+      Buffer retained;
+      std::pmr::vector<std::byte> values(&resource);
+      phases.arrive_and_wait();
+      try {
+        if (round % 2) {
+          values.resize(128, std::byte{37});
+        } else {
+          buffer = MutableBuffer::Allocate(budgets[i / 4], 128);
+          buffer.data()[0] = std::byte{37};
+        }
+        accepted[i] = true;
+      } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+      phases.arrive_and_wait();
+      phases.arrive_and_wait();
+      if (accepted[i]) {
+        if (round % 2) resource.Export();
+        else { retained = std::move(buffer).Freeze(); retained.Export(); }
+      }
+      phases.arrive_and_wait();
+      phases.arrive_and_wait();
+      if (accepted[i]) CHECK((round % 2 ? values.front() : retained.data()[0]) == std::byte{37});
+    });
+    phases.arrive_and_wait();
+    phases.arrive_and_wait();
+    CHECK(int(accepted[0]) + accepted[1] + accepted[2] + accepted[3] == 1);
+    CHECK(int(accepted[4]) + accepted[5] + accepted[6] + accepted[7] == 1);
+    CHECK(ledger->stats().working_live_bytes == 256);
+    CHECK(ledger->stats().active_reserved_bytes == 256);
+    phases.arrive_and_wait();
+    phases.arrive_and_wait();
+    CHECK(ledger->stats().working_live_bytes == 0);
+    CHECK(ledger->stats().held_bytes == 256);
+    phases.arrive_and_wait();
+    for (auto& worker : workers) worker.join();
+    CHECK(ledger->stats().working_live_bytes == 0);
+    CHECK(ledger->stats().held_bytes == 0);
+    budgets = {};
+    CHECK(ledger->stats().active_reserved_bytes == 0);
+    CHECK(ledger->stats().metadata_logical_bytes == 0);
+  }
+}
+
+void CloseDuringAllocation() {
+  struct BlockingResource : std::pmr::memory_resource {
+    std::latch entered{1}, release{1};
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+      entered.count_down();
+      release.wait();
+      return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    }
+    void do_deallocate(void* data, std::size_t bytes, std::size_t alignment) override {
+      std::pmr::new_delete_resource()->deallocate(data, bytes, alignment);
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  };
+  auto ledger = std::make_shared<MemoryLedger>();
+  {
+    auto upstream = std::make_shared<BlockingResource>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 128);
+    BudgetResource resource(budget, upstream);
+    std::pmr::vector<int64_t> values(&resource);
+    std::exception_ptr error;
+    std::thread allocating([&] {
+      try { values.resize(8, 91); }
+      catch (...) { error = std::current_exception(); }
+    });
+    upstream->entered.wait();
+    budget->Close();
+    CHECK(ledger->stats().active_reserved_bytes == 0);
+    CHECK(ledger->stats().working_live_bytes == 64);
+    bool busy = false;
+    try { resource.Export(); }
+    catch (const EngineError& e) { busy = e.code() == ErrorCode::Invalid; }
+    CHECK(busy);
+    upstream->release.count_down();
+    allocating.join();
+    if (error) std::rethrow_exception(error);
+    CHECK(values.front() == 91 && values.back() == 91);
+    resource.Export();
+    CHECK(ledger->stats().working_live_bytes == 0 && ledger->stats().held_bytes == 64);
+    budget.reset();
+    bool closed = false;
+    try { values.reserve(16); }
+    catch (const EngineError& e) { closed = e.code() == ErrorCode::Invalid; }
+    CHECK(closed && values.front() == 91);
+  }
+  CHECK(ledger->stats().held_bytes == 0 && ledger->stats().working_live_bytes == 0);
+  CHECK(ledger->stats().metadata_logical_bytes == 0);
+}
+
+void VectorFailureAndRollback() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto upstream = std::make_shared<FailingResource>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 256);
+  BudgetResource resource(budget, upstream);
+  {
+    std::pmr::vector<int64_t> values(&resource);
+    values.reserve(8);
+    values.assign({13, 29, 47});
+    upstream->fail_next = true;
+    bool failed = false;
+    try {
+      values.reserve(16);
+    } catch (const std::bad_alloc&) {
+      failed = true;
+    }
+    CHECK(failed);
+    CHECK(ledger->stats().working_live_bytes == 64);
+    CHECK(upstream->live_bytes == 64);
+    CHECK(values[0] == 13 && values[2] == 47);
+    values.reserve(16);
+    CHECK(ledger->stats().working_live_bytes == 128);
+    failed = false;
+    try {
+      values.reserve(32);
+    } catch (const EngineError& error) {
+      failed = error.code() == ErrorCode::ResourceLimit;
+    }
+    CHECK(failed);
+    CHECK(values.size() == 3 && values[1] == 29);
+    CHECK(ledger->stats().working_live_bytes == 128);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+  CHECK(upstream->live_bytes == 0);
+  budget.reset();
+  CHECK(ledger->stats().active_reserved_bytes == 0);
+}
+
+void SharedAllocationHandoff() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto upstream = std::make_shared<FailingResource>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4096);
+  auto writable = MutableBuffer::Allocate(budget, 4096, 64, upstream);
+  CHECK(reinterpret_cast<uintptr_t>(writable.data()) % 64 == 0);
+  std::memset(writable.data(), 42, writable.size());
+  auto original = std::move(writable).Freeze();
+  auto left = original.Slice(0, 128);
+  auto right = original.Slice(64, 128);
+  original = {};
+  left.Export();
+  right.Export();
+  CHECK(ledger->stats().held_bytes == 4096);
+  CHECK(ledger->stats().working_live_bytes == 0);
+  CHECK(ledger->stats().active_reserved_bytes == 4096);
+  // The same query can allocate again while its previous output is retained.
+  auto next = MutableBuffer::Allocate(budget, 4096);
+  next = {};
+  budget.reset();
+  CHECK(ledger->stats().active_reserved_bytes == 0);
+  left = {};
+  CHECK(ledger->stats().held_bytes == 4096);
+  CHECK(right.data()[0] == std::byte{42} && right.data()[127] == std::byte{42});
+  right = {};
+  CHECK(ledger->stats().held_bytes == 0);
+  CHECK(upstream->live_bytes == 0);
+}
+
+void OwnerOutlivesRuntime() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  std::weak_ptr<MemoryLedger> observer = ledger;
+  auto upstream = std::make_shared<FailingResource>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 64);
+  auto writable = MutableBuffer::Allocate(budget, 64, 64, upstream);
+  writable.data()[5] = std::byte{91};
+  auto output = std::move(writable).Freeze();
+  output.Export();
+  budget.reset();
+  ledger.reset();
+  CHECK(output.data()[5] == std::byte{91});
+  CHECK(observer.lock()->stats().held_bytes == 64);
+  output = {};
+  CHECK(upstream->live_bytes == 0);
+  CHECK(observer.expired());
+}
+
+void ReclaimExclusiveAllocation() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 128);
+  auto upstream = std::make_shared<FailingResource>();
+  auto writable = MutableBuffer::Allocate(budget, 128, 64, upstream);
+  writable.data()[77] = std::byte{91};
+  const auto* address = writable.data();
+  auto buffer = std::move(writable).Freeze();
+  auto alias = buffer.Slice(64, 32);
+  CHECK(MutableBuffer::TryReuse(budget, buffer, 128).size() == 0);
+  CHECK(buffer.data()[77] == std::byte{91} && alias.data()[13] == std::byte{91});
+  buffer = {};
+  auto other_budget = std::make_shared<QueryBudget>(ledger, 128);
+  CHECK(MutableBuffer::TryReuse(other_budget, alias, 128).size() == 0);
+  CHECK(MutableBuffer::TryReuse(budget, alias, 129).size() == 0);
+  // Reclaiming a slice restores the full allocation, without allocating or
+  // reducing its charge to the logical slice length.
+  upstream->fail_next = true;
+  auto reclaimed = MutableBuffer::TryReuse(budget, alias, 100);
+  CHECK(reclaimed.data() == address && reclaimed.size() == 128);
+  CHECK(alias.size() == 0 && alias.data() == nullptr);
+  CHECK(reclaimed.data()[77] == std::byte{91});
+  CHECK(upstream->fail_next && upstream->live_bytes == 128);
+  CHECK(ledger->stats().working_live_bytes == 128 && ledger->stats().held_bytes == 0);
+  auto held = std::move(reclaimed).Freeze();
+  held.Export();
+  CHECK(MutableBuffer::TryReuse(budget, held, 128).size() == 0);
+  CHECK(held.data()[77] == std::byte{91} && ledger->stats().held_bytes == 128);
+  held = {};
+  CHECK(upstream->live_bytes == 0 && ledger->stats().held_bytes == 0);
+
+  auto foreign_owner = std::make_shared<std::array<std::byte, 128>>();
+  (*foreign_owner)[7] = std::byte{37};
+  auto foreign = Buffer::Import(ledger, foreign_owner, *foreign_owner);
+  CHECK(MutableBuffer::TryReuse(budget, foreign, 128).size() == 0);
+  CHECK(foreign.data()[7] == std::byte{37});
+  auto closed = MutableBuffer::Allocate(budget, 128).Freeze();
+  budget->Close();
+  CHECK(MutableBuffer::TryReuse(budget, closed, 128).size() == 0);
+  CHECK(closed.size() == 128 && ledger->stats().working_live_bytes == 128);
+}
+
+void CopyMutableScratch() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 128);
+  auto scratch = MutableBuffer::Allocate(budget, 32);
+  std::memset(scratch.data(), 17, scratch.size());
+  auto output = Buffer::Copy(budget, {scratch.data(), scratch.size()});
+  output.Export();
+  std::memset(scratch.data(), 63, scratch.size());
+  CHECK(output.data()[0] == std::byte{17});
+  CHECK(ledger->stats().working_live_bytes == 32);
+  CHECK(ledger->stats().held_bytes == 32);
+}
+
+void ResourceHandoff() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 128);
+  BudgetResource resource(budget);
+  {
+    std::pmr::vector<int64_t> values(&resource);
+    values.reserve(8);
+    values.push_back(71);
+    resource.Export();
+    resource.Export();
+    budget.reset();
+    CHECK(ledger->stats().working_live_bytes == 0);
+    CHECK(ledger->stats().held_bytes == 64);
+    CHECK(values[0] == 71);
+    bool failed = false;
+    try {
+      values.reserve(16);
+    } catch (const EngineError& error) {
+      failed = error.code() == ErrorCode::Invalid;
+    }
+    CHECK(failed);
+  }
+  CHECK(ledger->stats().held_bytes == 0);
+}
+
+void ExternalOwnership() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  int releases = 0;
+  auto owner = std::shared_ptr<int64_t>(new int64_t(123), [&](int64_t* ptr) {
+    ++releases;
+    delete ptr;
+  });
+  auto buffer = Buffer::Import(ledger, owner,
+      {reinterpret_cast<const std::byte*>(owner.get()), sizeof(int64_t)});
+  auto alias = buffer.Slice(0, 8);
+  owner.reset();
+  buffer.Export();
+  buffer = {};
+  CHECK(ledger->stats().imported_logical_bytes == 8);
+  CHECK(ledger->stats().held_bytes == 0);
+  CHECK(ledger->stats().working_live_bytes == 0);
+  int64_t value;
+  std::memcpy(&value, alias.data(), sizeof(value));
+  CHECK(value == 123 && releases == 0);
+  alias = {};
+  CHECK(releases == 1);
+  CHECK(ledger->stats().imported_logical_bytes == 0);
+}
+
+void ConcurrentAliasExport() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4096);
+  auto buffer = MutableBuffer::Allocate(budget, 4096).Freeze();
+  auto alias = buffer.Slice(256, 32);
+  std::barrier start(3);
+  std::thread first([&] { start.arrive_and_wait(); buffer.Export(); });
+  std::thread second([&] { start.arrive_and_wait(); alias.Export(); });
+  start.arrive_and_wait();
+  first.join();
+  second.join();
+  CHECK(ledger->stats().held_bytes == 4096);
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+void InvalidRequests() {
+  bool failed = false;
+  try {
+    (void)CheckedSize(std::numeric_limits<std::size_t>::max(), 2);
+  } catch (const EngineError& error) {
+    failed = error.code() == ErrorCode::ResourceLimit;
+  }
+  CHECK(failed);
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 128);
+  failed = false;
+  try {
+    (void)MutableBuffer::Allocate(budget, 8, 3);
+  } catch (const EngineError& error) {
+    failed = error.code() == ErrorCode::Invalid;
+  }
+  CHECK(failed && ledger->stats().working_live_bytes == 0);
+  auto buffer = MutableBuffer::Allocate(budget, 8).Freeze();
+  failed = false;
+  try {
+    (void)buffer.Slice(7, std::numeric_limits<std::size_t>::max());
+  } catch (const EngineError& error) {
+    failed = error.code() == ErrorCode::Invalid;
+  }
+  CHECK(failed);
+}
+
+void OwnedFailureAndMetadataLifetime() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto upstream = std::make_shared<FailingResource>();
+  {
+    auto budget = std::make_shared<QueryBudget>(ledger, 4096);
+    const auto metadata_before = ledger->stats().metadata_logical_bytes;
+    upstream->fail_next = true;
+    bool failed = false;
+    try { (void)MutableBuffer::Allocate(budget, 128, 64, upstream); }
+    catch (const std::bad_alloc&) { failed = true; }
+    CHECK(failed);
+    CHECK(ledger->stats().working_live_bytes == 0);
+    CHECK(ledger->stats().metadata_logical_bytes == metadata_before);
+    auto values = MutableBuffer::Allocate(budget, 128, 64, upstream).Freeze();
+    const Schema schema{{Field{"x", Type::Int64, true, {}}}, {}};
+    const std::array columns{Column{values, {}, 0}};
+    auto batch = MakeBatch(budget, schema, 16, columns);
+    ExportBatch(batch);
+    CHECK(ledger->stats().held_bytes > 128);  // Includes the column descriptor storage.
+  }
+  CHECK(ledger->stats().held_bytes == 0);
+  CHECK(ledger->stats().working_live_bytes == 0);
+  CHECK(ledger->stats().metadata_logical_bytes == 0);
+  CHECK(ledger->stats().active_reserved_bytes == 0);
+  CHECK(upstream->live_bytes == 0);
+}
+
+void ReservationFailureAndClose() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  bool failed = false;
+  try { (void)QueryBudget(ledger, 0); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+  CHECK(failed);
+  auto large = std::make_shared<QueryBudget>(ledger, std::numeric_limits<uint64_t>::max());
+  const auto metadata_before = ledger->stats().metadata_logical_bytes;
+  failed = false;
+  try { (void)QueryBudget(ledger, 1); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(failed);
+  CHECK(ledger->stats().active_reserved_bytes == std::numeric_limits<uint64_t>::max());
+  CHECK(ledger->stats().metadata_logical_bytes == metadata_before);
+  large->Close();
+  large->Close();
+  CHECK(ledger->stats().active_reserved_bytes == 0);
+  failed = false;
+  try { (void)MutableBuffer::Allocate(large, 8); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+  CHECK(failed && ledger->stats().working_live_bytes == 0);
+}
+
+void LedgerLifetimeDuringForeignRelease() {
+  std::weak_ptr<MemoryLedger> lifetime;
+  bool released = false, ledger_live_at_release = false;
+  uint64_t imported_at_release = 1;
+  Buffer buffer;
+  {
+    auto ledger = std::make_shared<MemoryLedger>();
+    lifetime = ledger;
+    auto storage = std::shared_ptr<std::array<std::byte, 8>>(
+        new std::array<std::byte, 8>{std::byte{7}}, [&](auto* data) {
+          if (auto retained = lifetime.lock()) {
+            ledger_live_at_release = true;
+            imported_at_release = retained->stats().imported_logical_bytes;
+          }
+          released = true;
+          delete data;
+        });
+    buffer = Buffer::Import(ledger, storage, *storage);
+  }
+  CHECK(!lifetime.expired() && buffer.data()[0] == std::byte{7});
+  auto alias = buffer.Slice(0, 1);
+  buffer = {};
+  CHECK(!released && !lifetime.expired());
+  alias = {};
+  CHECK(released && ledger_live_at_release && imported_at_release == 0);
+  CHECK(lifetime.expired());
+}
+
+void BatchValidation() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4096);
+  const std::array<std::byte, 1> bits{std::byte{0x3c}};
+  auto buffer = Buffer::Copy(budget, bits);
+  const Schema boolean_schema{{Field{"b", Type::Boolean, false, {}}}, {}};
+  std::array columns{Column{buffer, buffer, 2}};
+  auto batch = MakeBatch(budget, boolean_schema, 4, columns);
+  CHECK(batch.num_rows() == 4 && Columns(batch)[0].offset == 2);
+  bool failed = false;
+  try { (void)MakeBatch(budget, boolean_schema, 5, columns); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+  CHECK(failed);  // The fifth validity bit is zero for a non-nullable field.
+  columns[0].offset = 7;
+  failed = false;
+  try { (void)MakeBatch(budget, boolean_schema, 2, columns); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+  CHECK(failed);  // Two bits at offset seven need a second byte.
+  const Schema int_schema{{Field{"i", Type::Int64, true, {}}}, {}};
+  columns[0].offset = 0;
+  failed = false;
+  try { (void)MakeBatch(budget, int_schema, 1, columns); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+  CHECK(failed);
+  auto empty = MakeBatch(budget, Schema{}, 0, {});
+  CHECK(Table::FromBatches(Schema{}, {empty}).num_rows() == 0);
+  auto huge = MakeBatch(budget, Schema{}, std::numeric_limits<uint64_t>::max(), {});
+  failed = false;
+  try { (void)Table::FromBatches(Schema{}, {huge, huge}); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(failed);
+}
+
+void BatchOwnership() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4096);
+  auto writable = MutableBuffer::Allocate(budget, 16);
+  int64_t literals[] = {11, 23};
+  std::memcpy(writable.data(), literals, sizeof(literals));
+  auto values = std::move(writable).Freeze();
+  auto external_owner = std::make_shared<std::array<int64_t, 2>>(std::array<int64_t, 2>{37, 41});
+  auto external = Buffer::Import(ledger, external_owner,
+      {reinterpret_cast<const std::byte*>(external_owner->data()), 16});
+  Schema schema{{Field{"x", Type::Int64, false, {{"unit", "items"}}},
+                 Field{"z", Type::Int64, false, {}}}, {{"source", "fixture"}}};
+  std::vector<Column> columns{{values, {}, 0}, {external, {}, 0}};
+  auto batch = MakeBatch(budget, schema, 2, columns);
+  schema.fields[0].name = "mutated";
+  CHECK(batch.schema().fields[0].name == "x");
+  auto table = Table::FromBatches(batch.schema(), {batch, batch});
+  CHECK(table.num_rows() == 4 && table.batches().size() == 2);
+  ExportBatch(batch);
+  CHECK(ledger->stats().working_live_bytes == 0);
+  CHECK(ledger->stats().held_bytes >= 16);
+  CHECK(ledger->stats().imported_logical_bytes == 16);
+  budget.reset();
+  external_owner.reset();
+  int64_t value;
+  std::memcpy(&value, Columns(table.batches()[1])[0].values.data() + 8, 8);
+  CHECK(value == 23);
+  std::memcpy(&value, Columns(table.batches()[1])[1].values.data() + 8, 8);
+  CHECK(value == 41);
+  CHECK(table.schema().fields[0].metadata[0].second == "items");
+  auto wrong_schema = table.schema();
+  wrong_schema.fields[0].type = Type::Boolean;
+  bool failed = false;
+  try { (void)Table::FromBatches(wrong_schema, {batch}); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::Type; }
+  CHECK(failed);
+}
+
+void TableInputLeaseOwnsOriginalBuffers() {
+  auto target = std::make_shared<MemoryLedger>();
+  std::weak_ptr<MemoryLedger> observer = target;
+  auto foreign = std::make_shared<MemoryLedger>();
+  std::optional<TableInputLease> lease;
+  int releases = 0;
+  bool ledger_alive_at_release = false;
+  uint64_t imported_at_release = UINT64_MAX;
+  {
+    auto budget = std::make_shared<QueryBudget>(target, 128);
+    BudgetResource scratch(budget);
+    auto source_budget = std::make_shared<QueryBudget>(foreign, 4096);
+    auto owner = std::shared_ptr<std::array<int64_t, 2>>(
+        new std::array<int64_t, 2>{11, 23}, [&](auto* values) {
+          if (auto ledger = observer.lock()) {
+            ledger_alive_at_release = true;
+            imported_at_release = ledger->stats().imported_logical_bytes;
+          }
+          delete values; ++releases;
+        });
+    auto values = Buffer::Import(foreign, owner,
+        {reinterpret_cast<const std::byte*>(owner->data()), 16});
+    const Schema schema{{{"x", Type::Int64, false, {}}, {"y", Type::Int64, false, {}}}, {}};
+    const std::array columns{Column{values.Slice(0, 8), {}, 0},
+                             Column{values.Slice(8, 8), {}, 0}};
+    auto batch = MakeBatch(source_budget, schema, 1, columns);
+    ExportBatch(batch);
+    lease.emplace(target, Table::FromBatches(schema, {batch, batch}), &scratch);
+  }
+  CHECK(releases == 0);
+  // One logical import per batch, deduplicating its two slices; physical storage is 16.
+  CHECK(target->stats().imported_logical_bytes == 32);
+  CHECK(target->stats().working_live_bytes == 0);
+  CHECK(lease->table().num_rows() == 2);
+  int64_t value;
+  std::memcpy(&value, Columns(lease->table().batches()[1])[1].values.data(), 8);
+  CHECK(value == 23);
+  target.reset();
+  CHECK(!observer.expired());
+  lease.reset();
+  CHECK(releases == 1);
+  CHECK(ledger_alive_at_release && imported_at_release == 0);
+  CHECK(observer.expired());
+  CHECK(foreign->stats().imported_logical_bytes == 0);
+}
+
+int main() {
+  try {
+    VectorFailureAndRollback();
+    SharedAllocationHandoff();
+    OwnerOutlivesRuntime();
+    ReclaimExclusiveAllocation();
+    CopyMutableScratch();
+    ResourceHandoff();
+    ExternalOwnership();
+    ConcurrentAliasExport();
+    InvalidRequests();
+    OwnedFailureAndMetadataLifetime();
+    ReservationFailureAndClose();
+    LedgerLifetimeDuringForeignRelease();
+    BatchValidation();
+    BatchOwnership();
+    TableInputLeaseOwnsOriginalBuffers();
+    ConcurrentWorkingCeilings();
+    CloseDuringAllocation();
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

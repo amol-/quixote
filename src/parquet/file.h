@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <optional>
+#include "scan.h"
+
+namespace quixote::detail::parquet_scan {
+// Private storage boundary; implementations perform exact positional reads.
+class File {
+ public:
+  virtual ~File() = default;
+  virtual int64_t size() const = 0;
+  virtual bool CanReadAvailable() const noexcept = 0;
+  // Return an immediately available prefix; zero leaves the suffix for I/O.
+  virtual std::size_t ReadAvailable(int64_t offset, std::span<std::byte>) const = 0;
+  virtual void Read(int64_t offset, std::span<std::byte>) const = 0;
+};
+std::shared_ptr<File> OpenFile(const std::string& path);
+std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
+    std::optional<std::vector<std::string>> columns = std::nullopt);
+}  // namespace quixote::detail::parquet_scan

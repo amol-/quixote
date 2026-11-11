@@ -1,0 +1,5 @@
+[[build]]
+name="current-source-package"
+cwd="$source"
+timeout=300
+argv=["$uv","build","--sdist","--no-build-isolation","--python","$python","--out-dir","$work/compact-decimal-wheel-dist"]

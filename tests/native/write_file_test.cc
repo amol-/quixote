@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "parquet/write_file.h"
+#include "quixote/error.h"
+#include "check.h"
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <unistd.h>
+
+using namespace quixote;
+using namespace quixote::detail::parquet_write;
+int main() {
+  char pattern[] = "quixote-write-XXXXXX";
+  CHECK(mkdtemp(pattern));
+  const std::filesystem::path dir(pattern), path = dir / "data.parquet";
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  auto read = [&] {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+  };
+  auto bytes = [](const char* p, std::size_t n) { return std::as_bytes(std::span(p, n)); };
+  {
+    auto file = OpenWriteFile(path.string(), false);
+    file->Write(bytes("first", 5));
+    CHECK(!std::filesystem::exists(path));
+    file->Write(bytes(" complete", 9));
+    file->Finish();
+  }
+  CHECK(read() == "first complete");
+  {
+    auto file = OpenWriteFile(path.string(), false);
+    file->Write(bytes("replacement", 11));
+    bool failed = false;
+    try { file->Finish(); } catch (const EngineError& e) { failed = e.code() == ErrorCode::IO; }
+    CHECK(failed && read() == "first complete");
+  }
+  CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 1);
+  for (const bool overwrite : {false, true}) {
+    auto file = OpenWriteFile(path.string(), overwrite);
+    file->Write(bytes("cancelled", 9));
+    file->RequestCancel();
+    bool cancelled = false;
+    try { file->Finish(); } catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+    CHECK(cancelled && read() == "first complete");
+  }
+  CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 1);
+  {
+    auto file = OpenWriteFile(path.string(), true);
+    file->Write(bytes("second complete", 15));
+    CHECK(read() == "first complete");
+    file->Finish();
+  }
+  CHECK(read() == "second complete");
+  {
+    auto file = OpenWriteFile((dir / "missing" / "bad").string(), false);
+    bool failed = false;
+    try { file->Write(bytes("data", 4)); } catch (const EngineError& e) { failed = e.code() == ErrorCode::IO; }
+    CHECK(failed);
+  }
+  CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 1);
+}

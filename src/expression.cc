@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "expression.h"
+
+#include <algorithm>
+#include <limits>
+#include "quixote/error.h"
+
+namespace quixote {
+Expr::Expr(std::shared_ptr<const detail::ExprNode> node) : node_(std::move(node)) {}
+Expr Col(std::string name) { return detail::ExprAccess::Make({detail::Op::Column, std::move(name)}); }
+Expr Lit(int64_t value) { return detail::ExprAccess::Make({detail::Op::Literal, {}, value}); }
+Expr Lit(bool value) { return detail::ExprAccess::Make({detail::Op::Literal, {}, value, Type::Boolean}); }
+Expr Lit(std::chrono::sys_days value) {
+  const auto days = value.time_since_epoch().count();
+  if (days < std::numeric_limits<int32_t>::min() || days > std::numeric_limits<int32_t>::max())
+    throw EngineError(ErrorCode::Invalid, "date literal is outside the Date32 range");
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, days, Type::Date32});
+}
+Expr CountRows() { return detail::ExprAccess::Make({detail::Op::CountRows, {}}); }
+Expr LitDecimal(std::string_view text) {
+  const auto literal = detail::ParseDecimal(text);
+  detail::ExprNode node{detail::Op::Literal, {}, 0, literal.type};
+  node.decimal = literal.value;
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::Add(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Add, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::Subtract(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Subtract, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::Multiply(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Multiply, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::Less(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Less, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::LessEqual(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::LessEqual, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::Equal(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Equal, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::NotEqual(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::NotEqual, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::And(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::And, {}, 0, Type::Boolean, node_, other.node_});
+}
+Expr Expr::Or(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Or, {}, 0, Type::Boolean, node_, other.node_});
+}
+Expr Expr::Not() const { return detail::ExprAccess::Make({detail::Op::Not, {}, 0, Type::Boolean, node_}); }
+Expr Expr::IsNull() const { return detail::ExprAccess::Make({detail::Op::IsNull, {}, 0, Type::Boolean, node_}); }
+Expr Expr::IsNotNull() const { return detail::ExprAccess::Make({detail::Op::IsNotNull, {}, 0, Type::Boolean, node_}); }
+Expr Expr::Sum() const { return detail::ExprAccess::Make({detail::Op::Sum, {}, 0, Type::Int64, node_}); }
+Expr Expr::Count() const { return detail::ExprAccess::Make({detail::Op::Count, {}, 0, Type::Int64, node_}); }
+Expr Expr::Alias(std::string name) const {
+  return detail::ExprAccess::Make({detail::Op::Alias, std::move(name), 0, Type::Int64, node_});
+}
+}  // namespace quixote
+
+namespace quixote::detail {
+namespace {
+struct Binding { std::shared_ptr<const BoundExpr> expr; Field field; bool aggregate = false; };
+
+Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
+  if (node.op == Op::Column) {
+    for (std::size_t i = 0; i < input.schema.fields.size(); ++i) {
+      if (input.schema.fields[i].name == node.name) return {input.values[i], input.schema.fields[i]};
+    }
+    throw EngineError(ErrorCode::Invalid, "unknown field: " + node.name);
+  }
+  if (node.op == Op::Alias) {
+    auto bound = Bind(*node.left, input, reduction);
+    bound.field.name = node.name;
+    return bound;
+  }
+  auto result = std::make_shared<BoundExpr>(BoundExpr{node.op, Type::Int64, false});
+  Binding binding{result, {"", Type::Int64, false, {}}};
+  if (node.op == Op::Literal) {
+    result->value = node.value;
+    result->decimal = node.decimal;
+    result->type = node.type;
+    binding.field.type = node.type;
+    binding.field.name = node.type == Type::Boolean ? (node.value ? "true" : "false") : std::to_string(node.value);
+    if (node.type == Type::Date32) binding.field.name = "date32(" + binding.field.name + ")";
+    if (node.type.id() == TypeId::Decimal128) binding.field.name = DecimalString(node.decimal, node.type.scale());
+    return binding;
+  }
+  if (node.op == Op::Sum || node.op == Op::Count || node.op == Op::CountRows) {
+    if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
+    binding.aggregate = true;
+    if (node.op == Op::CountRows) binding.field.name = "count_rows()";
+    else {
+      auto child = Bind(*node.left, input, false);
+      if (node.op == Op::Sum && child.field.type != Type::Int64 && child.field.type.id() != TypeId::Decimal128) {
+        throw EngineError(ErrorCode::Type, "sum requires int64 or decimal input");
+      }
+      if (node.op == Op::Sum && child.field.type.id() == TypeId::Decimal128)
+        result->type = binding.field.type = Type::Decimal128(38, child.field.type.scale());
+      result->left = child.expr;
+      binding.field.name = (node.op == Op::Sum ? "sum(" : "count(") + child.field.name + ")";
+    }
+    result->nullable = binding.field.nullable = node.op == Op::Sum;
+    return binding;
+  }
+  auto left = Bind(*node.left, input, false);
+  if (node.op == Op::Not || node.op == Op::IsNull || node.op == Op::IsNotNull) {
+    if (node.op == Op::Not && left.field.type != Type::Boolean)
+      throw EngineError(ErrorCode::Type, "not requires a boolean operand");
+    result->left = left.expr;
+    result->type = binding.field.type = Type::Boolean;
+    result->nullable = binding.field.nullable = node.op == Op::Not && left.field.nullable;
+    const auto* name = node.op == Op::Not ? "not(" : node.op == Op::IsNull ? "is_null(" : "is_not_null(";
+    binding.field.name = name + left.field.name + ")";
+    return binding;
+  }
+  auto right = Bind(*node.right, input, false);
+  if (node.op == Op::And || node.op == Op::Or) {
+    if (left.field.type != Type::Boolean || right.field.type != Type::Boolean)
+      throw EngineError(ErrorCode::Type, "and/or require boolean operands");
+    result->left = left.expr;
+    result->right = right.expr;
+    result->type = binding.field.type = Type::Boolean;
+    result->nullable = binding.field.nullable = left.field.nullable || right.field.nullable;
+    binding.field.name = "(" + left.field.name + (node.op == Op::And ? " & " : " | ") + right.field.name + ")";
+    return binding;
+  }
+  const bool arithmetic = node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
+  const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
+  if (!decimals && (left.field.type != right.field.type ||
+      (arithmetic && left.field.type != Type::Int64) ||
+      (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
+       left.field.type != Type::Int64 && left.field.type != Type::Date32))) {
+    throw EngineError(ErrorCode::Type, "expression operand types do not match");
+  }
+  result->left = left.expr;
+  result->right = right.expr;
+  result->type = binding.field.type =
+      arithmetic ? Type::Int64 : Type::Boolean;
+  if (decimals && arithmetic) {
+    const auto lhs = left.field.type, rhs = right.field.type;
+    const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
+    if (scale > 38) throw EngineError(ErrorCode::NotImplemented, "decimal result scale exceeds38");
+    const auto precision = node.op == Op::Multiply ? lhs.precision() + rhs.precision() + 1 :
+        std::max(lhs.precision() - lhs.scale(), rhs.precision() - rhs.scale()) + scale + 1;
+    result->type = binding.field.type = Type::Decimal128(std::min(38, precision), scale);
+  }
+  result->nullable = binding.field.nullable = left.field.nullable || right.field.nullable;
+  const auto* symbol = node.op == Op::Add ? " + " : node.op == Op::Subtract ? " - " :
+                       node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
+                       node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
+  binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
+  return binding;
+}
+
+void CheckNames(const Schema& schema) {
+  for (std::size_t i = 0; i < schema.fields.size(); ++i) {
+    for (std::size_t j = 0; j < i; ++j) {
+      if (schema.fields[i].name == schema.fields[j].name) {
+        throw EngineError(ErrorCode::Invalid, "duplicate output field: " + schema.fields[i].name);
+      }
+    }
+  }
+}
+BoundPlan StageInput(const BoundPlan& input) {
+  auto plan = BindInput(input.schema);
+  plan.upstream = std::make_shared<BoundPlan>(input);
+  return plan;
+}
+}  // namespace
+
+BoundPlan BindInput(const Schema& schema) {
+  CheckNames(schema);
+  BoundPlan plan{schema};
+  for (std::size_t i = 0; i < schema.fields.size(); ++i) {
+    const auto& field = schema.fields[i];
+    if (field.type != Type::Int64 && field.type != Type::Boolean && field.type != Type::Date32 && field.type.id() != TypeId::Decimal128) {
+      throw EngineError(ErrorCode::Type, "unsupported field type");
+    }
+    plan.values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, i}));
+  }
+  return plan;
+}
+
+BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
+  if (input.aggregate || input.row_limit) return BindFilter(StageInput(input), predicate);
+  auto binding = Bind(ExprAccess::Get(predicate), input, false);
+  if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
+  auto plan = input;
+  plan.predicates.push_back(std::move(binding.expr));
+  return plan;
+}
+
+BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
+  if (input.aggregate || input.row_limit) return BindSelect(StageInput(input), expressions);
+  BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
+  plan.upstream = input.upstream;
+  bool first = true;
+  for (const auto& expr : expressions) {
+    auto binding = Bind(ExprAccess::Get(expr), input, true);
+    if (!first && plan.aggregate != binding.aggregate) {
+      throw EngineError(ErrorCode::Invalid, "cannot mix reductions and row expressions in select");
+    }
+    plan.aggregate = binding.aggregate;
+    first = false;
+    plan.values.push_back(std::move(binding.expr));
+    plan.schema.fields.push_back(std::move(binding.field));
+  }
+  CheckNames(plan.schema);
+  return plan;
+}
+BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
+                      const std::vector<Expr>& aggregates) {
+  if (input.aggregate || input.row_limit) return BindGroupBy(StageInput(input), keys, aggregates);
+  if (keys.empty()) throw EngineError(ErrorCode::Invalid, "group_by requires at least one key");
+  BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates, true};
+  plan.upstream = input.upstream;
+  for (const auto& key : keys) {
+    auto binding = Bind(ExprAccess::Get(key), input, false);
+    if (binding.field.type.id() == TypeId::Decimal128)
+      throw EngineError(ErrorCode::NotImplemented, "decimal grouping keys are unsupported");
+    plan.keys.push_back(std::move(binding.expr));
+    plan.schema.fields.push_back(std::move(binding.field));
+  }
+  for (const auto& expression : aggregates) {
+    auto binding = Bind(ExprAccess::Get(expression), input, true);
+    if (!binding.aggregate) throw EngineError(ErrorCode::Invalid, "grouped values must be reductions");
+    plan.values.push_back(std::move(binding.expr));
+    plan.schema.fields.push_back(std::move(binding.field));
+  }
+  CheckNames(plan.schema);
+  return plan;
+}
+
+BoundPlan BindLimit(const BoundPlan& input, uint64_t rows) {
+  auto plan = StageInput(input);
+  plan.row_limit = rows;
+  return plan;
+}
+
+ScanProjection PruneInput(BoundPlan& plan) {
+  ScanProjection projection{!plan.predicates.empty()};
+  auto remap = [&](auto&& self, const std::shared_ptr<const BoundExpr>& expr,
+                   std::vector<std::size_t>& columns)
+      -> std::shared_ptr<const BoundExpr> {
+    if (!expr) return {};
+    auto copy = std::make_shared<BoundExpr>(*expr);
+    if (expr->op == Op::Column) {
+      auto it = std::find(columns.begin(), columns.end(), expr->column);
+      copy->column = it - columns.begin();
+      if (it == columns.end()) columns.push_back(expr->column);
+    }
+    copy->left = self(self, expr->left, columns);
+    copy->right = self(self, expr->right, columns);
+    return copy;
+  };
+  for (auto& expr : plan.predicates) expr = remap(remap, expr, projection.filters);
+  for (auto& expr : plan.values) expr = remap(remap, expr, projection.outputs);
+  for (auto& expr : plan.keys) expr = remap(remap, expr, projection.outputs);
+  return projection;
+}
+}  // namespace quixote::detail

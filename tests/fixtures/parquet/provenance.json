@@ -1,0 +1,98 @@
+{
+  "parquet_testing": "56653c437c8092f704a092d0d1d4e600124cd49f",
+  "writers": {
+    "pyarrow": "26.0.0",
+    "duckdb": "1.4.4",
+    "polars": "2.0.0"
+  },
+  "files": [
+    {
+      "name": "arrow-v1-plain-fallback",
+      "outcome": "values",
+      "sha256": "68add9d44965d94a33d60e0ac0073c7e38d774860cb5d32baa6456011a8c8c3c",
+      "writer": "parquet-cpp-arrow version 26.0.0"
+    },
+    {
+      "name": "arrow-v2-zstd",
+      "outcome": "values",
+      "sha256": "b3daa5d23ccdb15ab91d7816baecc323c874f874da471800293a9fc4428a8d36",
+      "writer": "parquet-cpp-arrow version 26.0.0"
+    },
+    {
+      "name": "duckdb-uncompressed",
+      "outcome": "values",
+      "sha256": "dfc166abda867ff972a72422357b1ea4a7ef3be2788e5029be7ff46811398724",
+      "writer": "DuckDB version v1.4.4 (build 6ddac802ff)"
+    },
+    {
+      "name": "duckdb-zstd",
+      "outcome": "values",
+      "sha256": "74503b45e421c8a15f3c6101511b3cd8490882967985fb71456d9da339cfe2fc",
+      "writer": "DuckDB version v1.4.4 (build 6ddac802ff)"
+    },
+    {
+      "name": "duckdb-v2-delta",
+      "outcome": "values",
+      "sha256": "96ac78bd84b4ac8ec2ca7779383d9117fdabd36c4eb5dc408d93d743d2ac7295",
+      "writer": "DuckDB version v1.4.4 (build 6ddac802ff)"
+    },
+    {
+      "name": "polars-uncompressed",
+      "outcome": "values",
+      "sha256": "5c5a2b663a0c7f9f7e266e663b655f72e166f398897492ed8c48b44bc06ee9a2",
+      "writer": "Polars (python) version 2.0.0 (build 22a147de3d2bb2e44b97338a2510816c7105c9f2)"
+    },
+    {
+      "name": "polars-zstd",
+      "outcome": "values",
+      "sha256": "193a6559ab53ef14f3fc9bb1403c7b16f4c6c0623b02afd4cdea48f394e92c78",
+      "writer": "Polars (python) version 2.0.0 (build 22a147de3d2bb2e44b97338a2510816c7105c9f2)"
+    },
+    {
+      "name": "java-tiny-dictionary",
+      "outcome": "values",
+      "sha256": "d7dd24bc1e5b5d2a5cc8938d166e0f227fa85dd912f9facdb3907e2c72f21cfb",
+      "source": "data/alltypes_tiny_pages.parquet",
+      "source_sha256": "f7a7678a53bfdb434d9a51f7f42a71365eae807b3f8e16bfcad67cd623748228",
+      "unchanged_prefix_bytes": 452504,
+      "unchanged_prefix_sha256": "42ec0220b604100caead29d3ec86dd595f4a27e812c7800dc3c8d434300d7936",
+      "writer": "parquet-mr version 1.12.0-SNAPSHOT (build 6901a2040848c6b37fa61f4b0a76246445f396db)"
+    },
+    {
+      "name": "java-tiny-plain",
+      "outcome": "values",
+      "sha256": "6f0c59d2b79a6f335d07455c44cda84e43e15ecd6644827c013635c9d006c295",
+      "source": "data/alltypes_tiny_pages_plain.parquet",
+      "source_sha256": "230de2820634cc7cffb1a654315dccb2fbbd5cfc66387c1f372263d54672fa71",
+      "unchanged_prefix_bytes": 810104,
+      "unchanged_prefix_sha256": "20a80cb132fd4494a0954f8b8060849ec4c344d12faf0614730b523d3acfdcc4",
+      "writer": "parquet-mr version 1.12.0-SNAPSHOT (build 6901a2040848c6b37fa61f4b0a76246445f396db)"
+    },
+    {
+      "name": "java-required",
+      "outcome": "values",
+      "sha256": "3d60f0b5cfd5fa13d1194ae1fa6b4f4caafa423741f5ac1bcaf32f57a879c133",
+      "source": "data/nonnullable.impala.parquet",
+      "source_sha256": "e7927cde24c083e42a3d4b37ac962d34381f71c2d252169b627dd8459a5880e3",
+      "unchanged_prefix_bytes": 634,
+      "unchanged_prefix_sha256": "4f2d263f03de84577325ffc3e66a552449485e20c8c8481acaddf16e1adfa785",
+      "writer": "parquet-mr version 1.8.0 (build 0fda28af84b9746396014ad6a415b90592a98b3b)"
+    },
+    {
+      "name": "invalid-dictionary-width",
+      "outcome": "invalid",
+      "sha256": "018c4613b16ab1ac21584331a703fcf9affff135ebd6d654b593de403a11c80c",
+      "source": "bad_data/ARROW-GH-41321.parquet",
+      "source_sha256": "9539e0925ddb0b52a467cfe5535455be26869bb9bf3b5e48a255c7e2c1973537",
+      "unchanged_prefix_bytes": 35530,
+      "unchanged_prefix_sha256": "9110dac5f5023f65a84aa05cdf477a44c047f8ea2b536280f84d256dccb1d153"
+    },
+    {
+      "name": "invalid-physical-type",
+      "outcome": "invalid",
+      "sha256": "65dfd7e8fa9284a3e4c79bf72bb73e4297f457069df9f47cff5880701da6d71c",
+      "source": "bad_data/PARQUET-1481.parquet",
+      "source_sha256": "65dfd7e8fa9284a3e4c79bf72bb73e4297f457069df9f47cff5880701da6d71c"
+    }
+  ]
+}

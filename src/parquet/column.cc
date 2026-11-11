@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: Apache-2.0
+// Flat level/dictionary initialization adapted from Apache Arrow column_reader.cc,
+// pin 9b34c4a6a8856212b885f6a1e934795af04f3192. See docs/provenance.md.
+#include "column.h"
+#include "../task_trace.h"
+#include "decimal.h"
+#include "vendor/parquet/parquet_types.h"
+#define ZSTD_STATIC_LINKING_ONLY
+#include <zstd.h>
+#include <cstring>
+#include "quixote/error.h"
+
+namespace quixote::detail::parquet_scan {
+namespace {
+namespace format = parquet_format;
+[[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
+// Choose physical decoding once per batch, including selected hydration. Page
+// leases may be unaligned and FIXED_LEN_BYTE_ARRAY values are signed big-endian.
+template <class Word, class Fn>
+void VisitDecoder(ValueEncoding encoding, Fn&& fn) {
+  if (encoding.big_endian) {
+    fn([width = encoding.bytes](const std::byte* data) {
+      using Unsigned = std::conditional_t<sizeof(Word) == 4, uint32_t,
+                       std::conditional_t<sizeof(Word) == 8, uint64_t, UInt128>>;
+      Unsigned value = (uint8_t(data[0]) & 128) ? ~Unsigned{0} : 0;
+      for (uint8_t i = 0; i < width; ++i) value = (value << 8) | uint8_t(data[i]);
+      return std::bit_cast<Word>(value);
+    });
+  } else {
+    fn([](const std::byte* data) {
+      Word value;
+      std::memcpy(&value, data, sizeof(value));
+      if constexpr (std::endian::native == std::endian::big) {
+        if constexpr (sizeof(Word) == 4) value = __builtin_bswap32(value);
+        else if constexpr (sizeof(Word) == 8) value = __builtin_bswap64(value);
+      }
+      return value;
+    });
+  }
+}
+}
+
+void ZstdDecoder::Begin(std::span<const std::byte> input, std::span<std::byte> output) {
+  input_ = input; output_ = output;
+  input_position_ = output_position_ = 0;
+  next_frame_ = true;
+  pending_ = true;
+}
+
+bool ZstdDecoder::Advance(std::size_t& available_bytes) {
+  QUIXOTE_TRACE(task_trace::ZstdScope decoding;)
+  while (available_bytes) {
+    if (!workspace_.size()) {
+      workspace_ = MutableBuffer::Allocate(budget_, ZSTD_estimateDCtxSize());
+      if (!ZSTD_initStaticDCtx(workspace_.data(), workspace_.size()))
+        throw EngineError(ErrorCode::Internal, "could not initialize Zstd decoder workspace");
+    }
+    auto* context = reinterpret_cast<ZSTD_DCtx*>(workspace_.data());
+    if (next_frame_) {
+      const auto status = ZSTD_decompressBegin(context);
+      if (ZSTD_isError(status)) Invalid(ZSTD_getErrorName(status));
+      next_frame_ = false;
+    }
+    const auto needed = ZSTD_nextSrcSizeToDecompress(context);
+    if (!needed || needed > input_.size() - input_position_) Invalid("truncated Zstd page");
+    auto* output = output_.data();
+    if (output_position_) output += output_position_;
+    const auto size = ZSTD_decompressContinue(context, output, output_.size() - output_position_,
+                                            input_.data() + input_position_, needed);
+    if (ZSTD_isError(size)) Invalid(ZSTD_getErrorName(size));
+    input_position_ += needed; output_position_ += size;
+    available_bytes -= std::min(available_bytes, std::max(needed, size));
+    if (!ZSTD_nextSrcSizeToDecompress(context)) {
+      if (input_position_ == input_.size()) {
+        if (output_position_ != output_.size()) Invalid("Parquet page decompressed to an unexpected size");
+        pending_ = false;
+        return true;
+      }
+      next_frame_ = true;
+    }
+  }
+  return false;
+}
+
+ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder,
+    Type type, bool nullable, int64_t rows,
+    Codec codec, ValueEncoding encoding)
+    : budget_(std::move(budget)), decoder_(decoder), codec_(codec), type_(type), encoding_(encoding), rows_left_(rows),
+      nullable_(nullable) {
+  if ((type != Type::Int64 && type != Type::Date32 && type.id() != TypeId::Decimal128) ||
+      !encoding.bytes || encoding.bytes > 16 ||
+      (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
+    throw EngineError(ErrorCode::Type, "unsupported Parquet column type");
+}
+
+bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes) {
+  while (!page_left_) {
+    if (decoding_) {
+      if (!decoder_.Advance(decode_bytes)) return false;
+      encoded_.data = std::move(decoded_).Freeze();
+      decoding_ = false;
+      FinishPage(std::move(encoded_));
+      continue;
+    }
+    page_ = {};
+    plain_ = nullptr;
+    borrowed_ = false;
+    if (!input.Prepare()) return false;
+    LoadPage(input.Take());
+  }
+  return true;
+}
+
+void ColumnReader::LoadPage(Page page) {
+  const bool dictionary = page.type == format::PageType::DICTIONARY_PAGE;
+  const bool v2 = page.type == format::PageType::DATA_PAGE_V2;
+  if (!dictionary && !v2 && page.type != format::PageType::DATA_PAGE) return;
+  if (page.num_values < 0 || (!dictionary && page.num_values > rows_left_))
+    Invalid("Parquet page exceeds its declared row count");
+  if (dictionary) {
+    if (seen_dictionary_ || seen_data_) Invalid("invalid Parquet dictionary page order");
+    if (page.encoding != format::Encoding::PLAIN &&
+        page.encoding != format::Encoding::PLAIN_DICTIONARY)
+      Invalid("invalid Parquet dictionary encoding");
+  }
+  int32_t levels_bytes = 0;
+  if (v2) {
+    if (page.repetition_bytes < 0 || page.definition_bytes < 0 ||
+        page.repetition_bytes > page.uncompressed_size ||
+        page.definition_bytes > page.uncompressed_size - page.repetition_bytes ||
+        page.num_rows != page.num_values || page.num_nulls < 0 ||
+        page.num_nulls > page.num_values || (!nullable_ && page.num_nulls != 0))
+      Invalid("invalid flat Parquet V2 page");
+    levels_bytes = page.repetition_bytes + page.definition_bytes;
+  }
+  const bool compressed = codec_ == Codec::Zstd && (!v2 || page.compressed);
+  if (compressed) {
+    if (levels_bytes > page.data.size()) Invalid("truncated Parquet V2 levels");
+    auto decoded = MutableBuffer::Allocate(budget_, page.uncompressed_size);
+    if (levels_bytes) std::memcpy(decoded.data(), page.data.data(), levels_bytes);
+    const auto size = page.uncompressed_size - levels_bytes;
+    // Some writers use a zero-length compressed area for all-null V2 pages.
+    if (size) {
+      encoded_ = std::move(page);
+      decoded_ = std::move(decoded);
+      decoder_.Begin({encoded_.data.data() + levels_bytes, encoded_.data.size() - levels_bytes},
+                     {decoded_.data() + levels_bytes, static_cast<std::size_t>(size)});
+      decoding_ = true;
+      return;
+    }
+    page.data = std::move(decoded).Freeze();
+  }
+  FinishPage(std::move(page));
+}
+
+void ColumnReader::FinishPage(Page page) {
+  const bool dictionary = page.type == format::PageType::DICTIONARY_PAGE;
+  const bool v2 = page.type == format::PageType::DATA_PAGE_V2;
+  int32_t levels_bytes = v2 ? page.repetition_bytes + page.definition_bytes : 0;
+  if (page.data.size() != static_cast<std::size_t>(page.uncompressed_size))
+    Invalid("Parquet page size disagrees with header");
+  page_ = std::move(page.data);
+  const auto* data = reinterpret_cast<const uint8_t*>(page_.data());
+  const auto bytes = static_cast<int32_t>(page_.size());
+  if (dictionary) {
+    const auto dictionary_bytes = uint64_t(page.num_values) * encoding_.bytes;
+    if (dictionary_bytes > page_.size()) Invalid("truncated Parquet dictionary");
+    dictionary_ = page_.Slice(0, dictionary_bytes);
+    dictionary_size_ = page.num_values;
+    seen_dictionary_ = true;
+    return;
+  }
+  seen_data_ = true;
+  page_left_ = page.num_values;
+  legacy_levels_ = nullptr;
+  legacy_offset_ = 0;
+  if (nullable_) {
+    if (v2) definitions_.Reset({data + page.repetition_bytes, std::size_t(page.definition_bytes)}, 1);
+    else if (page.definition_encoding == format::Encoding::RLE) {
+      if (bytes < 4) Invalid("truncated Parquet definition length");
+      uint32_t length;
+      std::memcpy(&length, data, sizeof(length));
+      if (length > static_cast<uint32_t>(bytes - 4)) Invalid("truncated Parquet definition levels");
+      definitions_.Reset({data + 4, length}, 1);
+      levels_bytes = 4 + length;
+    } else if (page.definition_encoding == format::Encoding::BIT_PACKED) {
+      levels_bytes = (int64_t(page_left_) + 7) / 8;
+      if (levels_bytes > bytes) Invalid("truncated Parquet packed levels");
+      legacy_levels_ = data;
+    } else throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet definition encoding");
+  }
+  plain_ = nullptr;
+  delta_active_ = false;
+  switch (page.encoding) {
+    case format::Encoding::DELTA_BINARY_PACKED:
+      if (encoding_.big_endian || encoding_.bytes > 8) Invalid("Parquet delta encoding requires integer storage");
+      delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, encoding_.bytes * 8, page.num_values);
+      if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
+        Invalid("Parquet delta count disagrees with V2 null count");
+      delta_active_ = true;
+      break;
+    case format::Encoding::PLAIN:
+      plain_ = data + levels_bytes;
+      plain_bytes_ = bytes - levels_bytes;
+      break;
+    case format::Encoding::RLE_DICTIONARY:
+    case format::Encoding::PLAIN_DICTIONARY:
+      if (!seen_dictionary_) Invalid("Parquet dictionary indices precede dictionary");
+      if (bytes == levels_bytes) indices_.Reset({}, 0);  // All-null pages may omit indices.
+      else indices_.Reset({data + levels_bytes + 1, std::size_t(bytes - levels_bytes - 1)}, data[levels_bytes]);
+      break;
+    default:
+      throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet data encoding");
+  }
+  borrowed_ = !nullable_ && plain_ && !encoding_.big_endian &&
+              std::endian::native == std::endian::little;
+}
+
+template <class Word>
+void ColumnReader::ReadValues(Word* out, int count) {
+  if (delta_active_) {
+    if constexpr (sizeof(Word) <= 8) delta_.Read({out, std::size_t(count)});
+    else Invalid("Parquet delta encoding requires integer storage");
+  } else if (plain_) {
+    const int64_t bytes = int64_t(count) * encoding_.bytes;
+    if (bytes > plain_bytes_) Invalid("truncated Parquet PLAIN values");
+    if (!encoding_.big_endian && std::endian::native == std::endian::little) {
+      if (bytes) std::memcpy(out, plain_, bytes);
+    } else VisitDecoder<Word>(encoding_, [&](auto decode) {
+      for (int i = 0; i < count; ++i) out[i] = decode(reinterpret_cast<const std::byte*>(plain_) + std::size_t(i) * encoding_.bytes);
+    });
+    plain_ += bytes;
+    plain_bytes_ -= bytes;
+  } else {
+    const auto* dictionary = dictionary_.data();
+    std::array<uint32_t, 1024> indices;
+    VisitDecoder<Word>(encoding_, [&](auto decode) {
+      while (count) {
+        const auto n = std::min<int>(count, indices.size());
+        ReadIndices(std::span(indices).first(n));
+        for (int i = 0; i < n; ++i) out[i] = decode(dictionary + std::size_t(indices[i]) * encoding_.bytes);
+        out += n; count -= n;
+      }
+    });
+  }
+}
+
+void ColumnReader::ReadIndices(std::span<uint32_t> out) {
+  indices_.Read(out);
+  const auto size = dictionary_size_;
+  if (std::any_of(out.begin(), out.end(), [size](auto index) { return index >= size; }))
+    Invalid("Parquet dictionary index out of bounds");
+}
+
+
+int ColumnReader::ReadLevels(int count, std::pmr::vector<int16_t>& levels) {
+  if (!nullable_) return count;
+  levels.resize(count);
+  if (legacy_levels_) {
+    for (auto& level : levels) {
+      level = (legacy_levels_[legacy_offset_ / 8] >> (7 - legacy_offset_ % 8)) & 1;
+      ++legacy_offset_;
+    }
+  } else definitions_.Read(levels);
+  int present = 0;
+  for (int i = 0; i < count; ++i) present += levels[i];
+  return present;
+}
+
+Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels) {
+  switch (StorageWidth()) {
+    case 4: return ReadTyped<int32_t>(count, levels);
+    case 8: return ReadTyped<int64_t>(count, levels);
+    default: return ReadTyped<Int128>(count, levels);
+  }
+}
+
+template <class Word>
+Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels) {
+  if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet read count");
+  if (borrowed_ && count <= static_cast<uint32_t>(page_left_)) {
+    const auto bytes = std::size_t(count) * sizeof(Word);
+    if (bytes > static_cast<std::size_t>(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
+    auto values = page_.Slice(reinterpret_cast<const std::byte*>(plain_) - page_.data(), bytes);
+    plain_ += bytes;
+    plain_bytes_ -= bytes;
+    page_left_ -= count;
+    rows_left_ -= count;
+    return {std::move(values), {}, 0, PrivateWidth()};
+  }
+  auto values = MutableBuffer::Allocate(budget_, std::size_t(count) * sizeof(Word));
+  auto* decoded = reinterpret_cast<Word*>(values.data());
+  int present = ReadLevels(count, levels);
+  const bool has_nulls = present != static_cast<int>(count);
+  MutableBuffer validity;
+  std::byte* valid = nullptr;
+  if (has_nulls) {
+    validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
+    valid = validity.data();
+    std::memset(valid, 0, validity.size());
+  }
+  ReadValues(decoded, present);
+  if (has_nulls) {
+    for (int i = count; i-- > 0;) {
+      if (levels[i]) {
+        decoded[i] = decoded[--present];
+        valid[i / 8] |= std::byte(1U << (i % 8));
+      } else decoded[i] = 0;
+    }
+  }
+  if (delta_active_ && page_left_ == count && delta_.remaining())
+    Invalid("Parquet delta count disagrees with definition levels");
+  page_left_ -= count;
+  rows_left_ -= count;
+  return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, PrivateWidth()};
+}
+
+Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> selection,
+    std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
+  if (selection.size() == count) return Read(count, levels);
+  switch (StorageWidth()) {
+    case 4: return ReadSelectedTyped<int32_t>(count, selection, levels, indices);
+    case 8: return ReadSelectedTyped<int64_t>(count, selection, levels, indices);
+    default: return ReadSelectedTyped<Int128>(count, selection, levels, indices);
+  }
+}
+
+template <class Word>
+Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,
+    std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
+  if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet read count");
+  // Selection comes from the filter kernel: ascending, unique, and within count.
+  MutableBuffer values;
+  if (!selection.empty()) values = MutableBuffer::Allocate(budget_, selection.size() * sizeof(Word));
+  auto* decoded = reinterpret_cast<Word*>(values.data());
+  const int present = ReadLevels(count, levels);
+  const bool has_nulls = present != static_cast<int>(count);
+  MutableBuffer validity;
+  std::byte* valid_bits = nullptr;
+  if (has_nulls && !selection.empty()) {
+    validity = MutableBuffer::Allocate(budget_, (selection.size() + 7) / 8);
+    valid_bits = validity.data();
+    std::memset(valid_bits, 0, validity.size());
+  }
+  std::size_t selected = 0;
+  const std::byte* dictionary = nullptr;
+  if (plain_) {
+    if (int64_t(present) * encoding_.bytes > plain_bytes_)
+      Invalid("truncated Parquet PLAIN values");
+  } else if (!delta_active_) {
+    dictionary = dictionary_.data();
+    indices.resize(present);
+    ReadIndices(indices);
+  }
+  uint32_t consumed = 0;
+  VisitDecoder<Word>(encoding_, [&](auto decode) {
+    auto gather = [&](uint32_t row, int packed, bool valid) {
+      if (selected == selection.size() || selection[selected] != row) return;
+      Word value = 0;
+      if (valid) {
+        if (plain_) value = decode(reinterpret_cast<const std::byte*>(plain_) + std::size_t(packed) * encoding_.bytes);
+        else if (delta_active_) {
+          delta_.Skip(packed - consumed);
+          if constexpr (sizeof(Word) <= 8) delta_.Read({&value, 1});
+          else Invalid("Parquet delta encoding requires integer storage");
+          consumed = packed + 1;
+        } else value = decode(dictionary + std::size_t(indices[packed]) * encoding_.bytes);
+        if (has_nulls) valid_bits[selected / 8] |= std::byte(1U << (selected % 8));
+      }
+      decoded[selected++] = value;
+    };
+    if (selected < selection.size() && selection[selected] < count) {
+      if (has_nulls) {
+        int packed = 0;
+        for (int i = 0; i < count; ++i) {
+          gather(i, packed, levels[i] != 0);
+          packed += levels[i];
+        }
+      } else {
+        while (selected < selection.size() && selection[selected] < count) {
+          const auto row = selection[selected];
+          gather(row, row, true);
+        }
+      }
+    }
+  });
+  if (plain_) {
+    plain_ += std::size_t(present) * encoding_.bytes;
+    plain_bytes_ -= present * encoding_.bytes;
+  } else if (delta_active_) {
+    delta_.Skip(present - consumed);
+    if (page_left_ == count && delta_.remaining()) Invalid("Parquet delta count disagrees with definition levels");
+  }
+  page_left_ -= count;
+  rows_left_ -= count;
+  return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, PrivateWidth()};
+}
+}  // namespace quixote::detail::parquet_scan

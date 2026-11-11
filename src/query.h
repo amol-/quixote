@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "quixote/query.h"
+#include "sink.h"
+
+namespace quixote::detail {
+struct Input;
+// Private completion handle: Python polls the same collecting sink used by C++.
+class Collection {
+ public:
+  ~Collection();
+  Collection(Collection&&) noexcept;
+  Collection& operator=(Collection&&) noexcept;
+  bool WaitFor(std::chrono::milliseconds duration);
+  Table Finish();
+  void Close();
+ private:
+  friend struct QueryAccess;
+  explicit Collection(std::unique_ptr<StreamData> data);
+  std::unique_ptr<StreamData> data_;
+};
+struct QueryAccess {
+  static Query Make(const Session&, std::shared_ptr<Input>);
+  static Collection StartCollect(const Query&, ExecutionOptions = {});
+  static const Schema& OutputSchema(const Query&);
+  static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, ExecutionOptions = {});
+};
+}  // namespace quixote::detail

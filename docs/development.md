@@ -1,0 +1,478 @@
+# Development
+
+Research builds and benchmarks use the [experiment runner](experiments.md),
+with readable recipes and explicit local host paths.
+
+The initial local baseline uses GCC 15.2/libstdc++, CMake 4.2.3, Ninja 1.13.2,
+uv 0.13.0 and regular CPython 3.14.4 on Linux. Use uv for all Python commands. `.venv` is the environment created by uv.
+Installations stay in this checkout;
+the host compiler and libc are not a hermetic release SDK.
+
+Apple builds require macOS 14.0 or newer for libc++ PMR. Standalone CMake
+defaults to that deployment target and rejects lower targets from either the
+cache or environment. The Mac packaging override sets the same CMake target
+and wheel tag without requiring the release wrapper.
+
+CMake uses ccache when it is on `PATH` or installed as `prefix/ccache/ccache`.
+The launcher caps the shared host cache at 8 GiB and hashes compiler contents.
+Use the same launcher for research configurations; do not create a cache per
+experiment. Check actual hits with `prefix/ccache/ccache --show-stats` after a
+rebuild. Optimization flags and debug paths are unchanged. C++ module scanning
+is disabled by default: the project has no modules, and GCC's scan flags bypass
+the cache. The standalone consumer fixture sets this explicitly because it
+does not inherit development settings from the installed SDK.
+
+For a local Linux x86-64 installation of the qualified ccache 4.14.2 binary:
+
+```sh
+mkdir -p prefix/ccache
+curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/ccache.tar.xz
+printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/ccache.tar.xz | sha256sum --check
+tar -xJf prefix/ccache/ccache.tar.xz -C prefix/ccache --strip-components=1
+export PATH="$PWD/prefix/ccache:$PATH"
+```
+
+On macOS use the upstream Darwin universal binary in the same local layout.
+The compiler cache is a development tool, not a library or wheel dependency.
+
+Linux development presets use mold with GCC/Clang. Install the pinned upstream
+[mold 3.0.0 binary](https://github.com/rui314/mold/releases/tag/v3.0.0) locally:
+
+```sh
+mkdir -p prefix/mold
+curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold-3.0.0-x86_64-linux.tar.gz
+printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold-3.0.0-x86_64-linux.tar.gz | sha256sum --check
+tar -xzf prefix/mold-3.0.0-x86_64-linux.tar.gz -C prefix/mold --strip-components=1
+```
+
+CMake finds `ld.mold` on `PATH` or in `prefix/mold/bin` and passes its directory
+to the compiler driver at link time. Verify the actual linker with
+`readelf -p .comment build/dev/error_test`. An explicit `CMAKE_LINKER_TYPE`
+overrides this development default. macOS keeps its native linker, and normal
+library/package builds keep the consumer's toolchain. Research configurations
+must select mold explicitly and record the link flags; preserve qualified
+control images before relinking. A linker change does not establish query speed.
+
+```sh
+uv python install --install-dir prefix/python --no-bin 3.14.4
+UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv sync --managed-python --locked --no-install-project --group dev --group interop
+cmake --preset dev
+cmake --build --preset dev
+ctest --preset dev --output-on-failure
+uv pip install --no-build-isolation --no-deps -e .
+QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
+```
+
+The lock includes build dependencies and optional Arrow/Polars test consumers.
+The package itself has no Python runtime dependencies. Native configuration uses
+the venv's Python and installed nanobind; it never downloads dependencies.
+
+The `dev` preset builds PIC static `Quixote::core`, `Quixote::thread_pool`,
+`Quixote::interchange` and the Python extension.
+Standalone CMake defaults to Python disabled. Only implemented components have
+targets. The shared-library consumer tests throw and catch the public engine
+exception under hidden default visibility, both through a linked library and
+through a separately loaded library containing its own static engine copy.
+Linux native sanitizers use the full standalone qualification recipe. It
+requires Parquet enabled and the optional Arrow/TBB/reference tests disabled;
+registry validation rejects missing or unexpected tests. Run one executable at a
+time rather than linking the entire sanitizer suite:
+
+```sh
+uv run --no-sync python scripts/workspace.py check
+cmake --preset asan -DQUIXOTE_BUILD_PARQUET=ON \
+  -DQUIXOTE_BUILD_TBB=OFF -DQUIXOTE_BUILD_ARROW_ADAPTER=OFF \
+  -DQUIXOTE_TEST_ARROW_REFERENCE=OFF
+mkdir -p build/qualification
+cat > build/qualification/linux-sanitize-paths.toml <<EOF
+[paths]
+repo = "$PWD"
+source = "$PWD"
+build_directory = "$PWD/build"
+work = "$PWD/build/qualification"
+native_build = "$PWD/build/asan-gcc"
+cmake = "$(command -v cmake)"
+ctest = "$(command -v ctest)"
+[environment]
+ASAN_OPTIONS = "halt_on_error=1:detect_leaks=1"
+UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1"
+EOF
+uv run --no-sync python scripts/experiment.py ctest \
+  tests/qualification/standalone.toml \
+  --paths build/qualification/linux-sanitize-paths.toml \
+  --output build/qualification/linux-sanitize
+```
+
+Use a fresh output directory for changed inputs. After a storage interruption,
+use the same command with `--resume`; the runner checks completed evidence before
+continuing. It reserves 1 GiB of link headroom, retains both typed exception
+consumer images and retires other passing test images only after all targets
+pass. Preserve source pins, flags and results for release qualification. Native
+Apple sanitizers use their qualified toolchain and host-specific environment;
+this Linux command does not qualify Apple or its leak detection.
+
+The `cancellation` and `cancellation_parallel` tests check queued admission,
+retained output and accepted source I/O with one and four CPU workers. TBB builds
+register the corresponding `cancellation_tbb` cases. They reject early drain,
+check exact retained values and verify that the session still accepts queries.
+These diagnostic targets omit linked debug sections so each executable does not
+copy the dependencies' large debug data.
+
+For native cancellation diagnostics, `build/dev/cancellation_test 128 4 2`
+emits JSON samples. Arguments are repetitions, CPU workers and the source's
+deliberate I/O hold in milliseconds. Request, source-hook, source-release and
+drain times are separate. These controlled-source timings do not measure actual
+Parquet I/O or busy CPU cancellation. Use native builds and keep compilation,
+transfers and profiling idle while measuring.
+
+The current sanitizer preset uses GCC's ASan/UBSan: the installed Clang lacks
+compiler-rt. The local uv Python includes the headers absent from system Python.
+
+Build a local wheel using the locked environment and installed CMake/Ninja:
+
+```sh
+uv build --wheel --no-build-isolation --python .venv/bin/python
+uv venv build/wheel-check --python 3.14.4
+uv pip install --python build/wheel-check/bin/python --no-deps dist/quixote_engine-*.whl
+uv run --no-project --python build/wheel-check/bin/python python -I -c 'import quixote; print(quixote.__version__)'
+```
+
+The wheel includes native query execution and Arrow capsule interchange. Run
+`examples/in_memory.py` with the optional PyArrow consumer to check actual values.
+The development build additionally provides `_quixote_test` for real PMR failure
+and Python producer tests; it is not installed in the wheel. The wheel tag
+describes the local OS/CPython ABI. These builds do not establish manylinux,
+abi3, universal macOS binaries or support for older macOS releases.
+
+Install native artifacts into a local prefix and use `find_package(Quixote
+CONFIG REQUIRED)` with `Quixote::core` or `Quixote::interchange`. The package
+exports public headers and static archives; its exceptions carry visible type information so catches
+work across shared libraries built with the same toolchain.
+
+```sh
+cmake --install build/dev --prefix prefix/task6 --component Development
+cmake -S tests/consumer -B build/consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/prefix/task6"
+cmake --build build/consumer
+ctest --test-dir build/consumer --output-on-failure
+```
+
+Changing a pinned dependency requires regenerating `uv.lock`, then rerunning
+the relevant native/package checks. Preserve raw qualification logs under
+`build/task6/logs/` for C interoperability qualification.
+
+The Python binding sanitizer check uses a separate `build/asan-python` configured
+like the native sanitizer build with Python enabled. Install its Python component
+into `prefix/task6-asan`, and copy the package `__init__.py` beside the extension.
+Run Python with `-S` and explicit package paths to avoid the editable import hook
+selecting the unsanitized installed extension. Preload both GCC's `libasan.so`
+and `libstdc++.so`; preloading ASan alone fails its `__cxa_throw` interceptor in
+this Python executable. Set `QUIXOTE_TEST_EXTENSION_DIR` to that sanitizer build.
+Interpreter leak detection is disabled for this mixed third-party process;
+ASan/UBSan checks remain enabled on the engine, bindings and test extension.
+Native CTest continues to use the ordinary sanitizer preset.
+
+## Optional Arrow adapter and full installation check
+
+Point the Arrow preset at the application SDK; the preset keeps Python disabled:
+
+```sh
+export QUIXOTE_ARROW_PREFIX=/path/to/arrow-sdk
+cmake --preset arrow
+cmake --build --preset arrow
+ctest --preset arrow --output-on-failure
+uv run --no-sync python scripts/qualify_install.py --arrow-prefix "$QUIXOTE_ARROW_PREFIX"
+```
+
+The qualification command creates a fresh `build/qualify-install-*` directory and
+preserves all logs. `--work-dir` selects a directory inside
+`--workspace-build-directory`, which defaults to `build`. The latter sets the
+shared storage budget when qualifying a source snapshot outside the checkout.
+Headroom is checked on the build directory's filesystem, using its nearest
+existing parent before the directory is created; `workspace.py status` reports
+that same filesystem.
+Developer CMake builds use the matching `QUIXOTE_WORKSPACE_BUILD_DIRECTORY` option.
+Use `--native-build-dir build/dev` and
+`--wheel-build-dir build/wheel/cp314-cp314-linux_x86_64` to reuse the existing
+build caches with a fresh qualification output directory; both must remain
+inside the budgeted build directory. Qualification uses explicit
+`-O2 -g0 -DNDEBUG` native SDK flags and strips debug sections from consumer/module
+links. This keeps fresh CMake configurations from restoring large template debug
+data; profiling builds retain their separately selected symbols and flags.
+Optional components reset between configurations. The harness verifies an archive of native
+test executables before the next configuration replaces them. After freezing
+completed artifacts, a reused work directory may contain only `sdk-build` and
+`wheel-build` caches. `--native-only` reruns native packages and consumers without
+rebuilding wheels. It installs and relocates native
+packages by moving their generated prefixes, builds standalone consumers, and tests the
+adapter component plus a core-only consumer of the same installation. Native
+and wheel builds allow 1,200 seconds per command; `--build-timeout` changes that
+limit. Other commands retain their 300-second deadline. It builds
+an sdist, builds each wheel from that extracted source archive, and
+advances extracted input timestamps so a reused build recompiles changed sources.
+It installs into fresh uv environments. The bare environment exercises runtime and
+validation without PyArrow; the interop environment uses hash-locked dependencies
+and runs the copied Python suite outside this source tree with PYTHONPATH cleared.
+Fresh processes exercise Quixote/PyArrow/Polars import orders and query teardown.
+Use `--extra-python-test PATH` for experiment-specific checks. The harness copies
+them into its output beside the normal Python suite and rejects name collisions;
+the source snapshot stays unchanged.
+The development fixture extension is supplied explicitly for fault/producer tests
+and is not part of either wheel. ELF or Mach-O dependencies and artifact hashes
+are saved, alongside actual loaded-library checks in Python. The artifact
+manifest also hashes every file in the relocated Development prefixes.
+
+Sanitizer coverage of the optional adapter uses a separate local build with the
+same ASan/UBSan flags as `asan` and `QUIXOTE_BUILD_ARROW_ADAPTER=ON`. It instruments
+Quixote and the adapter; the supplied Arrow SDK is not rebuilt with sanitizers.
+Native Apple qualification uses Apple Clang/libc++ and separate artifacts; see
+the development ledger for the observed platform and test results.
+
+## Optional oneTBB executor
+
+On macOS, supply a native TBB SDK; an Arrow SDK is needed only for optional
+reference/adapter checks. Zstandard builds from the vendored sources with the
+selected compiler. The same installation harness accepts a compatible alternative
+`libtbb.12.dylib`. It uses `ctypes.util.dllist()` to check the runtime actually
+loaded, and `otool`/`dyld_info` for Mach-O dependencies and imports/exports.
+Signed tools can remove inherited `DYLD_*` variables before forwarding them.
+For uv commands, put the selected runtime directory in an environment file and
+use `uv run --env-file`; the qualification harness does this automatically. It
+also runs CTest's listed consumer commands through uv when testing an alternative
+runtime, then checks dyld's report to establish that those consumers loaded it.
+Only expose the TBB directory, since an Arrow SDK path can override PyArrow's
+bundled libraries. All tools, SDKs, Python installations and builds remain local.
+
+The TBB backend is a separate PIC static archive linked to shared oneTBB. Build
+against oneTBB 2023.1 or newer; core-only builds do not discover or link it.
+
+```sh
+export QUIXOTE_TBB_PREFIX=/path/to/tbb-sdk
+cmake --preset tbb
+cmake --build --preset tbb
+ctest --preset tbb --output-on-failure
+```
+
+Installed C++ consumers request `find_package(Quixote CONFIG REQUIRED COMPONENTS
+tbb)`, link `Quixote::tbb`, and call `quixote::MakeTbbRuntime` from
+`<quixote/tbb.h>`. `Runtime::Make` continues to use the plain pool. Quixote checks
+the loaded interface version before creating the arena: it must be at least the
+build interface and have the same interface major. Binary hashes are recorded
+for reproducibility, not used as a compatibility gate.
+
+Build an optional TBB wheel in a separate directory to keep its CMake options
+out of the default wheel's cache:
+
+```sh
+uv build --wheel --no-build-isolation --python .venv/bin/python \
+  --out-dir build/dist-tbb \
+  -C cmake.define.QUIXOTE_BUILD_TBB=ON \
+  -C cmake.define.TBB_DIR="$QUIXOTE_TBB_PREFIX/lib/cmake/TBB" \
+  -C 'build-dir=build/wheel-tbb/{wheel_tag}'
+```
+
+This wheel requires an externally supplied shared TBB runtime; it does not bundle
+one. Use `qe.Runtime(cpu_executor="tbb")` to select it. Unknown executor names
+raise `ValueError`; selecting TBB in the default wheel raises `NotImplementedError`.
+When supplying a loader search path, expose only the required TBB libraries.
+Adding an entire Arrow development SDK to `LD_LIBRARY_PATH` can override
+PyArrow's bundled `libarrow` with a different build having the same SONAME.
+
+An editable development build that enables TBB has the same runtime requirement.
+For local use, pass `-C cmake.define.CMAKE_INSTALL_RPATH=/path/to/tbb-only-runtime`
+to `uv pip install --no-build-isolation --no-deps -e .`, alongside its existing
+build-directory and component settings. The directory should expose only the
+selected TBB runtime. This keeps ordinary `uv run` imports usable without a loader
+environment variable. Keep that absolute development path in the local build
+configuration; distributable wheels must not contain it.
+
+The full installation harness accepts `--tbb-prefix "$QUIXOTE_TBB_PREFIX"` and
+`--tbb-alternative-library /path/to/another/libtbb.so.12`. Both are required for
+TBB qualification. It runs the same native/Python behavioral suites, relocates
+the static SDK, builds TBB and core-only consumers, checks the loaded library
+through process mappings, and reruns Python and native consumers with a different
+compatible runtime preloaded. The Python suite includes retained streaming,
+SIGINT, source cancellation and Quixote/PyArrow/Polars import orders. The
+`QUIXOTE_TEST_CPU_EXECUTOR` environment variable belongs only to that test harness;
+application selection is always the explicit API argument.
+
+## Optional Parquet reader and writer
+
+The Parquet component builds its private PIC static Zstandard 1.5.7 codec from
+vendored sources. No system package, external codec prefix or download is needed.
+Its upstream archive and file hashes are in `third_party/provenance.json`.
+Apple consumers force-load the hidden codec archive so a host's earlier dylib
+cannot satisfy those calls; Linux uses ordinary static linking.
+
+```sh
+cmake --preset dev -DQUIXOTE_BUILD_PARQUET=ON
+cmake --build --preset dev
+ctest --preset dev --output-on-failure
+```
+
+Independent Arrow/Parquet fixture writers and reference readers are opt-in:
+configure `-DQUIXOTE_TEST_ARROW_REFERENCE=ON` with `Arrow_DIR` and `Parquet_DIR`
+pointing to their existing SDK configurations. The offline corpus and decoder
+checks do not require those libraries. The production component and default
+wheel do not discover or link an Arrow SDK.
+
+Installed C++ consumers request the `parquet` component and link
+`Quixote::parquet`; the exported package carries the private static codec archive.
+Thrift's compact-protocol/memory-transport subset is compiled under a private
+namespace. No Thrift, Boost or Zstd package installation is required. Core-only
+consumers do not load Parquet components; shared TBB remains optional.
+
+Normal `uv build` wheels now include Parquet. PyArrow and Polars are optional
+interchange consumers, not execution dependencies. The development-only TBB
+configuration still requires an external shared TBB runtime.
+
+Pass `--parquet` to `scripts/qualify_install.py` to qualify the native Parquet SDK
+as well as normal Python wheels. No `--arrow-prefix` is required; supplying one
+explicitly enables reference, adapter and host-first coexistence checks. The
+bare wheel round trip uses `tests/python/standalone_parquet.py` and checks exported
+integer values without PyArrow. Interop checks use PyArrow's own libraries rather
+than adding those libraries to the engine loader path. The default wheel suite
+runs with `QUIXOTE_TEST_PARQUET=1`.
+
+The optional [query benchmark harness](../benchmarks/README.md) compares native
+execution with the preserved Acero controls and can record separate CPU profiles
+and I/O/CPU traces. It is disabled in normal builds and adds no core dependency.
+
+## Wheel candidates
+
+Runtime metadata and CMake accept Python 3.11 and newer. Developer/research tools
+still run on Python 3.14; artifact archiving uses its standard-library Zstd module.
+Select a different qualification runtime with `scripts/qualify_install.py
+--python /path/to/runtime-venv/bin/python`. Keep build tools installed in that
+venv and invoke the driver through the normal Python 3.14 uv environment. The
+driver preserves the venv path when selecting CMake/build/test interpreters.
+
+The release group pins cibuildwheel 4.3.5. Build candidates from an sdist:
+
+```sh
+uv sync --inexact --group release --no-install-project
+uv build --sdist --out-dir build/release/sdist
+uv run --no-sync python scripts/build_wheels.py \
+  --sdist build/release/sdist/quixote_engine-0.1.0a1.tar.gz \
+  --only cp311-manylinux_x86_64 --output-dir build/release/wheels
+```
+
+The Linux runner mounts the existing local ccache/mold tools and shared compiler
+cache into the digest-pinned manylinux image. The cache stays capped at 8 GiB;
+four compilation jobs and baseline x86-64 flags are explicit. The host root is
+not mounted. Container cache writes use the host's group and a writable group
+mask. Each repaired wheel runs `tests/wheel/run.py` outside the source checkout.
+It checks bare Parquet/value/lifetimes before installing locked test consumers,
+then runs the complete runtime suite with PyArrow and Polars. The private native
+test fixture reuses the wheel's build cache, selecting the test environment's
+Ninja after uv removes the isolated build environment. Receipts identify the
+installed module and actual Arrow libraries. The loader audit records the
+interpreter baseline before importing Quixote; Python itself can load Zstd.
+Omit `--only` to run all four Linux cells. The runner does not upload artifacts.
+
+The configuration selects CPython 3.11–3.14 for Linux x86-64 and native macOS
+arm64. On a native Apple machine, the same entry point uses uv and the locked
+delocate dependency. Supply local interpreters explicitly; no system framework
+Python installation is needed. For one runtime:
+
+```sh
+UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python install --no-bin 3.11
+uv run --no-sync python scripts/build_wheels.py \
+  --sdist build/release/sdist/quixote_engine-0.1.0a1.tar.gz \
+  --only cp311-macosx_arm64 --output-dir build/release/wheels \
+  --python "$(UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python find --managed-python 3.11)"
+```
+
+For the full native matrix, omit `--only` and repeat `--python` with the four
+3.11–3.14 interpreter paths. The runner checks versions/architecture before
+building, targets macOS 14.0/arm64, repairs with delocate and tests the repaired
+wheel in a fresh uv environment. It reuses one cache under
+`build/release/native/source/`; the source archive must match those staged files
+on subsequent invocations. Output includes JUnit results and explicit CMake/Ninja
+flags. Temporary test environments are removed; required wheels and evidence
+stay available for freezing. Current qualification scope is in
+[the status ledger](development-progress.md).
+
+The Apple floor is 14.0 because the engine imports libc++ PMR runtime symbols.
+libc++ deliberately omits PMR availability annotations, so compiling/linking for
+11.0 and passing delocate is insufficient. The runner checks the toolchain's
+PMR availability macro at the configured target before building. See
+[LLVM's availability definitions](https://github.com/llvm/llvm-project/blob/main/libcxx/include/__configuration/availability.h).
+
+For final candidate identity, qualification and eventual publication, follow
+[alpha release preparation](releasing.md). Candidate jobs do not upload packages.
+
+## Workspace upkeep
+
+The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one sdist,
+then four repaired/tested cells on each of Linux and native Apple. It uses the
+existing release entry point, workspace-local uv interpreters and pinned local
+ccache/mold downloads. A final job runs `scripts/wheel_manifest.py` to reject
+missing/extra cells, wrong source identities, failed receipts, changed module
+payloads and inconsistent metadata/tags/notices. Source, candidate and manifest
+artifacts are retained for seven days. There is no PyPI upload step. The workflow
+runs for pull requests or manual dispatch once available on the remote branch;
+current execution status is in [the development ledger](development-progress.md).
+
+Disposable GitHub Actions jobs select an 8 GiB build budget, 4 GiB minimum free
+space and 2 GiB ccache through `GITHUB_ACTIONS=true`, including inside the Linux
+build container. These limits fit the smaller hosted disks. Developer/research
+hosts keep the 80/50/8 GiB policy below; do not enable CI mode for local research.
+
+Keep current rules in `AGENTS.md`, contracts in the component documentation and
+current results/open issues in `docs/development-progress.md`. Detailed run
+history and frozen evidence belong in the sibling research workspace, with links
+from the status page. Keep failed and adverse measurements as well as successes.
+
+Build output has an 80 GiB budget. Keep at least 50 GiB free on its filesystem.
+Run `uv run --no-sync python scripts/workspace.py status` to inspect usage and
+`check` before any build. Development presets check at configuration and before
+compilation; the installation harness checks before creating a run directory.
+These are preflight limits, not filesystem quotas. A failing check requires
+cleanup before another build starts.
+
+Reuse the preset directories and one current experiment workspace. Keep only
+the current baseline/candidate binaries unpacked. Source snapshots must exclude
+build output, virtual environments and caches. Use uv's package cache and one
+shared, bounded ccache instead of copying environments between experiments.
+
+After qualification, freeze exact commands, source revisions, measured binaries,
+inputs, failures and manifests in one compressed bundle in the research workspace.
+Do not archive rebuildable intermediates or whole virtual environments; retain dependency
+lockfiles and qualified package artifacts instead. Verify the
+archive checksum and member manifest before removing duplicate unpacked artifacts
+or transport archives. Record which archive/member restores each removed control.
+The experiment runner refuses directory captures containing `CMakeCache.txt`,
+`build.ninja` or `pyvenv.cfg` before writing the archive. Select required flag
+files, SDKs and images explicitly instead of capturing a generated tree.
+Historical builds need not remain runnable. Keep compiler intermediates only in
+active configurations; captured inspection/JIT objects remain evidence.
+Routine passing-test executables are the exception to binary retention: the
+bounded CTest runner retains their capsules only until the whole suite succeeds,
+then keeps source pins, commands, results and image manifests without those
+capsules. Explicitly retain calibration targets with `ctest.retain_images`.
+Measured binaries, controls, failures, SDKs and wheels remain recoverable.
+The research archive's approved retirement inventory records older test capsules
+removed under the same policy; historical indices are unchanged and may refer to
+these intentionally retired images.
+
+Frozen artifacts may share hardlinks. Deduplication keeps every historical path
+and byte, but writing one linked file would affect its copies. Restore or copy
+evidence into an active workspace before modifying it. For a bounded cleanup,
+use the installed `hardlink` CLI: first list duplicates with `--list-duplicates`,
+then restrict application to those exact frozen paths. Use `--method memcmp`
+and `--respect-xattrs`; preserve modes and ownership. Record SHA256 hashes before
+and after, and verify every path. Exclude source snapshots and environments.
+Do not consolidate active build or launch paths with frozen controls.
+
+After freezing required artifacts, clear a reusable build with
+`ninja -C build/dev -t clean` (or the corresponding sanitizer/experiment directory).
+Ninja's clean tool works even when the storage guard rejects another build.
+It keeps the source and build rules; the next build can reuse cached compilation.
+Remove completed package run directories by exact path after freezing them.
+
+The installation harness creates `build/qualify-install-*` runs. Preserve its
+`qualified-artifacts.json` files in the frozen bundle, then remove disposable
+environments and build output. Failed runs retain logs and source; keeping an
+entire failed environment is unnecessary. Rerun `scripts/qualify_install.py`
+through uv to qualify again. Never remove source, canonical frozen evidence,
+active environments or toolchain/codec prefixes during cleanup.

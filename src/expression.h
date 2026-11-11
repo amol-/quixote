@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <optional>
+#include "quixote/batch.h"
+#include "quixote/expression.h"
+#include "decimal.h"
+
+namespace quixote::detail {
+enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
+                Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull };
+struct ExprNode {
+  Op op;
+  std::string name;
+  int64_t value = 0;
+  Type type = Type::Int64;
+  std::shared_ptr<const ExprNode> left, right;
+  Int128 decimal = 0;
+};
+struct ExprAccess {
+  static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
+  static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
+};
+struct BoundExpr {
+  Op op;
+  Type type;
+  bool nullable;
+  std::size_t column = 0;
+  int64_t value = 0;
+  std::shared_ptr<const BoundExpr> left, right;
+  Int128 decimal = 0;
+};
+struct BoundPlan {
+  Schema schema;
+  std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
+  bool aggregate = false;
+  std::vector<std::shared_ptr<const BoundExpr>> keys;
+  std::shared_ptr<const BoundPlan> upstream;
+  std::optional<uint64_t> row_limit;
+};
+BoundPlan BindInput(const Schema& schema);
+BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
+BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
+BoundPlan BindLimit(const BoundPlan& input, uint64_t rows);
+BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
+                      const std::vector<Expr>& aggregates);
+struct ScanProjection {
+  bool filtering;
+  std::vector<std::size_t> filters, outputs;
+  bool preserve_storage = false;
+};
+// Predicates and values are remapped to their respective input column lists.
+ScanProjection PruneInput(BoundPlan& plan);
+
+}  // namespace quixote::detail

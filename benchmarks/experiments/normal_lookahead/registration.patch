@@ -1,0 +1,5 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -424,0 +425,2 @@
++
++include(benchmarks/experiments/deferred_payload/tests.cmake)

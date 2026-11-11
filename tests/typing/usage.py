@@ -1,0 +1,33 @@
+"""Public query workflow checked by ty; no third-party type stubs required."""
+from pathlib import Path
+from typing import assert_type
+
+import quixote as qe
+
+
+def inspect_query(input: object, output: Path) -> None:
+    with qe.Runtime(cpu_threads=2, memory_limit="16 MiB") as runtime:
+        with qe.Session(runtime, query_memory_limit="4 MiB") as session:
+            query = session.from_arrow(input).filter((qe.col("x") != 2) & qe.col("x").is_not_null())
+            assert_type((True | qe.col("flag")) & ~qe.col("flag"), qe.Expr)
+            assert_type(qe.col("x").is_null(), qe.Expr)
+            selected = query.select("x", (qe.col("x") - 1).alias("previous"))
+            assert_type(selected, qe.Query)
+            assert_type(selected.limit(3), qe.Query)
+            assert_type(selected.schema.fields, tuple[qe.Field, ...])
+            assert_type(selected.schema.metadata, tuple[tuple[bytes, bytes], ...])
+            assert_type(selected.schema.fields[0].type.id, qe.TypeId)
+            result = selected.collect(max_contexts=1)
+            assert_type(result, qe.Result)
+            for batch in result.iter_batches():
+                assert_type(batch, qe.Batch)
+                assert_type(batch.num_rows, int)
+            with selected.stream() as stream:
+                for batch in stream:
+                    assert_type(batch.schema, qe.Schema)
+            selected.sink_parquet(output, compression="zstd")
+            assert_type(session.scan_parquet(output, columns=["x"]), qe.Query)
+            summary = query.group_by("x").agg(qe.count_rows().alias("rows"))
+            summary = summary.filter(qe.col("rows") > 0).select("x", (qe.col("rows") + 1).alias("n"))
+            assert_type(summary, qe.Query)
+            assert_type(runtime.stats()["held_bytes"], int)

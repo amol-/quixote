@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "quixote/export.h"
+
+namespace quixote {
+using Metadata = std::vector<std::pair<std::string, std::string>>;
+enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128 };
+class QUIXOTE_EXPORT Type {
+ public:
+  constexpr Type() = default;
+  static const Type Int64, Boolean, Date32;
+  static Type Decimal128(int precision, int scale);
+  constexpr TypeId id() const noexcept { return id_; }
+  constexpr int precision() const noexcept { return precision_; }
+  constexpr int scale() const noexcept { return scale_; }
+  constexpr bool operator==(const Type&) const = default;
+ private:
+  constexpr Type(TypeId id, uint8_t precision = 0, uint8_t scale = 0)
+      : id_(id), precision_(precision), scale_(scale) {}
+  TypeId id_ = TypeId::Int64;
+  uint8_t precision_ = 0, scale_ = 0;
+};
+inline constexpr Type Type::Int64{TypeId::Int64};
+inline constexpr Type Type::Boolean{TypeId::Boolean};
+inline constexpr Type Type::Date32{TypeId::Date32};
+struct Field {
+  std::string name;
+  Type type;
+  bool nullable = true;
+  Metadata metadata;
+  bool operator==(const Field&) const = default;
+};
+struct Schema {
+  std::vector<Field> fields;
+  Metadata metadata;
+  bool operator==(const Schema&) const = default;
+};
+
+namespace detail {
+struct BatchData;
+struct BatchAccess;
+struct TableData;
+struct TableAccess;
+}
+
+class QUIXOTE_EXPORT Batch {
+ public:
+  // Copying also handles rvalues: immutable handles always remain usable.
+  Batch(const Batch&) = default;
+  Batch& operator=(const Batch&) = default;
+  uint64_t num_rows() const noexcept;
+  const Schema& schema() const noexcept;
+ private:
+  friend struct detail::BatchAccess;
+  explicit Batch(std::shared_ptr<const detail::BatchData> data);
+  std::shared_ptr<const detail::BatchData> data_;
+};
+
+class QUIXOTE_EXPORT Table {
+ public:
+  Table(const Table&) = default;
+  Table& operator=(const Table&) = default;
+  static Table FromBatches(Schema schema, std::vector<Batch> batches);
+  uint64_t num_rows() const noexcept;
+  const Schema& schema() const noexcept;
+  std::span<const Batch> batches() const noexcept;
+ private:
+  friend struct detail::TableAccess;
+  explicit Table(std::shared_ptr<const detail::TableData> data);
+  std::shared_ptr<const detail::TableData> data_;
+};
+}  // namespace quixote

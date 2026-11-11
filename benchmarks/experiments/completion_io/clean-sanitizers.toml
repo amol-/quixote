@@ -1,0 +1,5 @@
+# Run after freezing and pruning qualified sanitizer images and archives.
+[[build]]
+name = "remove-rebuildable-sanitizer-output"
+cwd = "$work"
+argv = ["$cmake", "--build", "$san_build", "--target", "clean"]

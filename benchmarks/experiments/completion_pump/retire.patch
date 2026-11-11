@@ -1,0 +1,4 @@
+--- a/src/runtime.cc
++++ b/src/runtime.cc
+@@ -377 +376,0 @@
+-    if (cpu_task) Pump();

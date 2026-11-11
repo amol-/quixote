@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <chrono>
+#include "memory.h"
+
+namespace quixote::detail::parquet_scan {
+// Per-context hysteresis: a single scheduling interruption must not widen reads.
+class ReadAheadPolicy {
+ public:
+  void Observe(std::chrono::nanoseconds elapsed) noexcept {
+    if (preferred_) return;
+    slow_reads_ = elapsed >= std::chrono::microseconds{64} ? slow_reads_ + 1 : 0;
+    preferred_ = slow_reads_ == 2;
+  }
+  bool preferred() const noexcept { return preferred_; }
+ private:
+  uint8_t slow_reads_ = 0;
+  bool preferred_ = false;
+};
+
+// Numeric page fields only; no statistics or public Parquet object model.
+struct Page {
+  Buffer data;
+  int32_t type = 0, encoding = 0, num_values = 0, uncompressed_size = 0;
+  int32_t definition_encoding = 0, num_rows = 0, num_nulls = 0;
+  int32_t definition_bytes = 0, repetition_bytes = 0;
+  bool compressed = true;
+};
+
+// CPU owns decoding state. A pending request allocates storage on first use;
+// its admitted I/O task may allocate/fill it before CPU calls CompleteRead.
+class PageInput {
+ public:
+  static constexpr std::size_t kLookahead = 16 << 10;
+  PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_t length);
+#if defined(__APPLE__)
+  PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
+      : PageInput(std::move(budget), offset, column.size()) { window_ = std::move(column); }
+#endif
+  bool Prepare();
+  Page Take();
+  void EnableReadAhead() noexcept {
+#if defined(__APPLE__)
+    read_ahead_ = true;
+#endif
+  }
+  bool pending() const { return read_bytes_ != 0; }
+  int64_t read_offset() const { return offset_ + prefix_bytes_; }
+  std::span<std::byte> read_buffer();
+  void AdvanceRead(std::size_t bytes);
+  void CompleteRead();
+ private:
+  void Request(std::size_t bytes);
+  std::shared_ptr<QueryBudget> budget_;
+  int64_t offset_, remaining_;
+  Buffer window_;
+  MutableBuffer pending_;
+  Page page_;
+  std::size_t header_bytes_ = 0, page_bytes_ = 0;
+  std::size_t prefix_bytes_ = 0, read_bytes_ = 0;
+#if defined(__APPLE__)
+  bool read_ahead_ = false;
+#endif
+};
+}  // namespace quixote::detail::parquet_scan

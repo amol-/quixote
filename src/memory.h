@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cstddef>
+#include <memory>
+#include <memory_resource>
+#include <optional>
+#include <mutex>
+#include <span>
+#include <utility>
+#include <unordered_map>
+
+#include "quixote/memory.h"
+#include "quixote/error.h"
+
+namespace quixote::detail {
+
+struct MemoryObserver {
+  virtual ~MemoryObserver() = default;
+  virtual void MemoryChanged() noexcept = 0;
+};
+
+// Output retains accounting, but only a weak reference to an admission observer.
+struct MemoryLedger {
+  MemoryStats stats() const;
+  void NotifyRelease() noexcept;
+  mutable std::mutex mutex;
+  MemoryStats counters;
+  std::weak_ptr<MemoryObserver> observer;
+};
+
+class MetadataCharge {
+ public:
+  MetadataCharge(std::shared_ptr<MemoryLedger> ledger, uint64_t bytes);
+  ~MetadataCharge();
+  MetadataCharge(const MetadataCharge&) = delete;
+  MetadataCharge& operator=(const MetadataCharge&) = delete;
+ private:
+  std::shared_ptr<MemoryLedger> ledger_;
+  uint64_t bytes_;
+};
+
+struct BudgetState {
+  BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation);
+  std::shared_ptr<MemoryLedger> ledger;
+  const uint64_t limit;
+  uint64_t used = 0;
+  uint64_t reservation;
+  bool active = true;
+  MetadataCharge metadata;
+};
+
+class QueryBudget {
+ public:
+  QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
+              std::optional<uint64_t> reservation = {});
+  ~QueryBudget();
+  QueryBudget(const QueryBudget&) = delete;
+  QueryBudget& operator=(const QueryBudget&) = delete;
+  void Close() noexcept;
+  bool RestrictRemaining(uint64_t additional_bytes);
+  const std::shared_ptr<BudgetState>& state() const noexcept { return state_; }
+ private:
+  std::shared_ptr<BudgetState> state_;
+};
+
+std::shared_ptr<std::pmr::memory_resource> NewDeleteResource();
+std::size_t CheckedSize(std::size_t count, std::size_t width);
+
+// Unknown or overflowing bounds retain the caller's original query budget.
+class WorkingBound {
+ public:
+  explicit WorkingBound(uint64_t limit) : limit_(limit) {}
+  void Add(uint64_t count, uint64_t width = 1) {
+    if (width && count > (limit_ - bytes_) / width) bytes_ = limit_;
+    else bytes_ += count * width;
+  }
+  uint64_t bytes() const { return bytes_; }
+ private:
+  uint64_t limit_, bytes_ = 0;
+};
+
+// A sealed resource can outlive its query, but its containers must retain it.
+// Use a separate resource for immutable batch descriptors, not query scratch.
+class BudgetResource : public std::pmr::memory_resource {
+ public:
+  explicit BudgetResource(const std::shared_ptr<QueryBudget>& budget,
+      std::shared_ptr<std::pmr::memory_resource> upstream = NewDeleteResource());
+  void Export();
+  const std::shared_ptr<MemoryLedger>& ledger() const noexcept { return state_->ledger; }
+ private:
+  void* do_allocate(std::size_t bytes, std::size_t alignment) override;
+  void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) override;
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
+  std::shared_ptr<BudgetState> state_;
+  std::shared_ptr<std::pmr::memory_resource> upstream_;
+  MetadataCharge metadata_;
+  uint64_t live_bytes_ = 0;
+  std::size_t allocating_ = 0;
+  bool exported_ = false;
+};
+
+// allocate_shared keeps a copy of this allocator until its control block is freed.
+template <class T, std::size_t AllocationBound = 0>
+struct ResourceAllocator {
+  using value_type = T;
+  template <class U> struct rebind { using other = ResourceAllocator<U, AllocationBound>; };
+  explicit ResourceAllocator(std::shared_ptr<BudgetResource> resource) : resource(std::move(resource)) {}
+  template <class U>
+  ResourceAllocator(const ResourceAllocator<U, AllocationBound>& other) : resource(other.resource) {}
+  T* allocate(std::size_t count) {
+    static_assert(!AllocationBound || sizeof(T) <= AllocationBound,
+                  "shared allocation exceeds the prepared working bound");
+    if constexpr (AllocationBound != 0) {
+      if (count != 1) throw EngineError(ErrorCode::Internal, "unexpected shared allocation count");
+    }
+    return static_cast<T*>(resource->allocate(CheckedSize(count, sizeof(T)), alignof(T)));
+  }
+  void deallocate(T* ptr, std::size_t count) noexcept {
+    resource->deallocate(ptr, count * sizeof(T), alignof(T));
+  }
+  template <class U>
+  bool operator==(const ResourceAllocator<U, AllocationBound>& other) const noexcept { return resource == other.resource; }
+  std::shared_ptr<BudgetResource> resource;
+};
+
+class Allocation;
+
+// Immutable views share one allocation owner, including its original full charge.
+class Buffer {
+ public:
+  Buffer() = default;
+  const std::byte* data() const noexcept;
+  std::size_t size() const noexcept { return length_; }
+  Buffer Slice(std::size_t offset, std::size_t length) const;
+  void Export() const;
+  Buffer ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
+                    std::pmr::unordered_map<const void*, Buffer>& owners) const;
+  static Buffer Copy(const std::shared_ptr<QueryBudget>& budget,
+                     std::span<const std::byte> source);
+  static Buffer Import(std::shared_ptr<MemoryLedger> ledger,
+                       std::shared_ptr<void> owner, std::span<const std::byte> bytes);
+  // Identity and full declared extent for a foreign logical import, not physical capacity.
+  std::pair<const void*, std::size_t> ForeignOwner(const MemoryLedger* target) const noexcept;
+ private:
+  friend class MutableBuffer;
+  Buffer(std::shared_ptr<Allocation> owner, std::size_t offset, std::size_t length);
+  std::shared_ptr<Allocation> owner_;
+  std::size_t offset_ = 0;
+  std::size_t length_ = 0;
+};
+
+class MutableBuffer {
+ public:
+  MutableBuffer() = default;
+  MutableBuffer(MutableBuffer&&) noexcept = default;
+  MutableBuffer& operator=(MutableBuffer&&) noexcept = default;
+  MutableBuffer(const MutableBuffer&) = delete;
+  MutableBuffer& operator=(const MutableBuffer&) = delete;
+  static MutableBuffer Allocate(const std::shared_ptr<QueryBudget>& budget,
+      std::size_t bytes, std::size_t alignment = 64,
+      std::shared_ptr<std::pmr::memory_resource> upstream = NewDeleteResource());
+  // Consume an exclusive, unexported allocation from this active budget.
+  // Failure leaves the view unchanged; success restores the full capacity.
+  static MutableBuffer TryReuse(const std::shared_ptr<QueryBudget>& budget,
+      Buffer& buffer, std::size_t min_bytes);
+  std::byte* data() noexcept;
+  std::size_t size() const noexcept;
+  Buffer Freeze() &&;
+ private:
+  explicit MutableBuffer(std::shared_ptr<Allocation> owner);
+  std::shared_ptr<Allocation> owner_;
+};
+
+}  // namespace quixote::detail

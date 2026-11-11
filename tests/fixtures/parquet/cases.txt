@@ -1,0 +1,12 @@
+arrow-v1-plain-fallback values
+arrow-v2-zstd values
+duckdb-uncompressed values
+duckdb-zstd values
+duckdb-v2-delta values
+polars-uncompressed values
+polars-zstd values
+java-tiny-dictionary values
+java-tiny-plain values
+java-required values
+invalid-dictionary-width invalid
+invalid-physical-type invalid

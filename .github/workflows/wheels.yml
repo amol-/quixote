@@ -1,0 +1,190 @@
+name: Wheel candidates
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/prefix/python
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - name: Prepare source and test release tools
+        run: |
+          uv python install --no-bin 3.14.4
+          uv sync --frozen --no-install-project --group release --group docs
+          uv run --no-sync pytest tests/tools/test_workspace.py tests/tools/test_wheel_manifest.py tests/tools/test_build_wheels.py tests/tools/test_macos_wheels.py -q
+          uv run --no-sync python scripts/workspace.py check
+          uv build --sdist --out-dir build/release/source
+      - name: Build release guide from the common source
+        run: |
+          mkdir -p build/release/docs-source
+          tar -xf build/release/source/*.tar.gz -C build/release/docs-source
+          sources=(build/release/docs-source/*)
+          cd "${sources[0]}"
+          uv run --no-project --python "$GITHUB_WORKSPACE/.venv/bin/python" python -m zensical build --strict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quixote-release-docs
+          path: build/release/docs-source/*/build/docs/site/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quixote-source
+          path: build/release/source/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  wheels:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux
+            ccache-archive: ccache-4.14.2-linux-x86_64-glibc.tar.xz
+            ccache-sha: bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160
+          - runner: macos-15
+            platform: macos
+            ccache-archive: ccache-4.14.2-darwin.tar.gz
+            ccache-sha: cf240009630b605b775c7c5c7b7105a3b196c79f31af322c1557969aa28003fc
+    runs-on: ${{ matrix.runner }}
+    env:
+      CCACHE_MAXSIZE: 2GiB
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quixote-source
+          path: build/release/source
+      - name: Prepare workspace-local tools
+        env:
+          CCACHE_ARCHIVE: ${{ matrix.ccache-archive }}
+          CCACHE_SHA: ${{ matrix.ccache-sha }}
+        run: |
+          uv python install --no-bin 3.14.4
+          uv sync --frozen --no-install-project --group release
+          mkdir -p prefix/ccache
+          curl -fL "https://github.com/ccache/ccache/releases/download/v4.14.2/$CCACHE_ARCHIVE" -o prefix/ccache/archive
+          printf '%s  %s\n' "$CCACHE_SHA" prefix/ccache/archive | shasum -a 256 --check
+          tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
+          rm prefix/ccache/archive
+          echo "$PWD/prefix/ccache" >> "$GITHUB_PATH"
+      - name: Prepare Linux linker
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p prefix/mold
+          curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold/archive
+          printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold/archive | shasum -a 256 --check
+          tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
+          rm prefix/mold/archive
+          echo "$PWD/prefix/mold/bin" >> "$GITHUB_PATH"
+      - name: Qualify standalone C++ SDK from the common source
+        run: |
+          mkdir -p build/release/sdk-source
+          tar -xf build/release/source/*.tar.gz -C build/release/sdk-source
+          sources=(build/release/sdk-source/*)
+          uv run --no-sync python "${sources[0]}/scripts/qualify_install.py" \
+            --native-only --parquet --python .venv/bin/python \
+            --work-dir build/release/sdk-qualified \
+            --native-build-dir build/release/sdk-build \
+            --workspace-build-directory build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: quixote-sdk-${{ matrix.platform }}
+          path: |
+            build/release/sdk-qualified/logs/
+            build/release/sdk-qualified/native-*.json
+            build/release/sdk-qualified/native-*.tar.zst
+            build/release/sdk-qualified/relocated-*/
+            build/release/sdk-build/CMakeCache.txt
+            build/release/sdk-build/build.ninja
+            build/release/sdk-build/CMakeFiles/rules.ninja
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build and test Linux candidates
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p build/release/candidates/linux
+          uv run --no-sync python scripts/build_wheels.py \
+            --sdist build/release/source/*.tar.gz \
+            --output-dir build/release/candidates/linux \
+            2>&1 | tee build/release/candidates/linux/build.log
+      - name: Build and test Apple candidates
+        if: runner.os == 'macOS'
+        run: |
+          uv run --no-sync pytest tests/wheel/test_deployment.py -q
+          uv python install --no-bin 3.11.17 3.12.15 3.13.16 3.14.8
+          args=()
+          for version in 3.11.17 3.12.15 3.13.16 3.14.8; do
+            args+=(--python "$(uv python find --managed-python "$version")")
+          done
+          mkdir -p build/release/candidates/macos
+          uv run --no-sync python scripts/build_wheels.py \
+            --sdist build/release/source/*.tar.gz \
+            --output-dir build/release/candidates/macos "${args[@]}" \
+            2>&1 | tee build/release/candidates/macos/build.log
+      - name: Compiler cache statistics
+        if: always()
+        run: prefix/ccache/ccache --show-stats
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: quixote-wheels-${{ matrix.platform }}
+          path: build/release/candidates/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: wheels
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quixote-source
+          path: build/release/source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: quixote-wheels-*
+          path: build/release/candidates
+          merge-multiple: true
+      - name: Verify complete candidate set and execution identities
+        run: |
+          uv python install --no-bin 3.14.4
+          uv sync --frozen --no-install-project --group release
+          uv run --no-sync python scripts/wheel_manifest.py \
+            --source build/release/source/*.tar.gz \
+            --artifacts build/release/candidates \
+            --output build/release/manifest.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quixote-wheel-manifest
+          path: build/release/manifest.json
+          if-no-files-found: error
+          retention-days: 7

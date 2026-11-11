@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+#include "quixote/batch.h"
+#include "quixote/expression.h"
+#include "quixote/runtime.h"
+
+namespace quixote {
+namespace detail { struct Input; }
+class QUIXOTE_EXPORT BatchSource {
+ public:
+  BatchSource() = default;
+  virtual ~BatchSource() = default;
+  virtual const Schema& schema() const = 0;
+  virtual std::optional<Batch> Next() = 0;
+  virtual void RequestCancel() noexcept = 0;
+ private:
+  friend struct detail::Input;
+  std::atomic<bool> used_{false};
+};
+struct ExecutionOptions {
+  std::optional<uint64_t> memory_limit;
+  std::optional<std::size_t> max_contexts;
+};
+namespace detail { struct QueryData; struct StreamData; struct QueryAccess; }
+
+class QUIXOTE_EXPORT ResultStream {
+ public:
+  ~ResultStream();
+  ResultStream(ResultStream&&) noexcept;
+  ResultStream& operator=(ResultStream&&) noexcept;
+  ResultStream(const ResultStream&) = delete;
+  ResultStream& operator=(const ResultStream&) = delete;
+  const Schema& schema() const;
+  std::optional<Batch> Next();
+  bool WaitFor(std::chrono::milliseconds duration);
+  void Close();
+ private:
+  friend class Query;
+  explicit ResultStream(std::unique_ptr<detail::StreamData> data);
+  std::unique_ptr<detail::StreamData> data_;
+};
+
+class QUIXOTE_EXPORT Query {
+ public:
+  Query Filter(Expr predicate) const;
+  Query Select(std::vector<Expr> expressions) const;
+  Query GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const;
+  Query Limit(uint64_t rows) const;
+  const Schema& schema() const noexcept;
+  std::string Explain() const;
+  Table Collect(ExecutionOptions options = {}) const;
+  ResultStream Stream(ExecutionOptions options = {}) const;
+ private:
+  friend struct detail::QueryAccess;
+  explicit Query(std::shared_ptr<const detail::QueryData> data);
+  std::shared_ptr<const detail::QueryData> data_;
+};
+}  // namespace quixote

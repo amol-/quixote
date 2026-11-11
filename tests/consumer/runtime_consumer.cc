@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <iostream>
+#include "check.h"
+#include "quixote/runtime.h"
+#include "quixote/query.h"
+#include "quixote/error.h"
+
+int main() {
+  try {
+    auto runtime = quixote::Runtime::Make({2, 1, 4096});
+    quixote::Session session(runtime, 2048);
+    const quixote::Schema schema{{{"x", quixote::Type::Int64, true, {}}}, {{"source", "consumer"}}};
+    auto result = session.FromTable(quixote::Table::FromBatches(schema, {}))
+        .Select({quixote::CountRows().Alias("rows")}).Collect();
+    CHECK(result.num_rows() == 1);
+    CHECK(result.schema().fields[0].name == "rows");
+    CHECK(!result.schema().fields[0].nullable);
+    CHECK(result.schema().metadata == schema.metadata);
+    session.Close();
+    runtime->Close();
+    runtime->Close();
+    bool rejected = false;
+    try { quixote::Session invalid(runtime, 1024); }
+    catch (const quixote::EngineError& error) {
+      rejected = error.code() == quixote::ErrorCode::Invalid;
+    }
+    CHECK(rejected);
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

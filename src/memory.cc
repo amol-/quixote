@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "memory.h"
+
+#include <cstring>
+#include <limits>
+#include <utility>
+
+#include "quixote/error.h"
+
+namespace quixote::detail {
+namespace {
+
+uint64_t Add(uint64_t a, uint64_t b) {
+  if (b > std::numeric_limits<uint64_t>::max() - a) {
+    throw EngineError(ErrorCode::ResourceLimit, "memory accounting overflow");
+  }
+  return a + b;
+}
+
+void CheckAlignment(std::size_t alignment) {
+  if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+    throw EngineError(ErrorCode::Invalid, "alignment must be a positive power of two");
+  }
+}
+
+std::shared_ptr<BudgetState> State(const std::shared_ptr<QueryBudget>& budget) {
+  if (!budget) throw EngineError(ErrorCode::Invalid, "missing query budget");
+  return budget->state();
+}
+
+// All accounting helpers run under the ledger lock. Foreign allocators never do.
+void ReserveLocked(BudgetState& state, uint64_t bytes) {
+  if (!state.active) throw EngineError(ErrorCode::Invalid, "query budget is closed");
+  if (bytes > state.limit - state.used) {
+    throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded");
+  }
+  if (bytes > state.reservation - state.used) {
+    throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
+  }
+  auto total = Add(state.ledger->counters.working_live_bytes, bytes);
+  state.used += bytes;
+  state.ledger->counters.working_live_bytes = total;
+}
+
+void ReleaseLocked(BudgetState& state, uint64_t bytes, bool exported) noexcept {
+  if (exported) {
+    state.ledger->counters.held_bytes -= bytes;
+  } else {
+    state.used -= bytes;
+    state.ledger->counters.working_live_bytes -= bytes;
+  }
+}
+
+void ExportLocked(BudgetState& state, uint64_t bytes) {
+  auto held = Add(state.ledger->counters.held_bytes, bytes);
+  state.used -= bytes;
+  state.ledger->counters.working_live_bytes -= bytes;
+  state.ledger->counters.held_bytes = held;
+}
+
+}  // namespace
+
+MemoryStats MemoryLedger::stats() const {
+  std::lock_guard lock(mutex);
+  return counters;
+}
+
+void MemoryLedger::NotifyRelease() noexcept {
+  if (auto listener = observer.lock()) listener->MemoryChanged();
+}
+
+MetadataCharge::MetadataCharge(std::shared_ptr<MemoryLedger> ledger, uint64_t bytes)
+    : ledger_(std::move(ledger)), bytes_(bytes) {
+  if (!ledger_) throw EngineError(ErrorCode::Invalid, "missing memory ledger");
+  std::lock_guard lock(ledger_->mutex);
+  ledger_->counters.metadata_logical_bytes = Add(ledger_->counters.metadata_logical_bytes, bytes_);
+}
+
+MetadataCharge::~MetadataCharge() {
+  std::lock_guard lock(ledger_->mutex);
+  ledger_->counters.metadata_logical_bytes -= bytes_;
+}
+
+BudgetState::BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation)
+    : ledger(std::move(ledger)), limit(limit), reservation(reservation),
+      metadata(this->ledger, sizeof(BudgetState)) {}
+
+QueryBudget::QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
+    std::optional<uint64_t> reservation) {
+  const auto grant = reservation.value_or(limit);
+  if (!ledger || limit == 0 || grant == 0 || grant > limit) {
+    throw EngineError(ErrorCode::Invalid, "query budget and ledger must be valid");
+  }
+  state_ = std::make_shared<BudgetState>(std::move(ledger), limit, grant);
+  std::lock_guard lock(state_->ledger->mutex);
+  auto& active = state_->ledger->counters.active_reserved_bytes;
+  active = Add(active, grant);
+}
+
+QueryBudget::~QueryBudget() { Close(); }
+
+bool QueryBudget::RestrictRemaining(uint64_t additional_bytes) {
+  std::lock_guard lock(state_->ledger->mutex);
+  if (!state_->active) return false;
+  const auto unused = state_->reservation - state_->used;
+  if (additional_bytes >= unused) return false;
+  state_->ledger->counters.active_reserved_bytes -= unused - additional_bytes;
+  state_->reservation = state_->used + additional_bytes;
+  return true;
+}
+
+void QueryBudget::Close() noexcept {
+  std::lock_guard lock(state_->ledger->mutex);
+  if (state_->active) {
+    state_->ledger->counters.active_reserved_bytes -= state_->reservation;
+    state_->active = false;
+  }
+}
+
+std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() {
+  static const auto resource = std::shared_ptr<std::pmr::memory_resource>(
+      std::pmr::new_delete_resource(), [](std::pmr::memory_resource*) {});
+  return resource;
+}
+
+std::size_t CheckedSize(std::size_t count, std::size_t width) {
+  if (width != 0 && count > std::numeric_limits<std::size_t>::max() / width) {
+    throw EngineError(ErrorCode::ResourceLimit, "allocation size overflow");
+  }
+  return count * width;
+}
+
+BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
+    std::shared_ptr<std::pmr::memory_resource> upstream)
+    : state_(State(budget)), upstream_(std::move(upstream)),
+      metadata_(state_->ledger, sizeof(BudgetResource)) {
+  if (!upstream_) throw EngineError(ErrorCode::Invalid, "missing upstream allocator");
+}
+
+void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
+  CheckAlignment(alignment);
+  {
+    std::lock_guard lock(state_->ledger->mutex);
+    if (exported_) throw EngineError(ErrorCode::Invalid, "cannot allocate through an exported resource");
+    ReserveLocked(*state_, bytes);
+    live_bytes_ += bytes;
+    ++allocating_;
+  }
+  try {
+    void* ptr = upstream_->allocate(bytes, alignment);
+    std::lock_guard lock(state_->ledger->mutex);
+    --allocating_;
+    return ptr;
+  } catch (...) {
+    std::lock_guard lock(state_->ledger->mutex);
+    ReleaseLocked(*state_, bytes, false);
+    live_bytes_ -= bytes;
+    --allocating_;
+    throw;
+  }
+}
+
+void BudgetResource::do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) {
+  upstream_->deallocate(ptr, bytes, alignment);
+  bool notify;
+  {
+    std::lock_guard lock(state_->ledger->mutex);
+    ReleaseLocked(*state_, bytes, exported_);
+    live_bytes_ -= bytes;
+    notify = exported_;
+  }
+  if (notify) state_->ledger->NotifyRelease();
+}
+
+bool BudgetResource::do_is_equal(const std::pmr::memory_resource& other) const noexcept {
+  return this == &other;
+}
+
+void BudgetResource::Export() {
+  std::lock_guard lock(state_->ledger->mutex);
+  if (exported_) return;
+  if (allocating_ != 0) throw EngineError(ErrorCode::Invalid, "resource allocation is in progress");
+  ExportLocked(*state_, live_bytes_);
+  exported_ = true;
+}
+
+class Allocation {
+ public:
+  Allocation(std::shared_ptr<BudgetState> state, std::size_t bytes,
+      std::size_t alignment, std::shared_ptr<std::pmr::memory_resource> upstream)
+      : ledger_(state->ledger), state_(std::move(state)), upstream_(std::move(upstream)),
+        size(bytes), alignment_(alignment), metadata_(ledger_, sizeof(Allocation)) {
+    CheckAlignment(alignment);
+    if (!upstream_) throw EngineError(ErrorCode::Invalid, "missing upstream allocator");
+    {
+      std::lock_guard lock(ledger_->mutex);
+      ReserveLocked(*state_, size);
+    }
+    try {
+      if (size != 0) data = static_cast<std::byte*>(upstream_->allocate(size, alignment));
+    } catch (...) {
+      std::lock_guard lock(ledger_->mutex);
+      ReleaseLocked(*state_, size, false);
+      throw;
+    }
+  }
+  Allocation(std::shared_ptr<MemoryLedger> ledger, std::shared_ptr<void> owner,
+             std::span<const std::byte> bytes)
+      : ledger_(std::move(ledger)), external_owner_(std::move(owner)),
+        data(const_cast<std::byte*>(bytes.data())), size(bytes.size()),
+        metadata_(ledger_, sizeof(Allocation)) {
+    if (bytes.size() != 0 && (external_owner_.use_count() == 0 || !data)) {
+      throw EngineError(ErrorCode::Invalid, "imported bytes need an owner and data");
+    }
+    std::lock_guard lock(ledger_->mutex);
+    auto& imported = ledger_->counters.imported_logical_bytes;
+    imported = Add(imported, size);
+  }
+  ~Allocation() {
+    if (upstream_ && data) upstream_->deallocate(data, size, alignment_);
+    {
+      std::lock_guard lock(ledger_->mutex);
+      if (state_) ReleaseLocked(*state_, size, exported_);
+      else ledger_->counters.imported_logical_bytes -= size;
+    }
+    if (exported_) ledger_->NotifyRelease();
+  }
+  void Export() {
+    std::lock_guard lock(ledger_->mutex);
+    if (!state_ || exported_) return;
+    ExportLocked(*state_, size);
+    exported_ = true;
+  }
+  std::shared_ptr<MemoryLedger> ledger_;
+  std::shared_ptr<BudgetState> state_;
+  std::shared_ptr<std::pmr::memory_resource> upstream_;
+  std::shared_ptr<void> external_owner_;
+  std::byte* data = nullptr;
+  std::size_t size;
+  std::size_t alignment_ = 1;
+  MetadataCharge metadata_;
+  bool exported_ = false;
+};
+
+Buffer::Buffer(std::shared_ptr<Allocation> owner, std::size_t offset, std::size_t length)
+    : owner_(std::move(owner)), offset_(offset), length_(length) {}
+
+const std::byte* Buffer::data() const noexcept {
+  if (!owner_ || !owner_->data) return nullptr;
+  return owner_->data + offset_;
+}
+
+std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {
+  if (!owner_ || owner_->ledger_.get() == target) return {nullptr, 0};
+  return {owner_.get(), owner_->size};
+}
+
+Buffer Buffer::Slice(std::size_t offset, std::size_t length) const {
+  if (offset > length_ || length > length_ - offset) {
+    throw EngineError(ErrorCode::Invalid, "buffer slice is out of bounds");
+  }
+  return Buffer(owner_, offset_ + offset, length);
+}
+
+void Buffer::Export() const { if (owner_) owner_->Export(); }
+
+Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
+                         std::pmr::unordered_map<const void*, Buffer>& owners) const {
+  if (!owner_ || owner_->ledger_ == ledger) return *this;
+  auto it = owners.find(owner_.get());
+  if (it == owners.end()) {
+    auto imported = Import(ledger, owner_, {owner_->data, owner_->size});
+    it = owners.emplace(owner_.get(), std::move(imported)).first;
+  }
+  return it->second.Slice(offset_, length_);
+}
+
+Buffer Buffer::Copy(const std::shared_ptr<QueryBudget>& budget, std::span<const std::byte> source) {
+  auto writable = MutableBuffer::Allocate(budget, source.size());
+  if (!source.empty()) std::memcpy(writable.data(), source.data(), source.size());
+  return std::move(writable).Freeze();
+}
+
+Buffer Buffer::Import(std::shared_ptr<MemoryLedger> ledger, std::shared_ptr<void> owner,
+                      std::span<const std::byte> bytes) {
+  return Buffer(std::make_shared<Allocation>(std::move(ledger), std::move(owner), bytes),
+                0, bytes.size());
+}
+
+MutableBuffer::MutableBuffer(std::shared_ptr<Allocation> owner) : owner_(std::move(owner)) {}
+
+MutableBuffer MutableBuffer::Allocate(const std::shared_ptr<QueryBudget>& budget,
+    std::size_t bytes, std::size_t alignment, std::shared_ptr<std::pmr::memory_resource> upstream) {
+  return MutableBuffer(std::make_shared<Allocation>(State(budget), bytes, alignment, std::move(upstream)));
+}
+
+MutableBuffer MutableBuffer::TryReuse(const std::shared_ptr<QueryBudget>& budget,
+    Buffer& buffer, std::size_t min_bytes) {
+  if (!budget || !buffer.owner_ || buffer.owner_.use_count() != 1 ||
+      buffer.owner_->state_ != budget->state() || buffer.owner_->size < min_bytes) return {};
+  {
+    std::lock_guard lock(buffer.owner_->ledger_->mutex);
+    if (buffer.owner_->exported_ || !buffer.owner_->state_->active) return {};
+  }
+  MutableBuffer result(std::move(buffer.owner_));
+  buffer = {};
+  return result;
+}
+
+std::byte* MutableBuffer::data() noexcept { return owner_ ? owner_->data : nullptr; }
+std::size_t MutableBuffer::size() const noexcept { return owner_ ? owner_->size : 0; }
+
+Buffer MutableBuffer::Freeze() && {
+  auto length = size();
+  return Buffer(std::move(owner_), 0, length);
+}
+
+}  // namespace quixote::detail

@@ -1,0 +1,229 @@
+"""Release collection verifies real wheel bytes against execution receipts."""
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import tarfile
+import zipfile
+
+import pytest
+
+
+@pytest.fixture
+def manifest_tool():
+    script = Path(__file__).resolve().parents[2] / "scripts/wheel_manifest.py"
+    spec = importlib.util.spec_from_file_location("wheel_manifest", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def capture_case(candidates, tmp_path):
+    _, wheels = candidates
+    source = next(wheels.glob("*cp311*manylinux*.whl"))
+    host = tmp_path / "host"
+    host.mkdir()
+    wheel = host / source.name
+    shutil.copy2(source, wheel)
+    with zipfile.ZipFile(wheel) as archive:
+        payload = archive.read("quixote/_native.so")
+    module = tmp_path / "_native.so"
+    module.write_bytes(payload)
+    build = tmp_path / "build"
+    (build / "CMakeFiles").mkdir(parents=True)
+    (build / "CMakeCache.txt").write_bytes(b"CMAKE_CXX_FLAGS:STRING=-O3\n")
+    (build / "build.ninja").write_bytes(b"build _native.so: LINK native.o\n")
+    (build / "CMakeFiles/rules.ninja").write_bytes(b"rule LINK\n")
+    checks = tmp_path / "checks.xml"
+    checks.write_text('<testsuites><testsuite tests="3" errors="0" failures="0" skipped="0"/></testsuites>')
+    return host, wheel, module, build, checks
+
+
+def test_failed_check_keeps_images_and_reports(capture_case, manifest_tool):
+    host, wheel, module, build, checks = capture_case
+    root = host / "evidence"
+    directory = manifest_tool.capture_artifacts(root, wheel, build, outcome="running")
+    manifest_tool.capture_artifacts(root, wheel, build, outcome="failed",
+                                    module_path=module, checks_path=checks, error="pytest returned 1")
+    assert (directory / wheel.name).read_bytes() == wheel.read_bytes()
+    assert (directory / "_native.so").read_bytes() == module.read_bytes()
+    assert (directory / "checks.xml").read_bytes() == checks.read_bytes()
+    assert (directory / "CMakeCache.txt").read_bytes() == b"CMAKE_CXX_FLAGS:STRING=-O3\n"
+    assert json.loads((directory / "artifact.json").read_text())["outcome"] == "failed"
+    with pytest.raises(ValueError):
+        manifest_tool.retire_images(host)
+    assert (directory / wheel.name).is_file()
+    assert (directory / "_native.so").is_file()
+
+
+def test_passed_images_retire_only_after_matching_the_canonical_wheel(capture_case, manifest_tool):
+    host, wheel, module, build, checks = capture_case
+    built = manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="built")
+    directory = manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="running")
+    manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="passed",
+                                    module_path=module, checks_path=checks)
+    original = wheel.read_bytes()
+    wheel.write_bytes(b"different wheel")
+    with pytest.raises(ValueError):
+        manifest_tool.retire_images(host)
+    assert (directory / wheel.name).is_file()
+    wheel.write_bytes(original)
+    manifest_tool.retire_images(host)
+    assert wheel.read_bytes() == original
+    assert not (directory / wheel.name).exists()
+    assert not (directory / module.name).exists()
+    assert not (built / wheel.name).exists()
+    assert json.loads((built / "artifact.json").read_text())["canonical_module"]["sha256"] == hashlib.sha256(module.read_bytes()).hexdigest()
+    assert json.loads((directory / "artifact.json").read_text())["module"]["sha256"] == hashlib.sha256(module.read_bytes()).hexdigest()
+    assert (directory / "checks.xml").is_file()
+
+
+def test_repair_failure_keeps_pre_repair_images(capture_case, manifest_tool):
+    host, wheel, _, build, _ = capture_case
+    directory = manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="built")
+    with pytest.raises(ValueError):
+        manifest_tool.retire_images(host)
+    assert (directory / wheel.name).read_bytes() == wheel.read_bytes()
+    assert (directory / "build.ninja").read_bytes() == b"build _native.so: LINK native.o\n"
+
+
+def test_retirement_replaces_a_read_only_container_receipt(capture_case, manifest_tool):
+    host, wheel, module, build, checks = capture_case
+    built = manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="built")
+    manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="running")
+    manifest_tool.capture_artifacts(host / "evidence", wheel, build, outcome="passed",
+                                    module_path=module, checks_path=checks)
+    (built / "artifact.json").chmod(0o444)
+    manifest_tool.retire_images(host)
+    assert json.loads((built / "artifact.json").read_text())["canonical_module"]["sha256"] == hashlib.sha256(module.read_bytes()).hexdigest()
+    assert wheel.is_file()
+
+
+@pytest.fixture
+def candidates(tmp_path):
+    source = tmp_path / "quixote_engine-0.1.0a1.tar.gz"
+    project = b'[project]\nname="quixote-engine"\nversion="0.1.0a1"\nrequires-python=">=3.11"\n'
+    with tarfile.open(source, "w:gz") as archive:
+        member = tarfile.TarInfo("quixote_engine-0.1.0a1/pyproject.toml")
+        member.size = len(project)
+        archive.addfile(member, io.BytesIO(project))
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    records = []
+    for platform in ["manylinux_2_28_x86_64", "macosx_14_0_arm64"]:
+        for minor in range(11, 15):
+            abi = f"cp3{minor}"
+            payload = f"native fixture {platform} {abi}".encode()
+            wheel = wheels / f"quixote_engine-0.1.0a1-{abi}-{abi}-{platform}.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("quixote/_native.so", payload)
+                archive.writestr("quixote/__init__.pyi", "class Query: ...")
+                archive.writestr("quixote/py.typed", "")
+                for name in ["arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt",
+                             "nanobind.txt", "thrift-LICENSE.txt", "thrift-NOTICE.txt", "zstd-LICENSE.txt"]:
+                    archive.writestr("quixote/licenses/" + name, "fixture license")
+                prefix = "quixote_engine-0.1.0a1.dist-info/"
+                archive.writestr(prefix + "METADATA", "Name: quixote-engine\nVersion: 0.1.0a1\nRequires-Python: >=3.11\n")
+                archive.writestr(prefix + "WHEEL", f"Wheel-Version: 1.0\nTag: {abi}-{abi}-{platform}\n")
+                for name in ["LICENSE", "NOTICE"]:
+                    archive.writestr(prefix + "licenses/" + name, "fixture notice")
+            directory = wheels / "evidence" / f"{abi}-{'darwin' if platform.startswith('macosx') else 'linux'}"
+            directory.mkdir(parents=True)
+            reports = {
+                "CMakeCache.txt": b"CMAKE_CXX_FLAGS:STRING=-O3\n",
+                "build.ninja": b"build _native.so: LINK native.o\n",
+                "rules.ninja": b"rule LINK\n",
+                "checks.xml": ('<testsuites><testsuite tests="3" errors="0" failures="0" '
+                               f'skipped="{int(platform.startswith("macosx"))}"/></testsuites>').encode(),
+            }
+            for name, data in reports.items():
+                (directory / name).write_bytes(data)
+            (directory / "artifact.json").write_text(json.dumps(dict(
+                outcome="passed", wheel=dict(name=wheel.name, sha256=hashlib.sha256(wheel.read_bytes()).hexdigest()),
+                module=dict(name="_native.so", sha256=hashlib.sha256(payload).hexdigest()),
+                reports={name: hashlib.sha256(data).hexdigest() for name, data in reports.items()})))
+            records.append(dict(version="0.1.0a1", python=f"3.{minor}.0 fixture",
+                                module_sha256=hashlib.sha256(payload).hexdigest(),
+                                checks=dict(tests=3, errors=0, failures=0,
+                                            skipped=int(platform.startswith("macosx")))))
+    source_record = "QUIXOTE_WHEEL_SOURCE " + json.dumps(dict(
+        name=source.name, sha256=hashlib.sha256(source.read_bytes()).hexdigest()))
+    (wheels / "build.log").write_text("\n".join([
+        source_record, source_record,
+        *["QUIXOTE_WHEEL_INTEROP_OK " + json.dumps(row) for row in records], "",
+    ]))
+    return source, wheels
+
+
+def test_manifest_connects_all_cells_to_source_and_tested_bytes(candidates, tmp_path):
+    source, wheels = candidates
+    script = Path(__file__).resolve().parents[2] / "scripts/wheel_manifest.py"
+    spec = importlib.util.spec_from_file_location("wheel_manifest", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    output = tmp_path / "manifest.json"
+    module.write_manifest(source, wheels, output)
+    result = json.loads(output.read_text())
+    assert len(result["cells"]) == 8
+    assert result["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("fault", ["missing", "extra", "hash", "source", "failure", "metadata", "tag",
+                                  "artifact-missing", "artifact-failed", "artifact-image", "flags", "junit"])
+def test_manifest_rejects_incomplete_or_unqualified_collection(candidates, tmp_path, fault):
+    source, wheels = candidates
+    script = Path(__file__).resolve().parents[2] / "scripts/wheel_manifest.py"
+    spec = importlib.util.spec_from_file_location("wheel_manifest", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    wheel = next(wheels.glob("*.whl"))
+    if fault == "missing":
+        wheel.unlink()
+    elif fault == "extra":
+        (wheels / "duplicate").mkdir()
+        (wheels / "duplicate" / wheel.name).write_bytes(wheel.read_bytes())
+    elif fault in {"metadata", "tag"}:
+        with zipfile.ZipFile(wheel) as archive:
+            contents = {name: archive.read(name) for name in archive.namelist()}
+        suffix = "/METADATA" if fault == "metadata" else "/WHEEL"
+        target, = [name for name in contents if name.endswith(suffix)]
+        contents[target] = b"Name: wrong\nVersion: 0.1.0a1\n" if fault == "metadata" else b"Tag: cp310-cp310-macosx_11_0_arm64\n"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            for name, payload in contents.items():
+                archive.writestr(name, payload)
+    elif fault.startswith("artifact-") or fault in {"flags", "junit"}:
+        directory = wheels / "evidence/cp311-linux"
+        path = directory / "artifact.json"
+        record = json.loads(path.read_text())
+        if fault == "artifact-missing":
+            path.unlink()
+        elif fault == "artifact-failed":
+            record["outcome"] = "failed"
+            path.write_text(json.dumps(record))
+        elif fault == "artifact-image":
+            record["module"]["sha256"] = "different module"
+            path.write_text(json.dumps(record))
+        elif fault == "flags":
+            (directory / "CMakeCache.txt").write_bytes(b"different flags")
+        else:
+            data = (directory / "checks.xml").read_bytes().replace(b'tests="3"', b'tests="4"')
+            (directory / "checks.xml").write_bytes(data)
+            record["reports"]["checks.xml"] = hashlib.sha256(data).hexdigest()
+            path.write_text(json.dumps(record))
+    else:
+        log = wheels / "build.log"
+        text = log.read_text()
+        if fault == "hash":
+            text = text.replace('"module_sha256": "', '"module_sha256": "wrong', 1)
+        elif fault == "source":
+            text = text.replace('"sha256": "', '"sha256": "wrong', 1)
+        else:
+            text = text.replace('"failures": 0', '"failures": 1', 1)
+        log.write_text(text)
+    output = tmp_path / "manifest.json"
+    with pytest.raises(ValueError):
+        module.write_manifest(source, wheels, output)
+    assert not output.exists()

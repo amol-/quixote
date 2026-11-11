@@ -1,0 +1,658 @@
+[
+  {
+    "component": "nanobind license",
+    "version": "3.1.0",
+    "source": "nanobind-3.1.0.dist-info/licenses/LICENSE",
+    "copy": "third_party/licenses/nanobind.txt",
+    "sha256": "f305091a4e57805870b217a28ea4b1f16610eece8457d2370f822a9696b75836"
+  },
+  {
+    "component": "Arrow bitmap helpers",
+    "commit": "9b34c4a6a8856212b885f6a1e934795af04f3192",
+    "source": "cpp/src/arrow/util/bit_util.h",
+    "source_sha256": "73c6641a5955df0ed03485377c3dd58d2c23a3460ee8f653a8ed1d57eae54620",
+    "copy": "src/vendor/arrow/bit_util.h",
+    "sha256": "cbaaed6ec143d5bd95437c5cc98cc0ebb62e057e3960860529e7e1e4351fcf61",
+    "selected": [
+      "kBitmask",
+      "GetBit",
+      "SetBitTo"
+    ],
+    "edits": [
+      "Subset extraction; private namespace; only cstdint include."
+    ],
+    "dependencies": [
+      "C++ standard cstdint"
+    ],
+    "license": "Apache-2.0; upstream header retained",
+    "notice": {
+      "source": "NOTICE.txt",
+      "copy": "third_party/licenses/arrow-NOTICE.txt",
+      "sha256": "afd895d61a00101f6d5a41cf518c83865d815e8109e956f512a0ce4ea9738c06"
+    }
+  },
+  {
+    "component": "Arrow numeric grouping hash",
+    "commit": "9b34c4a6a8856212b885f6a1e934795af04f3192",
+    "inventory": "docs/design/slice4-grouping-provenance.json",
+    "copy": "src/grouping.h",
+    "sha256": "22b28e5a2e19c33ea126a7546d018bc4965e2622114d7c4a74f565b95c75bd5b",
+    "selected": [
+      "Hashing64::HashIntImp",
+      "Hashing64::CombineHashesImp",
+      "hash-combine constant"
+    ],
+    "edits": [
+      "Scalar integer hash/combine adapted under the private namespace; null hashing and grouping state are Quixote code."
+    ],
+    "license": "Apache-2.0; upstream header retained"
+  },
+  {
+    "component": "Apache Arrow nanoarrow C bundle",
+    "version": "0.9.0",
+    "source": "https://github.com/apache/arrow-nanoarrow/releases/download/apache-arrow-nanoarrow-0.9.0/apache-arrow-nanoarrow-0.9.0.tar.gz",
+    "archive_sha256": "801200a0e95e869d5c4bdeb5b535dba58551482bb782b7dc8bd599c8b6e8cacf",
+    "generator": "python3 ci/scripts/bundle.py --output-dir <repository>/third_party/nanoarrow --symbol-namespace quixote_na_",
+    "edits": [
+      "No generated code edits. Omit generated nanoarrow.hpp: only the C API is used.",
+      "Canonical C Data/C Stream declarations copied from common/inline_types.h into public c_abi.h with stdint.h, pragma once and extern C guards."
+    ],
+    "files": [
+      {
+        "path": "third_party/nanoarrow/src/nanoarrow.c",
+        "sha256": "71df0f041932023f666fceae9a9e087bc26263b1058e69be5dd7ca656e08f04a"
+      },
+      {
+        "path": "third_party/nanoarrow/include/nanoarrow/nanoarrow.h",
+        "sha256": "9b7bb2a21998b8dbd35cccbf058e29928b56d31c04bea106f7153acea9dcd80a"
+      },
+      {
+        "path": "third_party/nanoarrow/LICENSE.txt",
+        "sha256": "abdc436530c715318d843424f4f9b7b817f80f592678526942c2070ace3cba71"
+      },
+      {
+        "path": "third_party/nanoarrow/NOTICE.txt",
+        "sha256": "09026abb630fd06cb418815d48535cd46cb102fe6fc307debb586fa2ac49482e"
+      },
+      {
+        "path": "include/quixote/c_abi.h",
+        "sha256": "5b9f2d241c56c22b43c2cfcef77da872ac462fcd87fb90e0feb55973c035d02b"
+      }
+    ]
+  },
+  {
+    "component": "Parquet generated Thrift types",
+    "commit": "9b34c4a6a8856212b885f6a1e934795af04f3192",
+    "generator": "Thrift 0.23.0",
+    "runtime": "Thrift 0.24.0",
+    "runtime_archive_sha256": "e0fa5839a4c5c1d631b0931cf2c554ebbfa4e2fee3a9fb3ffd4f82ce4396c6e4",
+    "edits": [
+      "Private namespace and include guards; replace Arrow platform include with OPTIONAL macro undef.",
+      "Use private vendored Thrift includes and quixote_thrift namespace.",
+      "Use fixed int32_t underlying types for wire enums so unknown i32 values remain defined until reader validation."
+    ],
+    "files": [
+      {
+        "source": "cpp/src/generated/parquet_types.h",
+        "source_sha256": "84c63d1370c8199d85a044585800751fccb7f934ab3f7a05722741aac528f9e2",
+        "copy": "src/vendor/parquet/parquet_types.h",
+        "sha256": "5e1e144a20fe96f00fe8eda168c2fdb23ce3247c3050d9feac5763a29d800c6e"
+      },
+      {
+        "source": "cpp/src/generated/parquet_types.cpp",
+        "source_sha256": "9e942dfaa103fae8f6dbea4e99e867285ff1ecc8e336c7984466e51bfacc336a",
+        "copy": "src/vendor/parquet/parquet_types.cpp",
+        "sha256": "19a75ed4df58a8d39822501647e16273513588445cf07dea9918aa92c4cd3615"
+      },
+      {
+        "source": "cpp/src/generated/parquet_types.tcc",
+        "source_sha256": "58a83a15c5a02ab3c892b9894667556e732a8954c09171984dbbcf1de1b03e8a",
+        "copy": "src/vendor/parquet/parquet_types.tcc",
+        "sha256": "1dbbc3c08eba704240f48bcaeb82c16257e0c08abe8e340361b000f10949ecad"
+      }
+    ],
+    "license": "Apache-2.0; Arrow NOTICE retained in third_party/licenses/arrow-NOTICE.txt"
+  },
+  {
+    "component": "thrift-LICENSE.txt",
+    "version": "0.24.0",
+    "source": "LICENSE",
+    "copy": "third_party/licenses/thrift-LICENSE.txt",
+    "sha256": "89aa7b27868669299bd8a6c53b72ec4beadce42dad6c8336797cc26e1e8df98d"
+  },
+  {
+    "component": "thrift-NOTICE.txt",
+    "version": "0.24.0",
+    "source": "NOTICE",
+    "copy": "third_party/licenses/thrift-NOTICE.txt",
+    "sha256": "c2534e065069887565f871f0648b013a7e5f4a422809faf4ae3c590b7c0bf561"
+  },
+  {
+    "component": "Apache Thrift compact protocol and memory transport",
+    "version": "0.24.0",
+    "archive_sha256": "e0fa5839a4c5c1d631b0931cf2c554ebbfa4e2fee3a9fb3ffd4f82ce4396c6e4",
+    "source": "https://archive.apache.org/dist/thrift/0.24.0/thrift-0.24.0.tar.gz",
+    "edits": [
+      "Private quixote_thrift namespace and vendor/thrift include paths.",
+      "Local config for C++20/POSIX builds; hidden symbols and static export macro."
+    ],
+    "files": [
+      {
+        "source": "lib/cpp/src/thrift/TApplicationException.h",
+        "source_sha256": "82fe2df360b32d325ab350af5149c249c505ec540441690ae64fc519d2c3a0d3",
+        "copy": "src/vendor/thrift/TApplicationException.h",
+        "sha256": "55dabaebaee0627ab3954f64694f1339a0d6185b3d7b3d1e5f7a07a8b1b3b47f"
+      },
+      {
+        "source": "lib/cpp/src/thrift/TBase.h",
+        "source_sha256": "6c6535eb0a2ab61b310851770aecaa528f87e64073d5c0255937044de226acfa",
+        "copy": "src/vendor/thrift/TBase.h",
+        "sha256": "561e3c2a20c3cf03faaf38c6f5a9039ef75023be34041cdf988bef725e8e1c45"
+      },
+      {
+        "source": "lib/cpp/src/thrift/TConfiguration.h",
+        "source_sha256": "3184e8d9298396f0a947504dd3a0d00b7d9074462dd43f65fd14ee6675a0d8a8",
+        "copy": "src/vendor/thrift/TConfiguration.h",
+        "sha256": "baafe33201321825a38982e4dd78257c2fab4542127ad5e2b1e5183de0f432ed"
+      },
+      {
+        "source": "lib/cpp/src/thrift/TLogging.h",
+        "source_sha256": "20dbb9da5f23769ef98983924ea2841ab8c75ebf53ca311311c5001dd1012099",
+        "copy": "src/vendor/thrift/TLogging.h",
+        "sha256": "9ace618894528bbdf911f2492b83b5788caf77757be5db6e5400b1923ab65752"
+      },
+      {
+        "source": "lib/cpp/src/thrift/TOutput.h",
+        "source_sha256": "bab8872d046a225b3cf739ed0ec64101edc63fd02a17366212a7f06202fc0035",
+        "copy": "src/vendor/thrift/TOutput.h",
+        "sha256": "81823a0e3798a48c558b08718f307d4e90bfe74fc54277c32ecbe0cb3f50ba87"
+      },
+      {
+        "source": "lib/cpp/src/thrift/TToString.h",
+        "source_sha256": "735862f4419c38abaebc2e32c83c2bf63f91fa811a6fbe31861900eef54a7cf3",
+        "copy": "src/vendor/thrift/TToString.h",
+        "sha256": "aecea3a1c385ff91776047ac437801625cd9d1d204461848a0e6b04e8a61ee42"
+      },
+      {
+        "source": "lib/cpp/src/thrift/TUuid.h",
+        "source_sha256": "fa57365dd59f14cb34eae4c09592fe125a3176fa8d9cbf76df5a4c50cf575a8f",
+        "copy": "src/vendor/thrift/TUuid.h",
+        "sha256": "d07816fe2d7d3b3cfd5e3a9cca667b29894b9a83195acffef30f3602b2c005b3"
+      },
+      {
+        "source": "lib/cpp/src/thrift/Thrift.h",
+        "source_sha256": "7c55edb1df2f5b0feeb21059f6bd6bc4878b42d43c8d353b47722a0182c4d31b",
+        "copy": "src/vendor/thrift/Thrift.h",
+        "sha256": "f7333c51d3f46216d2ebea87823d3c65e2321c0886876123f0ddd5f2206be540"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TCompactProtocol.h",
+        "source_sha256": "ee318d165707cd93801020456bca68c4e1ed6853fa477c3b4879fbd972af1fee",
+        "copy": "src/vendor/thrift/protocol/TCompactProtocol.h",
+        "sha256": "8f47ab11118bd0d7e2ad1cc2629bcd0a0697cbc8ee72d327b729a3c3e4dd2fca"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TCompactProtocol.tcc",
+        "source_sha256": "4d57f4cf6f000ad1c6f11e736c57a72c7ba2907d39cf58c9f16451deea2c3dca",
+        "copy": "src/vendor/thrift/protocol/TCompactProtocol.tcc",
+        "sha256": "4da70f224a080bca2c7a7e32c28db5866eec8e2c723c36f8d0de1fcf71cca5fd"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TEnum.h",
+        "source_sha256": "62127c9bd0b868efd5081bf035d3e14e7c7c2fd31965226ddf1ac0e52d8ef277",
+        "copy": "src/vendor/thrift/protocol/TEnum.h",
+        "sha256": "7fc2c452de89d427c9b7316174971b66691bb51c34240546951844a55507c5cf"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TList.h",
+        "source_sha256": "030c6d25f3475f291905c2c6f92fe667c48fd4d3eeea39cdb168239a6bc32e93",
+        "copy": "src/vendor/thrift/protocol/TList.h",
+        "sha256": "c9e1801ff5a79bbafc8094669c0c22ebf8d3d4a853e7d47f267eeedba4b324e6"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TMap.h",
+        "source_sha256": "188445d56146d5cd8801e0b69d50bb05acf8f518b3dfd247c82b76775ede838b",
+        "copy": "src/vendor/thrift/protocol/TMap.h",
+        "sha256": "561774ab45e6a85db2f1676edb30aa5a82fa29047996e2df4233e5d9e656423c"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TProtocol.cpp",
+        "source_sha256": "01a13d1e0acc638a5deb3d61a1f0c296b6a6af5fa6f7ca0273dc81b52cfd317e",
+        "copy": "src/vendor/thrift/protocol/TProtocol.cpp",
+        "sha256": "f42f9f6222562504e8b27db04d328c5213f4b5f3d87fc18f57cf03f1b5607c8f"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TProtocol.h",
+        "source_sha256": "65095abb89ce6a6a06f34e34b98066009bff16c7df695c6218f6999ba6dae986",
+        "copy": "src/vendor/thrift/protocol/TProtocol.h",
+        "sha256": "65788253b277ebcfc33b9afbe8d126f8e62ade3f96b35213c4543f076b1cf846"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TProtocolException.h",
+        "source_sha256": "03dba217759a6859724edaf12f6dd82d4bdd392634deaa5026d6839cb022b9c8",
+        "copy": "src/vendor/thrift/protocol/TProtocolException.h",
+        "sha256": "879a90368cc8ee9d2e0757dc4ad1332b3df38cdf07ce2e0d9cba7e9cbd93efff"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TSet.h",
+        "source_sha256": "989311eed80daab99b70dd2f1352da2b8fc3e106dd682488aa8ed17d179a1e57",
+        "copy": "src/vendor/thrift/protocol/TSet.h",
+        "sha256": "697c434b4f5a609646cdad2e1d3d88897b2f9904b289b11a44a8772f636cfc6a"
+      },
+      {
+        "source": "lib/cpp/src/thrift/protocol/TVirtualProtocol.h",
+        "source_sha256": "4a11954a8f74252c53f7c1ed8d57762f4e4203d6cd713b6fa0f8a2522209411c",
+        "copy": "src/vendor/thrift/protocol/TVirtualProtocol.h",
+        "sha256": "40857d979193c9088d4ba9a8c5eddf920205ee791cb50f82f66e1f5458baf315"
+      },
+      {
+        "source": "lib/cpp/src/thrift/transport/PlatformSocket.h",
+        "source_sha256": "d62deed7c1a2fda664e916ef80481c585905244b9d3c2008accd4f24c101bbef",
+        "copy": "src/vendor/thrift/transport/PlatformSocket.h",
+        "sha256": "d62deed7c1a2fda664e916ef80481c585905244b9d3c2008accd4f24c101bbef"
+      },
+      {
+        "source": "lib/cpp/src/thrift/transport/TBufferTransports.cpp",
+        "source_sha256": "13cdbf1f5f103bbab6bfee7a0c7fd75c3efca4cf7e25330d6b62ca7ff49e8fc4",
+        "copy": "src/vendor/thrift/transport/TBufferTransports.cpp",
+        "sha256": "ecc1588f164499db89dd97e05994eeeeb005c7239f0d085f2703b7bb22b713f1"
+      },
+      {
+        "source": "lib/cpp/src/thrift/transport/TBufferTransports.h",
+        "source_sha256": "baf6da5d24a947d0e145cc2be940bd3de09f822c8070297dde4596a27ce80582",
+        "copy": "src/vendor/thrift/transport/TBufferTransports.h",
+        "sha256": "f104fa68bdc4cae6aa63c05beed8645134845995830425aafc0a893e2a3d484c"
+      },
+      {
+        "source": "lib/cpp/src/thrift/transport/TTransport.h",
+        "source_sha256": "10ca220c8bfd793452a79e3cb8ce2a0ddff458464410bfb793b3773be6cbf28b",
+        "copy": "src/vendor/thrift/transport/TTransport.h",
+        "sha256": "cb18a549626e5caf20e8cc9b16bd9ebbed665cd6c26c7b5e06a557999bfe92e5"
+      },
+      {
+        "source": "lib/cpp/src/thrift/transport/TTransportException.cpp",
+        "source_sha256": "e7f08bae8cdea6909a36dd673b4686659ab00a9753a045f7d2df532223bfea15",
+        "copy": "src/vendor/thrift/transport/TTransportException.cpp",
+        "sha256": "34636aac1ceb51cc6e2b88fb6d81017b5ae7c5def1e4625a4ee61b639d24355a"
+      },
+      {
+        "source": "lib/cpp/src/thrift/transport/TTransportException.h",
+        "source_sha256": "3d39ae666888dea145959dca24312903cb84a8c7c379692be83367c7f0edcb36",
+        "copy": "src/vendor/thrift/transport/TTransportException.h",
+        "sha256": "a510e08ababc05023fbf6069156ddafc1a91911f7e154aa2cab99ccd34683cdb"
+      },
+      {
+        "source": "lib/cpp/src/thrift/transport/TVirtualTransport.h",
+        "source_sha256": "6ee51734e053b7a3aea1fd0f23a85735efce3bae2feff04a181c21f2d85a9666",
+        "copy": "src/vendor/thrift/transport/TVirtualTransport.h",
+        "sha256": "52c29194e5388176597bd7c4d9100d77c1f33f1f7f1e232ae7e5cd20df634836"
+      },
+      {
+        "copy": "src/vendor/thrift/config.h",
+        "sha256": "4235f8081eb004f2c60244b496fa17b1a6829ce5af169fc4c0581adb6373e765",
+        "origin": "Quixote local configuration"
+      },
+      {
+        "copy": "src/vendor/thrift/thrift-config.h",
+        "sha256": "e7dd0870697e534e1143b5b621602b33553c64af75950dd35d66f0a59fa2e7d6",
+        "origin": "Quixote local configuration"
+      },
+      {
+        "copy": "src/vendor/thrift/thrift_export.h",
+        "sha256": "0b2cd62c106914b188e006b4d223bc10a1b9df78c2b97435d022512501f0885e",
+        "origin": "Quixote local configuration"
+      }
+    ],
+    "license": "Apache-2.0; LICENSE and NOTICE in third_party/licenses"
+  },
+  {
+    "component": "Zstandard static codec",
+    "version": "1.5.7",
+    "source": "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz",
+    "archive_sha256": "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3",
+    "vendored": true,
+    "link": "Private PIC static quixote_zstd; hidden API symbols; ZSTD_TRACE=0",
+    "modules": [
+      "common",
+      "compress",
+      "decompress"
+    ],
+    "omitted": [
+      "dictionary builder",
+      "legacy formats",
+      "programs",
+      "tests",
+      "threading"
+    ],
+    "license": {
+      "copy": "third_party/licenses/zstd-LICENSE.txt",
+      "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
+    },
+    "build_type": "Inherits the parent CMake build type; artifact-specific compiler flags are recorded in qualification evidence.",
+    "files": [
+      {
+        "source": "COPYING",
+        "copy": "third_party/zstd/COPYING",
+        "sha256": "f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505"
+      },
+      {
+        "source": "LICENSE",
+        "copy": "third_party/zstd/LICENSE",
+        "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
+      },
+      {
+        "source": "lib/common/allocations.h",
+        "copy": "third_party/zstd/lib/common/allocations.h",
+        "sha256": "6a718e8edaca112abdc0bdfa7de67edefaa44c8d9e514b79672ab58ab3a9118a"
+      },
+      {
+        "source": "lib/common/bits.h",
+        "copy": "third_party/zstd/lib/common/bits.h",
+        "sha256": "5bb7693a35d7ce03f8715c0b1e237062285e052250fdd34f72f38e7e92365090"
+      },
+      {
+        "source": "lib/common/bitstream.h",
+        "copy": "third_party/zstd/lib/common/bitstream.h",
+        "sha256": "a9461685c9add6f609078acc950a08db4c02e6e6a849d550f45182ba2ae38556"
+      },
+      {
+        "source": "lib/common/compiler.h",
+        "copy": "third_party/zstd/lib/common/compiler.h",
+        "sha256": "d19829705d8039437ffba873df2b58d20d7b876d58da479121d2e515df55cbf7"
+      },
+      {
+        "source": "lib/common/cpu.h",
+        "copy": "third_party/zstd/lib/common/cpu.h",
+        "sha256": "23d520b536a6f23114e66549d03a967b1f24b15560c5b1ebd47ee392ccee4a1c"
+      },
+      {
+        "source": "lib/common/debug.c",
+        "copy": "third_party/zstd/lib/common/debug.c",
+        "sha256": "7ab1ea104acf3243fc1cd4e6d2514046f1dfc1101c7c676145c8da080e8c24ca"
+      },
+      {
+        "source": "lib/common/debug.h",
+        "copy": "third_party/zstd/lib/common/debug.h",
+        "sha256": "8260cd5087b8309679c61b772b535688993c61a675a30481b8ae55b45740ba15"
+      },
+      {
+        "source": "lib/common/entropy_common.c",
+        "copy": "third_party/zstd/lib/common/entropy_common.c",
+        "sha256": "7dfce29c6bc807645b1f0c373dad94bbb49603b175a84e72d1739bf9df65feb8"
+      },
+      {
+        "source": "lib/common/error_private.c",
+        "copy": "third_party/zstd/lib/common/error_private.c",
+        "sha256": "3f5873b2626ca1cdf554b7ec7b04ea0ef296fd0f6882d7fad42448b7e2dbb41c"
+      },
+      {
+        "source": "lib/common/error_private.h",
+        "copy": "third_party/zstd/lib/common/error_private.h",
+        "sha256": "ae077bb433eb150ee247410a0357f910b9c07be839c6a9abe0b2e6b18ceb716d"
+      },
+      {
+        "source": "lib/common/fse.h",
+        "copy": "third_party/zstd/lib/common/fse.h",
+        "sha256": "5235ce1e512bf80204d013b1f4cecd776fdaa9effddb48308bce08f6d0b84499"
+      },
+      {
+        "source": "lib/common/fse_decompress.c",
+        "copy": "third_party/zstd/lib/common/fse_decompress.c",
+        "sha256": "84eba7030a036b36363a5108e760428ce549f1a833bec6464dc755f6ed51a6fb"
+      },
+      {
+        "source": "lib/common/huf.h",
+        "copy": "third_party/zstd/lib/common/huf.h",
+        "sha256": "9a83d899c8c9bf03389d482562090ec2443bc0f87f27864a2b891b180333f2d4"
+      },
+      {
+        "source": "lib/common/mem.h",
+        "copy": "third_party/zstd/lib/common/mem.h",
+        "sha256": "4dd5fe76fa30a020cd4b3af3134ae143920300a1fe54baac1a5da73297e66783"
+      },
+      {
+        "source": "lib/common/pool.h",
+        "copy": "third_party/zstd/lib/common/pool.h",
+        "sha256": "bca19a2408e85f31bad3a13f205de92ac26ecda0c5af96fdd7f213ce03d9fc78"
+      },
+      {
+        "source": "lib/common/portability_macros.h",
+        "copy": "third_party/zstd/lib/common/portability_macros.h",
+        "sha256": "75e2b43968b70decc6bd17876833be04894035594ddc1e745cd6b70be8265637"
+      },
+      {
+        "source": "lib/common/threading.h",
+        "copy": "third_party/zstd/lib/common/threading.h",
+        "sha256": "9ca63027ea64046acacccbe056a414d37ea7ea428ce299fe08abe53c204c5c65"
+      },
+      {
+        "source": "lib/common/xxhash.c",
+        "copy": "third_party/zstd/lib/common/xxhash.c",
+        "sha256": "8444d064922f434b67b708a987981aa21dfeece735b48c82d31f7027d0ccef03"
+      },
+      {
+        "source": "lib/common/xxhash.h",
+        "copy": "third_party/zstd/lib/common/xxhash.h",
+        "sha256": "8cb837b21a8fe9a6b9dbcd0961ab16e733bfcbfa9e003f3a496ce07ae80aa8ee"
+      },
+      {
+        "source": "lib/common/zstd_common.c",
+        "copy": "third_party/zstd/lib/common/zstd_common.c",
+        "sha256": "f49eb8023a90d3de925373bd9ee0d36ed46b26c529840b64220397446cd73795"
+      },
+      {
+        "source": "lib/common/zstd_deps.h",
+        "copy": "third_party/zstd/lib/common/zstd_deps.h",
+        "sha256": "9c77ea7d0afa8d5c868a7839e178a446a82d88eb75fd56f2fd7d9d96c5ab7c11"
+      },
+      {
+        "source": "lib/common/zstd_internal.h",
+        "copy": "third_party/zstd/lib/common/zstd_internal.h",
+        "sha256": "ad3d95ce2b81a8c5c6b00cfe6323d8e80cacb690d3b5883725cd0d939f4f576f"
+      },
+      {
+        "source": "lib/common/zstd_trace.h",
+        "copy": "third_party/zstd/lib/common/zstd_trace.h",
+        "sha256": "17f6daa4c7e97055cd1ed7bcf4d9241a4e79b465f083c5d732fda1df2f0be11e"
+      },
+      {
+        "source": "lib/compress/clevels.h",
+        "copy": "third_party/zstd/lib/compress/clevels.h",
+        "sha256": "d764daa89b7a636d26fe96ff3536c5075e9867fb5dddbf8c9d57023a8ff4a155"
+      },
+      {
+        "source": "lib/compress/fse_compress.c",
+        "copy": "third_party/zstd/lib/compress/fse_compress.c",
+        "sha256": "5070807a489757b87c1e1f50332b099e8ffe22971228218111eef64d3321ae82"
+      },
+      {
+        "source": "lib/compress/hist.c",
+        "copy": "third_party/zstd/lib/compress/hist.c",
+        "sha256": "1a613082642b9cabdeecd3b5929f7230cbb2f8344a28f5010f3aec12cb647ab8"
+      },
+      {
+        "source": "lib/compress/hist.h",
+        "copy": "third_party/zstd/lib/compress/hist.h",
+        "sha256": "9e3363e69d5fa35c1f6e8d2970c6c2453c06fd8a8ab3cc516a14c77d07cdea35"
+      },
+      {
+        "source": "lib/compress/huf_compress.c",
+        "copy": "third_party/zstd/lib/compress/huf_compress.c",
+        "sha256": "0be78471f5175e49bbacb898d8b107bb8f7e13adc84780e0625be5861f016086"
+      },
+      {
+        "source": "lib/compress/zstd_compress.c",
+        "copy": "third_party/zstd/lib/compress/zstd_compress.c",
+        "sha256": "10c315ae609d49b2fc431521aa95908086e69fd917991c5ed9a875af3d1208e8"
+      },
+      {
+        "source": "lib/compress/zstd_compress_internal.h",
+        "copy": "third_party/zstd/lib/compress/zstd_compress_internal.h",
+        "sha256": "ab7754413cef565da559bda7eb738bc2b3708c48877cb9ec37aff767d32c57d1"
+      },
+      {
+        "source": "lib/compress/zstd_compress_literals.c",
+        "copy": "third_party/zstd/lib/compress/zstd_compress_literals.c",
+        "sha256": "a8f25f1bd4c0d2d9dda3355d2103c9dfbd0b7056bfd373e29e923662bfea5596"
+      },
+      {
+        "source": "lib/compress/zstd_compress_literals.h",
+        "copy": "third_party/zstd/lib/compress/zstd_compress_literals.h",
+        "sha256": "02270cd6bc060279217861776a53adb67f8d7e54f47f59d2a4ddcef2e705fe2d"
+      },
+      {
+        "source": "lib/compress/zstd_compress_sequences.c",
+        "copy": "third_party/zstd/lib/compress/zstd_compress_sequences.c",
+        "sha256": "3f4334c19ed770c4007bc12df4098026d4eb1a6fbebfbf36df58054e7babc3e9"
+      },
+      {
+        "source": "lib/compress/zstd_compress_sequences.h",
+        "copy": "third_party/zstd/lib/compress/zstd_compress_sequences.h",
+        "sha256": "361d108d7d452ed26f0ae4b39964f8e62166ed91d03347a5229e5d228734efc8"
+      },
+      {
+        "source": "lib/compress/zstd_compress_superblock.c",
+        "copy": "third_party/zstd/lib/compress/zstd_compress_superblock.c",
+        "sha256": "dd62ed79ee1feec78b2e5bfc63417ccbdcda426f4220d112b0fcd8a9d0c7e667"
+      },
+      {
+        "source": "lib/compress/zstd_compress_superblock.h",
+        "copy": "third_party/zstd/lib/compress/zstd_compress_superblock.h",
+        "sha256": "6b097999ea1d91776ca5a12e5ee02c1ed15edfcd31ba07b9ada94b0955195677"
+      },
+      {
+        "source": "lib/compress/zstd_cwksp.h",
+        "copy": "third_party/zstd/lib/compress/zstd_cwksp.h",
+        "sha256": "ed77c2739b18b9800b97785262526a1dd4f385311ca5c2caa20b6f2a35f3735d"
+      },
+      {
+        "source": "lib/compress/zstd_double_fast.c",
+        "copy": "third_party/zstd/lib/compress/zstd_double_fast.c",
+        "sha256": "9f6d003c2fe1208737bec685910324220424ba47d0323fa30d9d5f53c50e91da"
+      },
+      {
+        "source": "lib/compress/zstd_double_fast.h",
+        "copy": "third_party/zstd/lib/compress/zstd_double_fast.h",
+        "sha256": "d9c29c9c004f572532265e12af78d5949c0908f4ef0bb0158977bcf80e1cf92b"
+      },
+      {
+        "source": "lib/compress/zstd_fast.c",
+        "copy": "third_party/zstd/lib/compress/zstd_fast.c",
+        "sha256": "8037320f321836652e73ab6cbf7b8f1f4c97cef38835ac6b4aaf0af716aa398d"
+      },
+      {
+        "source": "lib/compress/zstd_fast.h",
+        "copy": "third_party/zstd/lib/compress/zstd_fast.h",
+        "sha256": "dffdf43fae7ee10a2acc04e6a5eaaf03f7d3572898117a06c330d647eed5591d"
+      },
+      {
+        "source": "lib/compress/zstd_lazy.c",
+        "copy": "third_party/zstd/lib/compress/zstd_lazy.c",
+        "sha256": "dd6ccf357165dc8cb574ea56a34ff1db57b7b31728b32103d0c6b72319fd45b1"
+      },
+      {
+        "source": "lib/compress/zstd_lazy.h",
+        "copy": "third_party/zstd/lib/compress/zstd_lazy.h",
+        "sha256": "6f13007fbd6824058a73b097960446defe265e33b22c7c6dc2304dcf53998bbf"
+      },
+      {
+        "source": "lib/compress/zstd_ldm.c",
+        "copy": "third_party/zstd/lib/compress/zstd_ldm.c",
+        "sha256": "4a2bef3612ae4a9e15a78a55541a152091fa8ba160410db24d495bd6dd57249e"
+      },
+      {
+        "source": "lib/compress/zstd_ldm.h",
+        "copy": "third_party/zstd/lib/compress/zstd_ldm.h",
+        "sha256": "bd0cb86041d3a72fd7846e141a41aadae229c8e331a2117df7f6b70a1b4cb08c"
+      },
+      {
+        "source": "lib/compress/zstd_ldm_geartab.h",
+        "copy": "third_party/zstd/lib/compress/zstd_ldm_geartab.h",
+        "sha256": "7285ac8ba1f0fa57a8cd8158bd427ded4e70e32a58e73b57c420b83a76e5e6e3"
+      },
+      {
+        "source": "lib/compress/zstd_opt.c",
+        "copy": "third_party/zstd/lib/compress/zstd_opt.c",
+        "sha256": "625936ee3fb02d789abb894c1fbc2918ee47582434094c963b630da13532c876"
+      },
+      {
+        "source": "lib/compress/zstd_opt.h",
+        "copy": "third_party/zstd/lib/compress/zstd_opt.h",
+        "sha256": "9b677efbae28909034d3c24f37dc5c4295d267cf477bf04e14653579f90d8b6e"
+      },
+      {
+        "source": "lib/compress/zstd_preSplit.c",
+        "copy": "third_party/zstd/lib/compress/zstd_preSplit.c",
+        "sha256": "8d7da15de31318ebb7dfe2f2e2c79f05b0d0563dcb92d4525814d05a279d0d64"
+      },
+      {
+        "source": "lib/compress/zstd_preSplit.h",
+        "copy": "third_party/zstd/lib/compress/zstd_preSplit.h",
+        "sha256": "910facb2e3442e42a6952c514223c4502d95ed957bf7dc73982b3b03785b361b"
+      },
+      {
+        "source": "lib/compress/zstdmt_compress.h",
+        "copy": "third_party/zstd/lib/compress/zstdmt_compress.h",
+        "sha256": "033fb25d96b4295c3d0158edf4d1bd4067f42aac39427706754e6c034b20f80f"
+      },
+      {
+        "source": "lib/decompress/huf_decompress.c",
+        "copy": "third_party/zstd/lib/decompress/huf_decompress.c",
+        "sha256": "710a88d877d5dc5c83a4f839392996f337ec81cf38006c4a5be6042de5b54828"
+      },
+      {
+        "source": "lib/decompress/huf_decompress_amd64.S",
+        "copy": "third_party/zstd/lib/decompress/huf_decompress_amd64.S",
+        "sha256": "7fe53316261517a8f877b793f3bfba8305a3f9ff05c5947f1d709aaff346f1dc"
+      },
+      {
+        "source": "lib/decompress/zstd_ddict.c",
+        "copy": "third_party/zstd/lib/decompress/zstd_ddict.c",
+        "sha256": "38bf812283d61f4cd1f6aea30f84b43317418257c4e6fc198b09b436bd484397"
+      },
+      {
+        "source": "lib/decompress/zstd_ddict.h",
+        "copy": "third_party/zstd/lib/decompress/zstd_ddict.h",
+        "sha256": "a97a250fd2f956e3ae419ddde68ae1f9fe4025bc0373254058d31bbd352fa71c"
+      },
+      {
+        "source": "lib/decompress/zstd_decompress.c",
+        "copy": "third_party/zstd/lib/decompress/zstd_decompress.c",
+        "sha256": "029580818b7e9cd38d9d07c63516b00ceaa943ffcfbd099fc5ccbe3628fa362f"
+      },
+      {
+        "source": "lib/decompress/zstd_decompress_block.c",
+        "copy": "third_party/zstd/lib/decompress/zstd_decompress_block.c",
+        "sha256": "9cb8bcb07aeb87e4717a9c8a86d20832dc525dde2c1b72efdaaab7c937f43b87"
+      },
+      {
+        "source": "lib/decompress/zstd_decompress_block.h",
+        "copy": "third_party/zstd/lib/decompress/zstd_decompress_block.h",
+        "sha256": "62ee0c6ae3f7353020538397f436b59743da8acb922068841b346f480f7078ac"
+      },
+      {
+        "source": "lib/decompress/zstd_decompress_internal.h",
+        "copy": "third_party/zstd/lib/decompress/zstd_decompress_internal.h",
+        "sha256": "73217b49a644c0fcf567b70677cae31449ba9f50a235ef3b681001c3f36dc56d"
+      },
+      {
+        "source": "lib/zdict.h",
+        "copy": "third_party/zstd/lib/zdict.h",
+        "sha256": "abacadb94e3f79e591f4b1648e839b0160fbf4291211fd01bdba1380269b245c"
+      },
+      {
+        "source": "lib/zstd.h",
+        "copy": "third_party/zstd/lib/zstd.h",
+        "sha256": "9b4bc8245565c98ccfc61c07749928b57e7c0f6fddb0530c4f6aa1971893d88b"
+      },
+      {
+        "source": "lib/zstd_errors.h",
+        "copy": "third_party/zstd/lib/zstd_errors.h",
+        "sha256": "66a8c3f71d12ea6e797e4f622f31f3f8f81c41b36f48cad4f5de7d8bfb6aac0a"
+      }
+    ],
+    "edits": [
+      "No upstream source edits; select common/compress/decompress and omit multithreading implementation sources. Build integration is owned in cmake/Zstd.cmake."
+    ]
+  }
+]

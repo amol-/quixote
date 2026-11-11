@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "pipeline.h"
+#include "task_trace.h"
+#include "grouping.h"
+#include "filtered_collect.h"
+#include "masked_reduce.h"
+#include <algorithm>
+#include "batch.h"
+#include "quixote/error.h"
+
+namespace quixote::detail {
+void OutputState::Fail() noexcept {
+  std::optional<Batch> discard_batch;
+  std::optional<Table> discard_table;
+  {
+    std::lock_guard lock(mutex);
+    failed = true;
+    discard_batch.swap(batch);
+    discard_table.swap(table);
+    Notify();
+  }
+}
+
+namespace {
+uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
+  if (expr.op == Op::Literal || expr.op == Op::Column || !cap) return 0;
+  WorkingBound count(cap);
+  count.Add(1);
+  if (expr.left) count.Add(ScratchSlots(*expr.left, cap - count.bytes()));
+  if (expr.right) count.Add(ScratchSlots(*expr.right, cap - count.bytes()));
+  return count.bytes();
+}
+
+uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
+                              std::size_t contexts, uint64_t limit) {
+  WorkingBound total(limit);
+  total.Add(scan_bytes);
+  if (total.bytes() == limit) return limit;
+  constexpr uint64_t rows = 32768;
+  // A reused slot can retain integer and decimal payloads; include growth overlap.
+  constexpr uint64_t slot_bytes = 3 * (sizeof(KernelScratch::Slot) +
+      rows * (sizeof(int64_t) + sizeof(Int128)) + 2 * ((rows + 7) / 8));
+  const auto slot_cap = limit / slot_bytes + 1;
+  uint64_t slots = 0;
+  for (const auto& predicate : plan.predicates)
+    slots = std::max(slots, ScratchSlots(*predicate, slot_cap));
+  for (const auto& value : plan.values)
+    if (value->op != Op::CountRows)
+      slots = std::max(slots, ScratchSlots(*value->left, slot_cap));
+  const auto has_decimals = std::any_of(plan.values.begin(), plan.values.end(),
+      [](const auto& value) { return value->type.id() == TypeId::Decimal128; });
+  WorkingBound per_context(limit);
+  per_context.Add(slots, slot_bytes);
+  if (!plan.predicates.empty()) per_context.Add(rows, 3 * sizeof(uint32_t));
+  per_context.Add(plan.values.size(), 3 * sizeof(Accumulator));
+  if (has_decimals) per_context.Add(plan.values.size(), 3 * sizeof(DecimalSum));
+  total.Add(contexts, per_context.bytes());
+  // Final merge, temporary/final descriptors, scalar payloads and table.
+  total.Add(plan.values.size(), 3 * sizeof(Accumulator) +
+      6 * sizeof(Column) + sizeof(Int128) + 1);
+  if (has_decimals) total.Add(plan.values.size(), 3 * sizeof(DecimalSum));
+  total.Add(3, sizeof(Batch));
+  return total.bytes();
+}
+
+class Pipeline : public std::enable_shared_from_this<Pipeline> {
+ public:
+  // The rebound allocate_shared object must fit this checked envelope.
+  static constexpr std::size_t AllocationBytes() { return 2 * sizeof(Pipeline); }
+  static uint64_t InitialWorkingBytes(const Input& input, const BoundPlan& plan,
+      const ScanProjection& projection, std::size_t contexts, uint64_t limit) {
+    if (!input.scan || !plan.aggregate || !plan.keys.empty()) return limit;
+    WorkingBound total(limit);
+    total.Add(detail::ReductionWorkingBytes(plan,
+        input.scan->ReductionWorkingBytes(projection, contexts, limit), contexts, limit));
+    total.Add(AllocationBytes());
+    total.Add(contexts, sizeof(ExecutionContext) + sizeof(Local));
+    total.Add(OrderedBatches::StorageBytes(contexts, limit));
+    return total.bytes();
+  }
+
+  Pipeline(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
+      std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+      std::shared_ptr<OutputState> output, bool collect, std::size_t contexts,
+      const ScanProjection& projection)
+      : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
+        plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
+        locals_(resource_.get()), groups_(resource_.get()), ordered_(contexts, resource_.get()),
+        collected_resource_(std::make_shared<BudgetResource>(budget_)),
+        collected_(collected_resource_.get()) {
+    locals_.reserve(contexts);
+    has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
+        [](const auto& value) { return value->type.id() == TypeId::Decimal128; });
+    for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
+    if (!plan_->keys.empty()) {
+      groups_.reserve(contexts);
+      for (std::size_t i = 0; i < contexts; ++i)
+        groups_.emplace_back(resource_.get(), plan_->keys.size(),
+            std::span<const Field>(plan_->schema.fields).subspan(plan_->keys.size()));
+    }
+    if (input_->scan) scan_ = input_->scan->Open(budget_, projection, contexts);
+    masked_reduction_ = SupportsMaskedReduction(*plan_);
+    if (plan_->row_limit == 0) eof_ = true;
+  }
+
+#if defined(__APPLE__)
+  uint64_t ReductionWorkingBytes() {
+#else
+  uint64_t ReductionWorkingBytes() const {
+#endif
+    const auto limit = budget_->state()->limit;
+    if (!scan_ || !plan_->aggregate || !plan_->keys.empty()) return limit;
+    const auto total = detail::ReductionWorkingBytes(*plan_, scan_->ReductionWorkingBytes(limit),
+                                                   locals_.size(), limit);
+#if defined(__APPLE__)
+    bool fits = false;
+    if (total < limit) {
+      const auto& state = *budget_->state();
+      std::lock_guard lock(state.ledger->mutex);
+      fits = total < state.reservation - state.used;
+    }
+    if (fits) scan_->EnableAdaptiveIO();
+#endif
+    return total;
+  }
+
+  InvokeResult Invoke(QueryState& query, std::size_t index) {
+    uint64_t remaining = 32768;
+    ScanWork scan_work;
+    InvokeResult result;
+    do {
+      result = InvokeBatch(query, index, remaining, scan_work);
+    } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
+    if (scan_ && remaining != 32768) query.Wake();
+    return result;
+  }
+
+ private:
+  InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
+                           ScanWork& scan_work) {
+    std::optional<Work> work;
+    std::span<const Column> columns;
+    Selection selection;
+    uint64_t begin = 0, count = 0;
+    {
+      std::lock_guard lock(mutex_);
+      if (output_->stopped) return InvokeResult::Finished;
+      {
+        std::lock_guard output_lock(output_->mutex);
+        if (output_->failed) return InvokeResult::Cancelled;
+      }
+      DrainOrdered();
+      if (!finished_ && eof_ && active_ == 0 && ordered_.empty()) {
+        if (!groups_.empty()) {
+          if (index != 0) return InvokeResult::Waiting;
+          const auto result = FinishGroups();
+          // Progress consumes this invocation; a full output queue must sleep.
+          if (result == InvokeResult::Ready) remaining = 0;
+          if (finished_) query.Wake();
+          return result;
+        }
+        Finish();
+        if (!finished_) return InvokeResult::Waiting;
+      }
+      if (finished_) {
+        std::lock_guard output_lock(output_->mutex);
+        if (output_->failed) return InvokeResult::Cancelled;
+        if (collect_ || output_->batch) return InvokeResult::Waiting;
+        output_->finished = true;
+        output_->Notify();
+        return InvokeResult::Finished;
+      }
+      if (!plan_->aggregate) {
+        std::lock_guard output_lock(output_->mutex);
+        if (!ordered_.available(index) ||
+            ordered_.full(output_->batch ? 1 : 0)) return InvokeResult::Waiting;
+      }
+      if (scan_) {
+        if (locals_[index].finished) return InvokeResult::Waiting;
+      } else {
+        work = Acquire(query, index);
+        if (!work) return eof_ && active_ == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
+        if (!plan_->aggregate) ordered_.Reserve(index, next_ordinal_++, 1);
+      }
+      ++active_;
+    }
+
+    auto& local = locals_[index];
+    bool reduced = false;
+    if (scan_) {
+      auto next = scan_->Next(query, index, remaining, scan_work);
+      if (next.status != ScanStatus::Ready) {
+        {
+          std::lock_guard lock(mutex_);
+          --active_;
+          if (next.status == ScanStatus::Finished) {
+            local.finished = true;
+            eof_ = ++finished_inputs_ == locals_.size();
+          }
+        }
+        if (next.status == ScanStatus::Finished) query.Wake();
+        if (next.status == ScanStatus::Yield) {
+          scan_work.read_bytes = 0;
+          return InvokeResult::Ready;
+        }
+        return InvokeResult::Waiting;
+      }
+      if (!next.rows || next.rows > remaining)
+        throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
+      count = next.rows;
+      columns = next.columns;
+      if (!plan_->aggregate) {
+        std::lock_guard lock(mutex_);
+        ordered_.Reserve(index, next.ordinal, count);
+      }
+      remaining -= count;
+      bool borrowed_output = false;
+      if (masked_reduction_) {
+        if (auto borrowed = scan_->BorrowOutput(index, count)) {
+          const auto filters = columns;
+          columns = *borrowed;
+          reduced = ReduceMasked(local, filters, columns, 0, count);
+          if (!reduced)
+            selection = SelectRows(local.scratch, *plan_, filters, 0, count, local.selection);
+          borrowed_output = true;
+        }
+      }
+      if (!borrowed_output && !plan_->predicates.empty()) {
+        const auto selected = SelectRows(local.scratch, *plan_, columns, 0, count, local.selection);
+        const auto hydrated = scan_->Hydrate(index, count, selected);
+        columns = hydrated.columns;
+        if (hydrated.compacted) count = selected.size();
+        else selection = selected;
+      }
+    }
+    if (!scan_) {
+      columns = Columns(work->input);
+      begin = work->begin;
+      count = work->count;
+      remaining -= count;
+      if (masked_reduction_ && ReduceMasked(local, columns, columns, begin, count)) reduced = true;
+      else {
+        const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection);
+        if (!plan_->predicates.empty()) selection = selected;
+      }
+    }
+    std::optional<Batch> result;
+    if (!reduced) {
+      if (!groups_.empty()) {
+        AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, groups_[index]);
+      } else if (plan_->aggregate) {
+        if (local.accumulators.empty()) local.accumulators.resize(plan_->values.size());
+        if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
+        Accumulate(local.scratch, *plan_, columns, begin, count,
+                   selection, local.accumulators, local.decimals);
+      } else if (count && (!selection || !selection->empty())) {
+        result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
+                         begin, count, selection, output_->internal_sink);
+      }
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (!plan_->aggregate) ordered_.Publish(index, std::move(result));
+      --active_;
+      // Finite scalar input needs no later invocation to discover EOF.
+      if (collect_ && input_->table && plan_->aggregate && groups_.empty() &&
+          active_ == 0 && current_ && table_index_ == input_->table->batches().size() &&
+          position_ == current_->num_rows()) {
+        eof_ = true;
+        // Imported descriptors must not overlap the scalar output's budget peak.
+        work.reset();
+        current_.reset();
+        Finish();
+        return InvokeResult::Waiting;
+      }
+    }
+    if (!scan_) query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  struct Local {
+    explicit Local(std::pmr::memory_resource* resource)
+        : scratch(resource), selection(resource), accumulators(resource), decimals(resource) {}
+    KernelScratch scratch;
+    std::pmr::vector<uint32_t> selection;
+    std::pmr::vector<Accumulator> accumulators;
+    std::pmr::vector<DecimalSum> decimals;
+    bool finished = false;
+  };
+  bool ReduceMasked(Local& local, std::span<const Column> filters,
+                    std::span<const Column> output, uint64_t begin, uint64_t count) {
+    if (!count) return true;
+    // The pruned filter and output column indices occupy separate spaces.
+    const auto& predicate = *plan_->predicates[0];
+    const auto& value = *plan_->values[0]->left;
+    const auto& p = filters[predicate.left->column];
+    const auto& left = output[value.left->column];
+    const auto& right = output[value.right->column];
+    if (p.validity.size() || left.validity.size() || right.validity.size() ||
+        p.value_width || left.value_width || right.value_width) return false;
+    if (local.accumulators.empty()) local.accumulators.resize(1);
+    const auto result = FilterSumInt64(p.values.data() + (p.offset + begin) * 8,
+        left.values.data() + (left.offset + begin) * 8,
+        right.values.data() + (right.offset + begin) * 8,
+        count, predicate.right->value, predicate.op == Op::Less);
+    local.accumulators[0].sum += result.sum;
+    local.accumulators[0].count += result.count;
+    return true;
+  }
+  struct Work {
+    Batch input;
+    uint64_t begin, count;
+  };
+
+  std::optional<Work> Acquire(QueryState& query, std::size_t context) {
+    if (eof_) return {};
+    if (!current_ || position_ == current_->num_rows()) {
+      current_.reset();
+      position_ = 0;
+      if (input_->table) {
+        if (table_index_ < input_->table->batches().size()) current_ = input_->table->batches()[table_index_++];
+        else eof_ = true;
+      } else if (input_->channel) {
+        auto& channel = *input_->channel;
+        bool consumed = false;
+        {
+          std::lock_guard channel_lock(channel.mutex);
+          if (channel.batch) {
+            current_ = std::move(channel.batch);
+            channel.batch.reset();
+            consumed = true;
+          } else if (channel.finished) eof_ = true;
+        }
+        if (consumed) {
+          if (current_->schema() != input_->schema)
+            throw EngineError(ErrorCode::Internal, "stage output schema changed");
+          query.Wake();
+        } else if (!eof_) return {};
+      } else {
+        if (reading_) return {};
+        if (!received_ready_) {
+          reading_ = true;
+          query.StartIO(context, [self = shared_from_this(), &query] {
+            std::optional<Batch> batch;
+            try { batch = self->input_->source->Next(); }
+            catch (const EngineError& error) {
+              if (error.code() != ErrorCode::Cancelled || !self->output_->stopped) throw;
+            }
+            if (batch && batch->schema() != self->input_->schema) {
+              throw EngineError(ErrorCode::Type, "source batch schema changed");
+            }
+            {
+              std::lock_guard lock(self->mutex_);
+              self->received_ = std::move(batch);
+              self->received_ready_ = true;
+              self->reading_ = false;
+            }
+            query.Wake();
+          });
+          return {};
+        }
+        current_.swap(received_);
+        received_ready_ = false;
+        eof_ = !current_;
+      }
+      // A private channel already owns sealed storage on this query's budget;
+      // importing it would reject narrow decimals and duplicate descriptors.
+      if (current_ && !input_->channel) current_ = ImportBatch(budget_, resource_.get(), *current_);
+    }
+    if (eof_) return {};
+    const auto count = std::min<uint64_t>(32768, current_->num_rows() - position_);
+    Work work{*current_, position_, count};
+    position_ += count;
+    return work;
+  }
+
+  void DrainOrdered() {
+    while (ordered_.front_ready()) {
+      std::lock_guard output_lock(output_->mutex);
+      const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
+      if (output_->failed || (output_->batch && !quota_met)) return;
+      auto batch = ordered_.Take();
+      if (!batch || quota_met) continue;
+      if (plan_->row_limit) {
+        const auto rows = std::min(batch->num_rows(), *plan_->row_limit - emitted_rows_);
+        if (rows != batch->num_rows())
+          batch = output_->internal_sink ? MakeSinkBatch(budget_, batch->schema(), rows, Columns(*batch))
+                                         : MakeBatch(budget_, batch->schema(), rows, Columns(*batch));
+        emitted_rows_ += rows;
+        if (emitted_rows_ == *plan_->row_limit) {
+          eof_ = true;
+          current_.reset();
+          received_.reset();
+          output_->limit_reached = true;
+        }
+      }
+      if (collect_) collected_.push_back(std::move(*batch));
+      else {
+        output_->batch.emplace(std::move(*batch));
+        output_->Notify();
+      }
+    }
+  }
+
+  InvokeResult FinishGroups() {
+    if (!merge_target_) {
+      std::size_t largest = 0;
+      for (std::size_t i = 1; i < groups_.size(); ++i)
+        if (groups_[i].size() > groups_[largest].size()) largest = i;
+      merge_target_ = largest;
+      // Expression/selection scratch is no longer used once all input settles.
+      for (auto& local : locals_) {
+        local.scratch = KernelScratch(resource_.get());
+        std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
+      }
+      for (auto& group : groups_) group.scratch = GroupScratch(resource_.get());
+    }
+    auto& target = groups_[*merge_target_];
+    if (!merged_) {
+      std::size_t remaining = 32768;
+      while (merge_source_ < groups_.size() && remaining) {
+        if (merge_source_ == *merge_target_) { ++merge_source_; continue; }
+        auto& source = groups_[merge_source_];
+        const auto count = std::min(remaining, source.size() - merge_offset_);
+        target.Merge(source, merge_offset_, count);
+        merge_offset_ += count;
+        remaining -= count;
+        if (merge_offset_ == source.size()) {
+          source.Reset();
+          ++merge_source_;
+          merge_offset_ = 0;
+        }
+      }
+      if (merge_source_ < groups_.size()) return InvokeResult::Ready;
+      target.DropLookup();
+      merged_ = true;
+      return InvokeResult::Ready;
+    }
+    std::lock_guard output_lock(output_->mutex);
+    if (output_->failed) return InvokeResult::Cancelled;
+    if (output_->batch) return InvokeResult::Waiting;
+    const auto count = std::min<std::size_t>(32768, target.size() - group_output_);
+    if (count) {
+      auto batch = ReduceGroups(budget_, resource_.get(), *plan_, target, group_output_, count);
+      group_output_ += count;
+      if (collect_) collected_.push_back(std::move(batch));
+      else output_->batch.emplace(std::move(batch));
+    }
+    if (group_output_ == target.size()) {
+      target.Reset();
+      if (collect_) {
+        output_->table.emplace(MakeTable(plan_->schema, collected_resource_, std::move(collected_)));
+        QUIXOTE_TRACE(task_trace::MarkQuery(task_trace::Kind::output_publish);)
+      }
+      finished_ = true;
+    }
+    output_->Notify();
+    return InvokeResult::Ready;
+  }
+
+  void Finish() {
+    std::lock_guard output_lock(output_->mutex);
+    if (output_->batch || output_->failed) return;
+    if (plan_->aggregate) {
+      std::pmr::vector<Accumulator> merged(plan_->values.size(), resource_.get());
+      std::pmr::vector<DecimalSum> decimals(resource_.get());
+      if (has_decimal_sums_) decimals.resize(plan_->values.size());
+      for (const auto& local : locals_) {
+        for (std::size_t c = 0; c < local.accumulators.size(); ++c) {
+          merged[c].sum += local.accumulators[c].sum;
+          if (plan_->values[c]->type.id() == TypeId::Decimal128) {
+            if (local.accumulators[c].count > UINT64_MAX - merged[c].count)
+              throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+            decimals[c].Merge(local.decimals[c]);
+          }
+          merged[c].count += local.accumulators[c].count;
+        }
+      }
+      auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals);
+      if (collect_) collected_.push_back(std::move(batch));
+      else output_->batch.emplace(std::move(batch));
+    }
+    if (collect_) {
+      output_->table.emplace(MakeTable(plan_->schema, collected_resource_, std::move(collected_)));
+      QUIXOTE_TRACE(task_trace::MarkQuery(task_trace::Kind::output_publish);)
+    }
+    finished_ = true;
+    output_->Notify();
+  }
+
+  std::shared_ptr<BudgetResource> resource_;
+  std::shared_ptr<QueryBudget> budget_;
+  std::shared_ptr<Input> input_;
+  std::shared_ptr<const BoundPlan> plan_;
+  std::shared_ptr<OutputState> output_;
+  bool collect_;
+  bool masked_reduction_ = false;
+  bool has_decimal_sums_ = false;
+  std::pmr::vector<Local> locals_;
+  std::pmr::vector<GroupState> groups_;
+  std::optional<std::size_t> merge_target_;
+  std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
+  bool merged_ = false;
+  std::unique_ptr<ScanState> scan_;
+  OrderedBatches ordered_;
+  std::shared_ptr<BudgetResource> collected_resource_;
+  std::pmr::vector<Batch> collected_;
+  std::mutex mutex_;
+  std::optional<Batch> current_, received_;
+  std::size_t table_index_ = 0, active_ = 0;
+  std::size_t finished_inputs_ = 0;
+  uint64_t next_ordinal_ = 0;
+  uint64_t position_ = 0;
+  uint64_t emitted_rows_ = 0;
+  bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false;
+};
+struct LazyPipeline {
+  std::mutex mutex;
+  QUIXOTE_TRACE(std::atomic<bool> trace_ready{false};)
+  std::shared_ptr<Pipeline> value;
+  ScanProjection projection{};
+};
+}  // namespace
+
+static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
+    OutputState* source_claim, bool restrict_memory) {
+  if (collect && input->table && !plan->predicates.empty() && !plan->aggregate && plan->keys.empty())
+    return {MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts), limit, true};
+  auto lazy = std::make_shared<LazyPipeline>();
+  if (input->scan) {
+    auto bound = std::make_shared<BoundPlan>(*plan);
+    lazy->projection = PruneInput(*bound);
+    lazy->projection.preserve_storage = output->internal_sink;
+    plan = std::move(bound);
+  }
+  const auto reservation = restrict_memory ?
+      Pipeline::InitialWorkingBytes(*input, *plan, lazy->projection, contexts, limit) : limit;
+  return {[input = std::move(input), plan = std::move(plan), output = std::move(output),
+          collect, contexts, lazy = std::move(lazy), source_claim, restrict_memory](QueryState& query, std::size_t index) {
+    std::shared_ptr<Pipeline> pipeline;
+    {
+      QUIXOTE_TRACE(task_trace::InitializationScope initialization(
+          !lazy->trace_ready.load(std::memory_order_relaxed));)
+      std::lock_guard lock(lazy->mutex);
+      if (!lazy->value) {
+        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_owner);)
+        auto budget = query.budget();
+        auto resource = std::make_shared<BudgetResource>(budget);
+        auto created = std::allocate_shared<Pipeline>(
+            ResourceAllocator<Pipeline, Pipeline::AllocationBytes()>(resource),
+            resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection);
+        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_constructed);)
+        if (restrict_memory && input->scan) query.RestrictWorkingMemory(created->ReductionWorkingBytes());
+        if (input->source) {
+          if (!input->ClaimSource()) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
+          source_claim->source_claimed = true;
+        }
+        lazy->value = std::move(created);
+        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_built);
+          lazy->trace_ready.store(true, std::memory_order_relaxed);)
+      }
+      pipeline = lazy->value;
+    }
+    // Internal output slots are not the public cancellation target. Recheck
+    // after lazy initialization before starting any source I/O.
+    if (source_claim != output.get() && query.IsTerminal()) return InvokeResult::Cancelled;
+    return pipeline->Invoke(query, index);
+  }, reservation};
+}
+
+PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit) {
+  auto* source_claim = output.get();
+  auto source = input->source;
+  if (!plan->upstream)
+    return MakeStagePipeline(std::move(input), std::move(plan), std::move(output),
+                             collect, contexts, limit, source_claim, true);
+  std::vector<std::shared_ptr<const BoundPlan>> plans;
+  for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
+  std::reverse(plans.begin(), plans.end());
+  std::size_t first_stage = 0;
+  for (std::size_t i = 0; i < plans.size(); ++i)
+    if (plans[i]->row_limit == 0) first_stage = i;
+  struct Stage {
+    PreparedPipeline pipeline;
+    std::shared_ptr<OutputState> output;
+  };
+  std::vector<Stage> stages;
+  stages.reserve(plans.size());
+  for (std::size_t i = 0; i < plans.size(); ++i) {
+    const bool last = i + 1 == plans.size();
+    auto destination = last ? output : std::make_shared<OutputState>();
+    if (!last) destination->internal_sink = true;
+    destination->stopped = i < first_stage;
+    auto prepared = MakeStagePipeline(input, plans[i], destination, last && collect,
+                                      contexts, limit, source_claim, false);
+    stages.push_back({std::move(prepared), destination});
+    if (!last) input = std::make_shared<Input>(plans[i]->schema, std::move(destination));
+  }
+  return {[stages = std::move(stages), source = std::move(source), source_claim](QueryState& query, std::size_t index) {
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    for (std::size_t i = stages.size(); i-- > 0;) {
+      const auto& stage = stages[i];
+      const bool last = i + 1 == stages.size();
+      if (stage.output->stopped) continue;
+      {
+        std::lock_guard lock(stage.output->mutex);
+        if (stage.output->finished) {
+          if (last) return InvokeResult::Finished;
+          continue;
+        }
+      }
+      const auto result = stage.pipeline.invoke(query, index);
+      if (stage.output->limit_reached.exchange(false)) {
+        bool source_finished = false;
+        for (std::size_t j = 0; j < i; ++j) {
+          auto& previous = *stages[j].output;
+          previous.stopped = true;
+          std::lock_guard lock(previous.mutex);
+          if (!j) source_finished = previous.finished;
+          previous.batch.reset();
+        }
+        if (source && source_claim->source_claimed && !source_finished) source->RequestCancel();
+        query.Wake();
+      }
+      // Public output retains its existing consumer/finalization wake policy.
+      if (!last && stage.output->sink_wake.exchange(false)) query.Wake();
+      if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
+      if (last && result == InvokeResult::Finished) return result;
+      if (query.IsTerminal()) return InvokeResult::Cancelled;
+    }
+    return InvokeResult::Waiting;
+  }, limit};
+}
+}  // namespace quixote::detail

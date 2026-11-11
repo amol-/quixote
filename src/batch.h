@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "memory.h"
+#include "quixote/batch.h"
+
+namespace quixote::detail {
+std::size_t ValueBitWidth(Type type);
+struct Column {
+  Buffer values;
+  Buffer validity;
+  uint64_t offset = 0;
+  // Nonzero only for narrow private decimal scan values; published batches use 0.
+  uint8_t value_width = 0;
+};
+
+Batch MakeBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
+                uint64_t rows, std::span<const Column> columns);
+// Sink-only batches may retain native 4/8-byte decimal columns in working memory.
+Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
+                    uint64_t rows, std::span<const Column> columns);
+void RequireCanonicalBatch(const Batch&);
+std::span<const Column> Columns(const Batch& batch);
+void ExportBatch(const Batch& batch);
+Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
+                std::pmr::vector<Batch> batches);
+void ExportTableBuffers(const Table& table);
+Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
+                  const Batch& input);
+}  // namespace quixote::detail

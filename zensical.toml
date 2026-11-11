@@ -1,0 +1,18 @@
+[project]
+site_name = "Quixote"
+site_description = "An embeddable C++20 query engine with a lazy Python API and Arrow interchange."
+docs_dir = "docs/user"
+site_dir = "build/docs/site"
+watch = ["examples"]
+nav = [
+  { "Overview" = "index.md" },
+  { "Installation" = "installation.md" },
+  { "Python" = "python.md" },
+  { "C++" = "cpp.md" },
+  { "Parquet" = "parquet.md" },
+  { "Semantics and limits" = "semantics.md" },
+]
+
+[project.markdown_extensions.pymdownx.snippets]
+check_paths = true
+

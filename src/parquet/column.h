@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "file_metadata.h"
+#include "rle.h"
+#include "delta.h"
+#include "batch.h"
+#include "page.h"
+
+namespace quixote::detail::parquet_scan {
+// One scratch owner per scan context, reused across sequential columns/pages.
+class ZstdDecoder {
+ public:
+  explicit ZstdDecoder(std::shared_ptr<QueryBudget> budget) : budget_(std::move(budget)) {}
+  void Begin(std::span<const std::byte> input, std::span<std::byte> output);
+  bool Advance(std::size_t& available_bytes);
+  bool pending() const { return pending_; }
+ private:
+  std::shared_ptr<QueryBudget> budget_;
+  MutableBuffer workspace_;
+  std::span<const std::byte> input_;
+  std::span<std::byte> output_;
+  std::size_t input_position_ = 0, output_position_ = 0;
+  bool next_frame_ = true, pending_ = false;
+};
+
+// Flat numeric storage. Prepare may suspend for input or codec work. Reads consume only
+// the prepared page, so hydration never performs I/O or crosses a page boundary.
+class ColumnReader {
+ public:
+  ColumnReader(std::shared_ptr<QueryBudget>, ZstdDecoder&,
+      Type type, bool nullable, int64_t rows,
+      Codec, ValueEncoding);
+  // False means codec suspension when decoding(), otherwise a pending input read.
+  bool Prepare(PageInput&, std::size_t& decode_bytes);
+  bool decoding() const { return decoding_; }
+  Column Read(uint32_t count, std::pmr::vector<int16_t>& levels);
+  Column ReadSelected(uint32_t count, std::span<const uint32_t> selection,
+                      std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  uint32_t BatchSize() const { return std::min<int32_t>(32768, page_left_); }
+  bool CanBorrow(uint32_t count) const { return borrowed_ && count <= page_left_; }
+ private:
+  void LoadPage(Page);
+  void FinishPage(Page);
+  template <class Word> void ReadValues(Word* out, int count);
+  template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels);
+  template <class Word> Column ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,
+      std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  void ReadIndices(std::span<uint32_t> out);
+  int ReadLevels(int count, std::pmr::vector<int16_t>& levels);
+  uint8_t StorageWidth() const { return encoding_.bytes <= 4 ? 4 : encoding_.bytes <= 8 ? 8 : 16; }
+  uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
+  std::shared_ptr<QueryBudget> budget_;
+  ZstdDecoder& decoder_;
+  Page encoded_;
+  MutableBuffer decoded_;
+  bool decoding_ = false;
+  Buffer page_;
+  Codec codec_;
+  Type type_;
+  ValueEncoding encoding_;
+  Buffer dictionary_;
+  uint32_t dictionary_size_ = 0;
+  RleDecoder definitions_, indices_;
+  DeltaDecoder delta_;
+  const uint8_t* legacy_levels_ = nullptr;
+  uint32_t legacy_offset_ = 0;
+  const uint8_t* plain_ = nullptr;
+  int32_t plain_bytes_ = 0, page_left_ = 0;
+  int64_t rows_left_;
+  bool nullable_, seen_data_ = false, seen_dictionary_ = false, borrowed_ = false, delta_active_ = false;
+};
+}  // namespace quixote::detail::parquet_scan

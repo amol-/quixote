@@ -1,0 +1,71 @@
+{
+  "pin": "9b34c4a6a8856212b885f6a1e934795af04f3192",
+  "selected_lines": 271,
+  "treatment": "Reference layouts and V2 behavior; use existing vendored protocol/types. No Arrow writer/property/encoding facade copied.",
+  "entries": [
+    {
+      "file": "cpp/src/parquet/column_writer.cc",
+      "first_line": 497,
+      "last_line": 519,
+      "role": "V2 header fields, reference only",
+      "source_sha256": "42ece00128cd1ad0610edfcbb8bff71f4e13d6ce5999f7f196344c6351571fa8",
+      "fragment_sha256": "07fc24e6a2174db562082b4240809c8f130b97547aed1425cbfde7559010f04e"
+    },
+    {
+      "file": "cpp/src/parquet/column_writer.cc",
+      "first_line": 1049,
+      "last_line": 1068,
+      "role": "V2 level/value compression decision, reference only",
+      "source_sha256": "42ece00128cd1ad0610edfcbb8bff71f4e13d6ce5999f7f196344c6351571fa8",
+      "fragment_sha256": "0c00e32f86e7cf7674f4d1fc4f24f548e9328d80324d31a6621dea7cd792f3fa"
+    },
+    {
+      "file": "cpp/src/generated/parquet_types.tcc",
+      "first_line": 2084,
+      "last_line": 2119,
+      "role": "flat schema field layout",
+      "source_sha256": "58a83a15c5a02ab3c892b9894667556e732a8954c09171984dbbcf1de1b03e8a",
+      "fragment_sha256": "7995e9da049f52a070fbf4ebeee6ca6a1b0d44ef277ad0d65adb0a095b3cfac5"
+    },
+    {
+      "file": "cpp/src/generated/parquet_types.tcc",
+      "first_line": 3622,
+      "last_line": 3692,
+      "role": "column metadata field layout",
+      "source_sha256": "58a83a15c5a02ab3c892b9894667556e732a8954c09171984dbbcf1de1b03e8a",
+      "fragment_sha256": "77845fffd16b71f924eeb45abba8d000487c0ee59b762160d84548522c3fe1aa"
+    },
+    {
+      "file": "cpp/src/generated/parquet_types.tcc",
+      "first_line": 4070,
+      "last_line": 4091,
+      "role": "column chunk field layout",
+      "source_sha256": "58a83a15c5a02ab3c892b9894667556e732a8954c09171984dbbcf1de1b03e8a",
+      "fragment_sha256": "ccb3c3fd7c0e83801d7092236a5ca9614a7cfbdf89621610cc0820489c236908"
+    },
+    {
+      "file": "cpp/src/generated/parquet_types.tcc",
+      "first_line": 4233,
+      "last_line": 4260,
+      "role": "row group field layout",
+      "source_sha256": "58a83a15c5a02ab3c892b9894667556e732a8954c09171984dbbcf1de1b03e8a",
+      "fragment_sha256": "82c43307cab63c15ef775c5c6ada05511d8951f8cf172eb465fffda15c614e01"
+    },
+    {
+      "file": "cpp/src/generated/parquet_types.tcc",
+      "first_line": 5403,
+      "last_line": 5466,
+      "role": "file footer field layout",
+      "source_sha256": "58a83a15c5a02ab3c892b9894667556e732a8954c09171984dbbcf1de1b03e8a",
+      "fragment_sha256": "6087473c1577e9ad59323b14438f5a8a191db6a43336a75f1a8eaa6a4b8170c8"
+    },
+    {
+      "file": "cpp/src/generated/parquet_types.h",
+      "first_line": 3100,
+      "last_line": 3106,
+      "role": "footer-only ColumnChunk file_offset is zero",
+      "source_sha256": "84c63d1370c8199d85a044585800751fccb7f934ab3f7a05722741aac528f9e2",
+      "fragment_sha256": "796bc38741256f9896f31b63c12d3193440b97f62813eca217010c92d75d6b90"
+    }
+  ]
+}

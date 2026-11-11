@@ -1,0 +1,774 @@
+# Quixote: independent C++ query engine design
+
+Decision, 2026-10-16: Quixote is an independent, embeddable query
+library with interchangeable CPU executors, selected Parquet components and a
+lazy Python expression API. Preserve Arrow interchange and offer direct
+integration with official Arrow C++ objects. Performance targets guide changes
+to this engine; missing them does not redirect the project back to Acero.
+
+The immediate deliverable should be a complete, narrow query path callable from
+both C++ and Python. Use that path to establish the lifetime, scheduling and
+resource contracts before expanding the operator or file-format surface. This
+is a proposed architecture; the examples below are not implemented APIs.
+
+## Why a separate library now
+
+[Checkpoint 20](../../../arrow-execution-research/notes/checkpoint20-results.md) improved a restricted
+required-int64, uncompressed, warm-file scalar query **inside Acero**. Its custom
+source performs page reduction; its final aggregate is still an Acero operator.
+The relevant gain is **9–12% over tuned stock** in paired medians, with reversals
+in mixed-query runs. The 20–22% comparison uses the slower staged incremental
+path. Allocation calls fall from 1,986 to 146 against that incremental control;
+removing decoder copies alone produces variable 2–7% medians. These results
+demonstrate improvements achievable within Acero. They do not establish a
+performance advantage for the independent engine, which remains to be measured.
+
+The concrete integration constraints are thread-indexed grouping state
+(`acero/aggregate_internal.h:315–318`, `groupby_aggregate_node.cc:211–217`),
+array-filter materialization for non-scalar masks (`filter_node.cc:100–110`),
+and operator-specific state behind `ExecBatch` interfaces. The inspected node
+contracts do not supply the proposed unified, exclusively owned, migratable
+pipeline context. Acero does have async sources and `PauseProducing`/
+`ResumeProducing` backpressure (`exec_plan.h:271–310`); nodes can also call
+downstream nodes directly (`map_node.cc:70–79`). These are costs of changing the
+current interfaces, not proof that Acero cannot implement the same improvements.
+
+The current all-enqueue TBB adapter has no consistent throughput advantage.
+Borrowed-mode process CPU costs 64–66% more than Arrow's executor. Therefore
+oneTBB is a candidate executor, not an established source of speedup.
+The research also has not isolated a benefit from replacing shared pointers.
+
+Fork selected Acero and Parquet algorithms aggressively: copy proven code and
+tests, then edit their dependencies and state ownership. A wholesale Acero fork
+would carry `ExecBatch`, `Datum`, arrays and the compute function registry, which
+amounts to retaining Arrow's core object model. The chosen boundary keeps useful
+algorithms and small private utilities while replacing that model. Acero remains
+the performance reference and an interoperability consumer. Missing the target
+means diagnose and improve the independent engine; upstream contributions remain
+optional independent outcomes.
+
+Internal representations are replaceable, including Quixote's current buffer,
+column and batch classes. Preserve Arrow C Data/C Stream interchange and the
+query-facing semantics; do not preserve Arrow's internal classes, ownership
+patterns or C++ source compatibility. Choose internal layouts and lifetimes for
+efficient execution and simple implementation. Adapt them at the interchange
+boundary, and verify lifetime, resource and performance effects when changing them.
+
+Private C++ interfaces need not follow Arrow's conventions. Use mutable references,
+in-place operations and concrete value types when they simplify access to owned
+state. Prefer contiguous layouts and direct calls where they reduce allocation,
+pointer chasing or barriers to inlining. Immutability applies to published or
+shared batch storage; exclusively owned working state may be mutated. References
+do not themselves eliminate indirection or establish non-aliasing, so choose hot
+interfaces using generated code and measurements rather than a blanket pointer
+or reference rule. Keep ownership, synchronization and exported lifetimes explicit.
+
+Treat Apple Silicon as a primary performance target alongside x86-64. Optimize
+the supported numeric and Parquet paths using native profiles, generated-code
+inspection, and scalar/SIMD comparisons. Vector instructions are a means to
+improve throughput and resource use, not an acceptance metric by themselves.
+Preserve exact semantics for nulls, offsets, tails and unaligned foreign buffers;
+verify kernel gains in whole queries and under concurrent load on native hardware.
+
+## Library boundaries
+
+Use one source repository with separate build targets. Keep Python and the
+official Arrow C++ adapter optional for C++ consumers.
+
+| Component | Responsibility | Intended dependencies |
+| --- | --- | --- |
+| Execution core | Typed plans, contexts, kernels, admission, cancellation, accounting | C++20, private vendored utilities, narrow executor contract; no mandatory oneTBB or `libarrow` |
+| CPU executors | Run admitted work and drain accepted tasks | Plain fixed thread pool; optional shared-oneTBB backend |
+| Parquet component | Metadata, pages, encodings, incremental read/write state | Core buffer contracts, private generated Parquet types and minimal vendored Thrift sources, selected static codecs |
+| Arrow interchange | Import/export supported schemas, arrays and streams | nanoarrow C core; no `libarrow` requirement |
+| Arrow C++ adapter | `RecordBatch` and `RecordBatchReader` convenience entry points | Interchange plus the application's official `libarrow` |
+| Python package | Lazy expressions, query execution and result consumption | Native extension and the core; PyArrow optional |
+
+These are build boundaries within one repository.
+The first Parquet integration may use existing `libparquet` behind a research
+source adapter while the core is evaluated. That configuration still has the
+Arrow dependency closure and must be reported as such. The extracted Parquet
+target replaces it in the standalone configuration; no automatic fallback to
+the full reader for unsupported input.
+
+## Porting scope and replacement dependencies
+
+"Copy" means preserve the implementation with provenance and namespace/build
+changes. "Port" changes its dependencies or ownership contract. "Rewrite" uses
+the old behavior and tests as a reference but implements a new component.
+The inventory below counts physical source lines, including comments, at the
+clean Arrow pin; tests and benchmarks are excluded. It measures source to inspect,
+not predicted output size or engineering effort. Exact files and hashes are in
+the [source inventory](../../../arrow-execution-research/results/lean-engine-design-review-20261016/source-inventory.json).
+
+| Component | Source surface | Treatment |
+| --- | ---: | --- |
+| Grouper and declarations | 1,253 lines / 3 files | Port selected numeric grouping; replace builders, registry and `ExecSpan` entry points |
+| Key map and hash, including AVX2 | 3,086 / 6 | Copy the algorithm; port allocation, errors and CPU dispatch |
+| Row encoding and comparison | 4,355 / 10 | Port only selected numeric-key paths; variable-width keys remain a separate increment |
+| Hash aggregates and Acero grouping state | 5,287 / 6 | Port selected sum/count kernels; rewrite thread-indexed orchestration as context-owned state |
+| Compute scratch and lightweight arrays | 658 / 3 | Rewrite scratch ownership and views using core contracts |
+| Parquet reader and decoder entry points | 7,155 / 6 | Rewrite incremental orchestration; port selected decoder loops without builders |
+| Parquet metadata/schema and Thrift wrapper | 5,036 / 5 | Port the supported schema mapping; replace the Arrow-dependent wrapper |
+| Bit packing excluding generated tables | 2,179 / 10 | Port dispatch/wrappers; copy qualified scalar/SIMD kernels |
+| Generated bit packing | 17,270 / 2 | Copy only required generated kernels, with generator provenance |
+| Bitmaps, RLE and bit streams | 3,900 / 7 | Copy selected helpers privately; port allocation dependencies and retain bounds/tails |
+| ZSTD wrapper and CPU dispatch | 1,216 / 4 | Rewrite a narrow ZSTD C API adapter and a core dispatch table |
+
+The grouping surface is **14,639 lines** including scratch dependencies, before
+tests or further transitive dependencies. It is not a drop-in algorithm library.
+Before slice 4, select the exact numeric subset, enumerate its remaining includes
+and tests, and estimate the port from that list. Do not commit to porting all
+hash-aggregate kernels, generic row encoding or the function registry.
+
+Utility and ownership decisions for the core are:
+
+- Keep `bit_util` and required small helpers from the clean pin under private
+  namespaces, include paths and macro prefixes. Do not vendor `Status`, `Result`
+  or their error-propagation macros. Convert selected algorithms to throwing
+  calls while porting ownership: `RETURN_NOT_OK(f())` becomes `f()` once the
+  callee throws; `ASSIGN_OR_RAISE` becomes ordinary value assignment. Preserve
+  error meaning and cleanup behavior; this is a port, not a mechanical rename.
+- Use a budget-aware aligned allocation resource, move-only owned buffers and
+  non-owning spans. Core containers allocate through a `std::pmr::memory_resource`
+  adapter to that resource. Exported buffers carry an independent release owner.
+  Replace `MemoryPool`, `Buffer` and `TempVectorStack` dependencies at port sites.
+- Copy required bitmap/RLE helpers and vetted generated kernels under the private
+  namespace; edit their dependencies only where the core contract requires it.
+- Start with a portable scalar implementation and dispatch once outside hot
+  loops. Optional instruction sets such as AVX2 need separate translation units
+  and explicit capability checks. Baseline AArch64 NEON can use a target guard
+  within the private kernel implementation, without optional ISA flags or a
+  runtime dispatch dependency. The optional x86 path checks both AVX2 and POPCNT
+  and keeps their flags confined to its own translation unit. These paths
+  compact first-predicate int64 column/literal less-than and equality selections.
+  AArch64 also intersects comparison masks with nullable input validity, using
+  bounded scalar prefixes/tails; x86 currently requires non-null input. General
+  expressions retain the portable path. Do not require Arrow's `CpuInfo` or
+  full dispatch framework in the core. Qualify native correctness and performance
+  for each supported target before making a platform claim.
+  Private dictionary decoding also uses baseline NEON widening for unsigned
+  8/16-bit packed indices. Loads stay within each eight-value group; other
+  widths and level decoding retain their existing implementations.
+
+These choices add maintenance work. Tests must cover allocation failure, error
+propagation and scratch ownership as well as numeric results; qualifying the
+replacement infrastructure precedes importing the grouped algorithms.
+
+## Failure model
+
+Use exceptions throughout the core and public C++ API. The budgeted memory
+resource throws `EngineError(ResourceLimit)` on budget exhaustion; physical
+allocation failure may propagate `std::bad_alloc`. Deallocation and destructors
+must not throw. This follows the [memory-resource allocation contract](https://eel.is/c++draft/mem.res.private).
+Translate Thrift/Parquet exceptions once at their adapter boundary according to
+their meaning. Official Arrow Status/Result conversion stays in the optional
+Arrow adapter; it is not a second core error model.
+
+Start with one public `EngineError : std::exception` carrying a code and owned
+diagnostic. Use these mappings at the Python and C Stream boundaries:
+
+| Code | Python exception | C Stream errno |
+| --- | --- | --- |
+| Invalid | `ValueError` | `EINVAL` |
+| Type | `TypeError` | `EINVAL` |
+| ResourceLimit | `qe.ResourceLimitError` (a `MemoryError`) | `ENOMEM` |
+| Cancelled | `qe.CancelledError` (a `RuntimeError`) | `ECANCELED` |
+| IO | `OSError` | `EIO` |
+| NotImplemented | `NotImplementedError` | `ENOSYS` |
+| Internal | `RuntimeError` | `EIO` |
+
+C Stream maps `std::bad_alloc` to `ENOMEM`; Python preserves it as plain
+`MemoryError`, distinct from the budget-specific `ResourceLimitError` subclass.
+Unknown native failures map to Internal. Register one nanobind translator for
+the engine codes; preserve Python-origin exceptions, including `KeyboardInterrupt`,
+through their GIL-aware adapter. Error reporting must have a nonallocating fallback if owned
+message construction fails. [Nanobind supports custom exception translation](https://nanobind.readthedocs.io/en/latest/exceptions.html).
+
+Every CPU/I/O task body and completion callback catches all exceptions at its
+outer boundary, stores the first failure as `std::exception_ptr` in query state,
+and requests cancellation.
+Settle accepted work and drain before surfacing that error; cancellation and later
+failures must not replace it. Never let an exception escape a pool worker or TBB
+enqueue task. A context whose invocation throws is failed and never resumed.
+Use RAII and exception-safe ownership updates so partially initialized state
+remains safely destructible; release unpublished outputs during cleanup.
+
+Ready, waiting, finished and cancelled are invocation return states, not
+exceptions. Engine kernels record error flags/counts within row loops and throw
+at the batch boundary, never per row. Public completion of a cancelled query
+reports Cancelled unless a prior failure or Python interrupt takes precedence.
+
+All engine C ABI entry points and callback implementations are `noexcept` and
+contain all failures.
+`get_schema`/`get_next` catch everything, leave no live output on failure, and
+return an errno with stored text. `get_last_error` returns that text (valid until
+the next stream callback), with a literal fallback; it does not return an errno.
+C Data/C Stream `release` callbacks return void and cannot report errors: cleanup
+must be nonthrowing, and a defensive catch must contain any unexpected exception.
+Do not perform fallible query work during release. Follow the
+[actual C Stream signatures](https://arrow.apache.org/docs/format/CStreamInterface.html).
+
+Give the engine exception class default visibility, including in hidden-visibility
+builds of the Python extension and shared-library consumers of the static archives.
+Keep its virtual methods inline: separate static copies loaded into one process
+must remain catch-compatible. Apple ARM64 emits non-unique RTTI for this keyless
+class and compares type names; exporting strong RTTI from each copy is insufficient.
+Any future exception subclasses need the same treatment; private utility symbols
+remain hidden. Qualify typed catches across both linked and dynamically loaded
+module boundaries on Linux and macOS rather than infer them from flags.
+[GCC documents this requirement for exceptions crossing DSOs](https://gcc.gnu.org/onlinedocs/gcc/Code-Gen-Options.html).
+[LLVM describes the Apple ARM64 non-unique RTTI ABI](https://reviews.llvm.org/D47092).
+
+## Execution and ownership
+
+Lower a typed logical plan into pipelines separated at blocking operators such
+as aggregation and joins. Begin with precompiled vector kernels and a small
+expression evaluator. Measure expression dispatch before adding specialized
+fusion; general JIT compilation is outside the first version.
+The separate [query compilation direction](query-compilation.md) covers AOT
+physical pipelines and optional compiler deployment, with staged evidence and
+an explicit first deliverable.
+
+A pipeline context owns its decoder state, scratch, selection and partial
+aggregate state. It may migrate between workers but only one invocation may
+mutate it at a time. Each invocation processes bounded work and returns ready,
+waiting for input, waiting for output capacity, finished or cancelled. Waiting
+contexts retain their state without occupying a CPU worker. Completion makes
+them eligible to resume exactly once unless they are failed or cancelled.
+
+A pipeline with shared lazy initialization may start only context zero. Its
+peers begin waiting; the initializer publishes shared state and wakes them
+through the normal scheduler. They hold no CPU slots while waiting. The finite
+in-memory filtered collector uses this policy; initialization failure follows
+the ordinary cancellation and drain path.
+
+### Ordered stage composition
+
+The installable-alpha composition contract uses immutable stage-local bound
+plans linked in execution order. Aggregation is a boundary: downstream names
+bind to its output schema, never to the original source. Filter/Select operations
+within a row stage continue to fuse. Further aggregation may start another
+stage. Limit will freeze the preceding stage so filters cannot move across it.
+Binding validates every stage before source pulls or scheduling.
+
+Compile a stage chain into pipelines joined by single-slot, nonblocking channels.
+Channel batches are sealed, immutable, and remain working storage in the same Q;
+only the final public handoff transfers bytes to held results. Internal narrow
+decimal storage may cross private channels, but public output stays canonical.
+There is no intermediate Table, recursive Collect/FromTable, new runtime or
+second query admission. All live stage scratch, aggregate state and data share Q;
+multiple aggregate tables may coexist and must fit it without spilling. Bound
+plan/graph metadata retains its existing scope outside the working budget.
+
+Use the query's existing context count for the whole chain, independent of
+worker identity. Each invocation tries downstream stages first and stops after
+one pipeline reports progress, retaining the bounded work quantum. Waiting for
+a channel occupies no CPU or I/O worker. Taking a batch and publishing EOF wake
+the existing scheduler; finished stages are skipped to avoid notification loops.
+Only the original source can schedule I/O or acquire its one-shot claim, tracked
+on the final execution state so cancellation never cancels a competing owner.
+
+All stages share the first-error and accepted-work drain contract. Cancellation
+discards unpublished channel data; delivered batches remain valid. A stage does
+not reinterpret a failure from an already executed upstream stage as null.
+Staged execution initially reserves the declared Q rather than applying the
+single-stage scalar reduction's smaller bound to a multi-stage working set.
+The single-stage physical path and its measured optimizations remain available.
+
+`Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
+filters/projections/reductions bind to its output, and cannot move ahead of it.
+The quota applies after upstream filtering, in source order; grouping retains
+its unspecified output order. Python accepts nonnegative integers through
+UINT64_MAX, rejects bool/non-integers, and rejects negative or oversized values.
+Zero validates the full bound plan but skips all preceding execution, source
+claims and data pulls. Downstream reductions still see empty input normally.
+
+A limit counts rows at its serialized ordered-output boundary, slicing the
+final batch without mutating shared storage. Reaching its quota stops preceding
+stages and discards unpublished output. It does not cancel the query: downstream
+work and normal result delivery continue. Accepted CPU/I/O tasks drain before
+completion. A claimed foreign source may receive RequestCancel to release an
+outstanding read; only its resulting Cancelled exception is suppressed during
+this successful upstream stop. Other accepted-work failures retain the shared
+first-error policy. C Stream has no interruption callback: an in-flight foreign
+get_next must return before drain can finish, as for explicit cancellation.
+
+Keep decode batch size, kernel vector size and scheduling quantum independent.
+Start from the qualified 32K-row research setting, then measure their effects
+separately. A row budget cannot bound the duration of a large decompression call;
+report cancellation and short-query latency on those cases too.
+
+An explicit `Runtime` owns CPU/I/O capacity, memory admission and query rotation.
+Sessions share a caller-supplied runtime; creating a session does not create a
+pool or arena. Closing a session cancels and drains its queries without closing
+other sessions. Closing the runtime drains all of them. Separate explicitly
+created runtimes have independent limits and no cross-runtime fairness guarantee;
+their configured capacities can add. There is no hidden process-wide singleton.
+
+Between admission and execution, define only nonblocking task submission,
+capacity reporting and external-thread drain. A submission is either rejected
+without running or accepted and settled exactly once; cancellation cannot drop
+an accepted task without settling its completion. Tasks do not wait for children.
+The engine owns futures/readiness, cancellation, fairness and byte admission.
+Keep this contract free of TBB types and worker indices. Implement a plain fixed
+thread pool and a TBB backend as measured alternatives. The plain pool is the
+initial default; TBB selection is explicit until it earns a default change.
+
+Blocking collection requires a caller outside that runtime's workers. Reject
+`Collect()` from an imported producer before submitting or consuming its child
+query. A worker also cannot take output from a collection started elsewhere;
+the external consumer must still be able to finish it after that rejection.
+Creating a stream remains nonblocking.
+
+`cpu_threads=N` bounds simultaneously executing engine CPU tasks in one runtime,
+including decode, decompression and operator work; it excludes I/O workers and
+the caller. No caller executes CPU work while waiting. The TBB backend uses
+`task_arena(N, 0)`, preserving the research adapter's zero reserved external
+slots (`experiments/tbb_executor.h:28–33`), and no external caller enters it.
+It must preserve this bound for child work too. A plain pool has N workers.
+Neither configuration caps the host's other work or TBB's process-wide threads.
+The arena does not promise N physical TBB workers: the loaded runtime's global
+limit can reduce actual concurrency. Qualification records detected default
+concurrency and the active global limit, and measures actual enqueued-task
+concurrency before interpreting worker-count comparisons.
+
+Blocking storage work uses a separately bounded I/O facility. Decompression,
+decoding and operators share the CPU capacity. If a scan has too few independent
+row groups, bounded column fan-out is a later experiment, charged to that same
+capacity. Worker-local TBB spawning is a separate experiment against the same
+plain pool and all-enqueue controls. Host-supplied runtime configuration must not
+alter process-global TBB settings. An arena limit is not a hard process-wide thread
+or CPU limit; oneTBB
+documents arena and global controls separately.
+([Arena](https://uxlfoundation.github.io/oneTBB/main/specification/source/task_scheduler/task_arena/task_arena_cls.html),
+[global control](https://uxlfoundation.github.io/oneTBB/main/reference/source/task_scheduler/scheduling_controls/global_control_cls.html).)
+
+Inside a pipeline, use lightweight typed views backed by an explicit owner.
+Start with flat buffers, validity bits and a selection vector. Add constant and
+dictionary representations only with corresponding kernels. Avoid constructing
+an Arrow array or scalar object at each operator boundary. Retain coarse shared
+ownership where independent consumers need it; no new intrusive pointer scheme
+or general allocator is justified by current measurements.
+
+Parquet page views retain their backing allocation. A refill may reclaim that
+allocation only when it has one owner, belongs to the same active query budget,
+has sufficient capacity and has never been exported. Reclamation consumes the
+old view; the full capacity stays charged even when the new readable window is
+smaller. Shared, foreign and caller-held storage stays immutable. Refills expose
+only bytes actually read, never unused capacity. Exported results remain valid
+after later refills and after the query and stream are closed.
+
+## Resource limits and completion
+
+Each execution may supply its own `memory_limit` to `collect()` or `stream()`;
+the session supplies a default. Reserve its working grant atomically before
+starting the query. Small queries need not reserve the long query's budget. Admit the
+oldest queued request that fits current free capacity, allowing small reservations
+to bypass an infeasible head. CPU rotation is fair among admitted queries; this
+initial admission policy does not promise starvation freedom for a large queued
+request under a continuous stream of smaller requests. Measure that tradeoff.
+
+Let R be the runtime admission limit, H the unique allocation bytes handed to
+result consumers, A the sum of active query reservations, and Q a new query's
+positive budget. G is its certified working grant, or Q without a certificate.
+A is reserved capacity, not measured live bytes. Each query's
+working allocations, including queued but undelivered output, must fit its Q.
+Apply these rules atomically at submission and whenever reservations/results change:
+
+- If Q > R, fail immediately with a query-budget `ResourceLimit` error.
+- If Q > max(0, R - H), fail immediately with a held-results `ResourceLimit` diagnostic
+  reporting Q, H and R. Waiting would require an external owner to release data.
+- Otherwise, if A + G > R - H, queue it for active work to release capacity.
+- Otherwise the request is eligible in oldest-fitting order. Recheck waiters on
+  every handoff, release and query completion, failing requests that become
+  infeasible alongside H. Saturate free-capacity arithmetic rather than underflow.
+
+Before admission, an implementation may certify G below Q using immutable plan
+and file metadata, without reading payloads. Include all charged startup storage:
+execution contexts, pipeline allocation and shared ownership, local and ordered
+slots, scan vectors, plus every execution and finalization allocation. After
+preparation it may further reduce an active reservation with a conservative bound
+on remaining allocations, added to bytes already in use. Total-limit and
+held-result failure checks still use the caller's Q. Unknown or overflowing bounds
+retain Q. A smaller reservation
+does not change Q, permit waiting allocations or establish a peak-memory saving.
+An allocation exceeding a prepared bound while fitting Q is an Internal engine
+error; exceeding Q remains ResourceLimit. The allocator enforces both limits.
+Include capacity growth, overlapping input leases, scratch, retained output and
+finalization in the bound. Uncompressed Parquet column ranges may certify scalar
+reductions; compressed length alone cannot certify decoded pages. Grouping and
+escaping projection output need their own complete bounds.
+
+On a successful stream pull, atomically transfer the delivered allocation's charge
+from that query's working bytes to H. Its active reservation, Q or a certified
+prepared bound, stays in A for continued work. Transfer only independently owned
+export-ready storage; count full retained
+allocations once across aliases/slices and materialize if output shares mutable
+working storage. The query can reuse its freed working capacity immediately,
+without waiting for the caller to release earlier batches. Consumer backpressure
+is waiting for the next pull from a bounded queue, never for exported-buffer release.
+
+**H + A may exceed R after streaming handoffs, and H itself may exceed R.**
+`Runtime.memory_limit` governs admission and active working reservations, not a
+hard cap on caller-retained output or total process memory. Already admitted
+queries retain their working budgets; rising H blocks new admission, not their
+progress. Decrement H only when the last allocation owner releases it. Thus
+`list(q.stream())` or `read_all()` can retain output larger than Q or R, provided
+the working set fits Q and physical memory is available.
+
+Thus `r1 = q1.collect(); r2 = q2.collect()` cannot wait for `r1` to go out of scope.
+For R=512 MiB, H=256 MiB and Q=384 MiB, the second call fails immediately, with
+both `r1` and the runtime still usable. The caller can release results or lower
+the next query's budget and retry. In a multithreaded host another thread may
+release results just after this error; the caller may retry after coordinating
+that release, using its own deadline/backoff. There is no implicit retry or
+opt-in wait policy in the first version.
+
+An admitted query reserves input, scratch and output within its own budget.
+If irreversible state growth (for example a hash table or `collect()` output)
+would exceed that budget, fail **the requesting query** with `ResourceLimit`.
+Do not wait for another query, silently raise its limit or select a victim.
+Transient waits for an in-flight read or the next consumer pull are allowed only
+when progress needs no additional unavailable working capacity. Reserve a context's
+minimum progress capacity before starting it; otherwise fail the request.
+
+Track compressed input, decoded pages, scratch, blocking-operator state, queued
+output and prepared writer pages separately. Spilling comes later.
+
+A scan context lazily allocates one budgeted Zstd decoder workspace when needed
+and reuses it across its sequential columns and row groups. Decoder scratch is
+private working storage; it is never exported with a result page.
+
+Track engine-owned allocations separately from externally owned imported
+buffers and result buffers retained by the caller. A result's owner and accounting
+must survive query teardown; completed-query budgets must not leave exported
+arrays pointing into a freed arena. Budgeted engine bytes do not imply a bound
+on allocator retention, external producers or total RSS. `collect()` materializes
+within Q and transfers its output to H when returning, releasing its reservation
+in the same update; it must not evade Q by internally exporting batches early.
+Streaming bounds working memory while transferring delivered output to H. At EOF,
+failure or close, drain and release the stream's reservation and undelivered
+buffers; previously delivered batches remain valid. Report imported bytes
+and third-party metadata allocations separately; the initial Thrift parser's
+ordinary allocations are outside the aligned-buffer budget and retain explicit
+parsing size limits.
+
+Cancellation stops new admission and allows outstanding operations to settle.
+Do not free context state before callbacks and tasks are drained. Catch failures
+at task and foreign-interface boundaries and preserve the first useful error.
+Blocking callbacks supplied by external stream producers are not inherently
+interruptible; closing an import cannot promise to preempt such a callback.
+Slow sinks must suspend production without accumulating an unbounded backlog.
+
+## Arrow interoperability
+
+Use nanoarrow's C core for schema parsing, array views and validation helpers,
+with IPC/device extensions disabled and private symbol namespacing. Its documented
+`ArrowSchemaViewInit` and `ArrowArrayViewValidate` cover work that should not be
+reimplemented here. The engine still enforces its supported type subset, budget
+and ownership rules. C Data supplies pointers without general allocation lengths;
+validation cannot establish arbitrary producer memory safety. Select and pin a
+released nanoarrow source bundle in slice 1, then exercise offset/null/release
+cases against real producers before accepting it. This is a dependency selection
+based on its API, not completed integration qualification.
+([nanoarrow C API](https://arrow.apache.org/nanoarrow/latest/reference/c.html),
+[build options](https://github.com/apache/arrow-nanoarrow/blob/main/CMakeLists.txt).)
+
+Make Arrow C Data and C Stream the interchange boundary. They describe supported
+data and lifetime transfer without requiring the engine to adopt Arrow C++'s
+object hierarchy. The official C++ bridge already exposes
+`ExportRecordBatch`, `ImportRecordBatch`, `ExportRecordBatchReader` and
+`ImportRecordBatchReader`. The optional adapter can use those functions to feed
+the engine from existing Arrow applications and expose engine output to Acero.
+([C++ bridge](https://arrow.apache.org/docs/cpp/api/c_abi.html).)
+
+Zero-copy interchange applies to supported compatible buffers and slices.
+Selection vectors, incompatible encodings or borrowed decode storage may require
+materialization. Preserve schema metadata and nullability for supported fields;
+reject unsupported logical or extension types rather than silently interpreting
+their storage as plain numbers. Honor offsets and alignment without assuming
+extra readable padding. Follow the C interface ownership and release rules.
+([C Data interface](https://arrow.apache.org/docs/format/CDataInterface.html).)
+
+C Stream is a blocking pull interface, with serialized calls unless the producer
+offers a stronger contract. Keep it at the boundary; internal asynchronous
+readiness uses the engine's own context protocol. Serialize imported stream
+access outside CPU pipeline tasks. Export through a bounded result queue whose
+consumer pulls on its own thread. Each returned array owns its lifetime
+independently of the stream; successful handoff transfers its charge to H as
+specified above. A slow consumer can fill the queue, but keeping earlier arrays
+must not prevent the next pull from progressing.
+([C Stream interface](https://arrow.apache.org/docs/format/CStreamInterface.html).)
+
+The C++ convenience adapter is built against a supported Arrow version and
+matching toolchain. C interchange does not make arbitrary C++ ABIs compatible.
+Retain the target of PIC static archives and explicit transitive dependencies;
+only the optional TBB backend requires shared libtbb. Qualify the installed Python
+package, an executable and a shared-library consumer with the plain pool in
+slice 1. Add TBB integration and its deployment checks in slice 2.
+
+## TBB integration in slice 2
+
+[Checkpoint 6](../../../arrow-execution-research/notes/checkpoint6-results.md) already found 36–42% lower
+eight-worker warm-file process CPU with fast leave, with small throughput changes
+and a memory-scalar regression. This does not qualify the shorter page path.
+Checkpoint 20 still measures 64–66% extra TBB CPU and 36–37% sampled yield leaves;
+sample shares are not predicted savings. Compare both policies on that path
+before attributing changes to a new task structure.
+
+Fast leave uses `TBB_PREVIEW_PARALLEL_PHASE` at the pin
+(`oneTBB/include/oneapi/tbb/detail/_config.h:555`, `task_arena.h:336–343`). Keep it
+an explicitly enabled, pinned-runtime experiment. The ordinary optional backend
+must also build against the stable API without that macro; fast leave is not a
+required core capability or a portable ABI promise.
+
+Slice 1 ships the plain pool with no TBB link dependency. Slice 2 adds the backend
+and a development package locating an external shared runtime; bundling is later
+distribution work. Check the supported runtime/interface version range using
+`TBB_runtime_version()` and `TBB_runtime_interface_version()`, which report the
+loaded runtime (`oneTBB/include/oneapi/tbb/version.h:102–117`). Accept compatible
+builds regardless of binary hash; reject unsupported versions with a diagnostic.
+Record hashes for benchmark reproducibility only. In slice 2, test installed
+execution, teardown and coexistence with a host's compatible TBB runtime. Preview
+fast-leave experiments remain tied to their documented version requirements.
+
+## A composable Parquet component
+
+Separate file semantics from execution policy:
+
+1. Parse metadata and plan required column byte ranges without scheduling work.
+2. Fetch owned byte ranges through the runtime's storage interface.
+3. Advance exclusive column cursors over pages, levels and values into supplied
+   output storage or scoped views. A cursor owns no thread pool.
+4. Let the query pipeline apply predicates and selections, delaying payload
+   materialization when useful. Skipping rows may still require advancing the
+   encoding or decompressing a page; do not promise arbitrary row seeking.
+5. Prepare encoded/compressed output pages separately from serialized file
+   offset assignment, metadata updates and footer completion. Bound prepared
+   output bytes as well as input bytes.
+
+Extract reviewed codecs, bit packing, level handling and format structures where
+their dependency closure is small. Keep provenance and existing notices with
+copied code. Rework control flow and ownership deliberately instead of deleting
+validation to reduce source size. This includes an explicit `arrow/util` port:
+`bpacking.cc` uses Arrow's dispatch framework; RLE and bit streams live there,
+and `compression_zstd.cc` wraps libzstd. `parquet/decoder.cc:33–50` and
+`column_reader.cc:33–48` use builders and bitmap utilities. The source inventory
+above includes these surfaces; copying the `parquet/` directory alone is not the
+extraction. Keep decoded and borrowed controls as ownership changes are made.
+
+For metadata, **vendor the pin's generated `parquet_types.h/.cpp/.tcc` and the
+minimal Thrift C++ compact-protocol/memory-transport sources**. The three generated files total 15,523 source
+lines. Retain their generated provenance, move private symbols into the engine's
+namespace and replace the small platform header dependency. The generated files
+name compiler 0.23.0; Arrow's dependency recipe pins runtime 0.24.0. Pin both
+inputs explicitly and test that combination; do not regenerate opportunistically.
+Compile the required runtime sources into the private Parquet archive under a
+private namespace. Do not require an external Thrift library at link or runtime.
+Replace the Arrow-dependent `thrift_internal.h` wrapper with a narrow adapter
+for those generated types. Preserve string/container limits and exception
+translation. Footer and page-header parsing use the same supported runtime.
+
+A handwritten Compact Protocol metadata parser is deferred: it would add another
+format implementation before extraction demonstrates a benefit. Slice 3's
+declared closure therefore includes vendored Thrift code, ZSTD, core allocation/executor
+contracts and their actual platform dependencies, plus nanoarrow when interchange
+is linked. TBB is optional. It excludes official `libarrow`, `libparquet` and
+Acero only after a downstream link audit confirms that result. This is a smaller
+feature surface, not a dependency-free Parquet reader.
+
+The first extracted reader proof can match the existing required-int64 PLAIN
+case. Before calling it a useful general numeric reader, add nullable int64,
+dictionary/PLAIN transitions, V1/V2 pages and ZSTD. Use files produced by Arrow,
+DuckDB, parquet-java/Spark and Polars, recording writer versions and options.
+Include applicable `apache/parquet-testing` fixtures and `bad_data` cases at the
+superproject's gitlink `56653c437c8092f704a092d0d1d4e600124cd49f`; that submodule is
+currently uninitialized and is not claimed as executed coverage. Pin/download the
+corpus for slice 3 and distinguish supported, unsupported and malformed fixtures.
+Extend types and encodings based on real workloads. Nested reconstruction,
+encryption, cloud filesystems and the full legacy compatibility
+surface are later capabilities, not silent substitutions. The format's page and
+encoding rules remain authoritative.
+([Parquet format](https://parquet.apache.org/docs/file-format/),
+[encodings](https://parquet.apache.org/docs/file-format/data-pages/encodings/).)
+
+The first writer supports the same numeric schema subset, streaming row-group
+preparation and a local-file sink. It reports success only after footer completion
+and close. Define cancellation and partial-file cleanup before exposing the
+Python sink. Cross-read output with official readers; do not validate it only
+with our own reader. Keep writer throughput as a separate measurement from scans.
+
+## Python interface
+
+**Semantic difference from Polars:** empty or all-null sums return null here;
+Polars returns zero. Document this beside `sum()` and the introductory examples,
+and test it through the Python entry point. Familiar syntax is not a promise of
+identical semantics. ([Polars sum](https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.sum.html).)
+
+Use familiar lazy expressions and explicit execution. Polars provides a useful
+reference for composable expressions, `scan`, `filter`, `select`, `group_by`,
+`agg`, `collect` and `explain`. Adopt that style with a deliberately smaller
+operator surface and documented semantics, rather than promise drop-in behavior.
+([Lazy API](https://docs.pola.rs/user-guide/concepts/lazy-api/),
+[expressions](https://docs.pola.rs/user-guide/concepts/expressions-and-contexts/).)
+
+Illustrative first query using the Quixote working package name:
+
+```python
+import quixote as qe
+
+with qe.Runtime(cpu_threads=8, io_threads=2,
+                memory_limit="512 MiB", executor="thread_pool") as runtime:
+    with qe.Session(runtime=runtime, query_memory_limit="128 MiB") as session:
+        query = (
+            session.scan_parquet("input.parquet")
+            .filter(qe.col("x") < 512)
+            .select((qe.col("x") + qe.col("y")).sum().alias("total"))
+        )
+        print(query.explain())
+        result = query.collect(memory_limit="64 MiB")
+```
+
+`Session` holds a shared reference to the supplied runtime and declares a default
+query budget; `collect(memory_limit=...)` and `stream(memory_limit=...)` override
+it per execution. Multiple sessions can share that runtime.
+For streams, these limits bound working capacity and admission; caller-retained
+batches may exceed them. `collect()` must fit its whole output within its budget.
+Expressions build a logical plan; the native binder checks types and produces the
+executable plan once. Python does not drive each morsel.
+Release the GIL during native execution. Initially support explicit columns,
+literals, comparison, arithmetic, filtering, projection, sum/count and `explain()`.
+`explain()` reports the bound plan, selected columns and physical pipeline without
+executing data work. Grouped aggregation and Parquet output follow as separate
+complete query paths.
+
+Provide `session.from_arrow(obj)`, `query.stream()` and `query.collect()`.
+An imported stream is consumed once; reusable in-memory inputs retain their
+owners. Streaming output is iterable and supports explicit close and context
+management, with one consuming cursor. Streams and collected results expose
+`__arrow_c_stream__`; individual batches can expose `__arrow_c_array__`.
+Collected results own their buffers. This uses the documented
+[Arrow PyCapsule protocol](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html),
+so PyArrow need not be a core runtime dependency. Optional `to_arrow()` convenience
+can return official objects. Verify actual PyArrow and Polars interchange in the
+selected supported versions before advertising it.
+
+Keep Python-facing producer calls and lifetime release in an adapter with an
+explicit GIL policy; arbitrary imported callbacks must not be treated as native,
+GIL-independent kernels. Test a Python-backed producer as well as native exporters,
+early stream close, exceptions and results retained beyond session teardown.
+Python row UDFs, eager DataFrame coverage and a second Python execution engine
+are outside the first version.
+
+For `collect()` and blocking stream pulls, the Python caller waits for completion
+in intervals of at most 50 ms with the GIL released. Between waits, reacquire the
+GIL and call `PyErr_CheckSignals()`. On an exception, preserve it, request native
+query cancellation, release the GIL while draining tasks/callbacks, then restore
+the Python exception. Also check signals at entry and before returning a result.
+Do not block a TBB worker or hold the GIL during drain. The polling interval
+bounds the intended check cadence, not OS scheduling or total drain time.
+
+Python runs signal handlers only on the main thread of its main interpreter.
+For a collection running on another Python thread, provide thread-safe
+`Session.cancel()` to cancel that session's active queries; do not install a
+global signal handler or claim worker-thread polling handles Ctrl-C. Slice 1
+tests must send a real SIGINT to a subprocess blocked in main-thread `collect()`,
+observe `KeyboardInterrupt`, and verify cleanup. Also test explicit background
+cancellation, a pending I/O completion and a Python-backed producer needing the
+GIL to settle. An uninterruptible external callback can still delay drain.
+([Python signal checking](https://docs.python.org/3/c-api/exceptions.html#c.PyErr_CheckSignals).)
+
+Use the existing C++20/CMake/Ninja toolchain initially, with `uv` for the Python
+environment. A small nanobind binding and its documented CMake integration are
+reasonable candidates; choose and pin the extension packaging dependencies when
+building the first Python slice. Tool selection is not a claim of a hermetic
+release SDK. ([nanobind build integration](https://nanobind.readthedocs.io/en/latest/building.html).)
+
+## Initial semantic contract
+
+Document these choices in the first API instead of inheriting accidental behavior
+from either benchmark or surface syntax:
+
+- Support int64, boolean, Date32 and decimal128 expressions, including nulls. Comparisons propagate
+  nulls; filters retain true rows. Sum ignores nulls and returns null when no valid
+  values exist; count of values returns zero. Row count is a distinct operation.
+- Date32 stores signed 32-bit days since 1970-01-01. Same-type comparisons,
+  grouping and counts preserve its four-byte Arrow representation. Date arithmetic,
+  date sums and implicit date/integer conversions are unsupported; see the
+  [Date32 slice](date32.md) for the native/Python and Parquet contracts.
+- Decimal precision/scale travel with the concrete type. Exact literals,
+  comparisons, checked arithmetic and wide scalar/grouped sums follow
+  [the decimal contract](decimals.md). Existing integer accumulator payloads stay
+  narrow, and decimal grouping keys are outside this increment.
+- For the first numeric path, use explicitly documented unchecked int64 arithmetic
+  modulo 2^64, matching the research reduction. This is not a promise of Polars
+  overflow semantics. Additional arithmetic modes require separate qualification.
+- Simple scan/filter/project preserves source order. Parallel scans need sequence
+  identifiers and bounded reordering, with progress capacity for the next required
+  sequence. Grouped output has no ordering promise unless explicitly sorted.
+- Bind column names and types before execution; reject unsupported operations.
+  Preserve supported schema metadata through interchange and define schema
+  changes introduced by expressions. Limit initial optimizer rules to required
+  column pruning and transformations proven to preserve these semantics.
+
+## Delivery sequence and evidence gates
+
+| Slice | Observable result | Validation and measurements |
+| --- | --- | --- |
+| 1. Interchange, native pipeline and packaging | C++ and Python execute an in-memory query using the plain pool; installable artifacts feed official Arrow | Stream retention beyond budget, admission, exception boundaries, real Python interruption and downstream static/PIC consumers |
+| 2. Scheduled Parquet query and TBB | Same Python expression scans Parquet using resumable contexts; add and measure the optional TBB backend | Performance targets against tuned Acero and checkpoint20 inside Acero; compatible-runtime package execution and teardown |
+| 3. Extracted Parquet reader | Supported numeric files execute with the declared Thrift/codec closure, without official Arrow libraries | Actual link closure, corpus and multi-writer fixtures, malformed pages and focused fuzz/sanitizer coverage |
+| 4. Grouped aggregation and writer | Numeric group-by and scan/filter/project to Parquet through both APIs | First select and size the exact port; then skew/cardinality, merge cost, slow sinks and cross-reader round trips |
+| 5. Broader portability and distribution | Extend the already tested embedding/package configurations | Native Apple correctness/performance, qualified additional runtimes and distribution formats |
+
+**Performance target:** at least 20% more throughput, or 2× lower retained memory
+at comparable throughput, on two specified workloads. The scalar case must
+include checkpoint20's page source **inside Acero** as a control. A miss calls
+for profiling and changes to the independent engine, with the gap reported
+plainly; it is not a project go/no-go or a reason to stop the algorithm forks.
+Correctness and ownership remain gates for each slice. The
+[benchmark protocol](../../../arrow-execution-research/docs/superpowers/plans/2026-10-12-arrow-execution.md#independent-engine-performance-targets)
+defines controls, budgets, repetitions and regression limits. TBB becomes the
+default only if it earns that change in comparison with the plain pool.
+
+Each slice retains a runnable path from the public entry point. Start Python in
+the first slice to expose API and ownership costs early. Keep richer types,
+joins, sorting and spilling as subsequent workload-driven increments. A SQL
+parser, catalog, distributed runtime and broad kernel compatibility are not
+prerequisites for these slices.
+
+Single-worker progress, delayed I/O, slow consumers and retained results are
+correctness gates. RSS, allocator retention and external-buffer ownership remain
+separate from engine accounting. A gain in a restricted int64 benchmark is not
+enough to claim general reader or query-engine superiority.
+The [slice 1 acceptance requirements](../../../arrow-execution-research/docs/superpowers/plans/2026-10-12-arrow-execution.md#slice-1-streaming-and-failure-contracts)
+include retaining `read_all()` output larger than the stream budget and testing
+real exception propagation across task, C and shared-library boundaries.
+The [slice 1 implementation plan](slice1.md)
+pins the repository, dependencies, target layout, interfaces and test sequence.
+
+## Design references
+
+The local [Acero study](../../../arrow-execution-research/notes/acero-throughput.md),
+[DuckDB study](../../../arrow-execution-research/notes/duckdb-architecture.md) and
+[morsel paper review](../../../arrow-execution-research/notes/morsel-driven-execution.md) supply the
+source-backed execution analysis and its limits.
+
+Extracted Arrow code comes from the **clean pinned commit**, accessed by commit
+ID, not implicitly from the dirty research worktree. Record original paths,
+hashes, licenses, selected tests and local port changes for each component.
+Research filter/hash/NEON edits are separate opt-in inputs: import one only with
+its exact patch or untracked-file snapshot, hash and qualification evidence.
+Checkpoint20's research page cursor likewise requires its preserved source
+snapshot; it is not part of the clean Arrow commit.
+
+The implementation baselines remain Arrow
+`9b34c4a6a8856212b885f6a1e934795af04f3192`, oneTBB
+`3046c8b0c29df995980003ea24f4d78c80ec0c8d` and DuckDB
+`87ef6e10b6f7b1325e9c66154feb54b06c2445ba`. Official interface documentation linked
+above was consulted on 2026-10-16; it does not change those source pins.
+The [third revision record](../../../arrow-execution-research/notes/lean-engine-design-review3.md) preserves
+the reviewed `131bfffb…a8aa5` baseline, the new diff and source checks. The
+[second](../../../arrow-execution-research/notes/lean-engine-design-review2.md) and
+[first](../../../arrow-execution-research/notes/lean-engine-design-review.md) records retain earlier history.

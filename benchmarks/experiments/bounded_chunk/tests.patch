@@ -1,0 +1,5 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -430,0 +431,2 @@
++
++include(benchmarks/experiments/bounded_chunk/tests.cmake)

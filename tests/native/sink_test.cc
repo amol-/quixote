@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "array_fixture.h"
+#include "pipeline.h"
+#include "query.h"
+#include "sink.h"
+#include "runtime_factory.h"
+#include "quixote/error.h"
+#include <atomic>
+#include <latch>
+#include <thread>
+
+using namespace quixote;
+using namespace quixote::detail;
+using namespace std::chrono_literals;
+
+struct Observed {
+  std::latch entered{1}, release{1};
+  std::atomic<int> cancelled{0};
+  std::vector<Cell> values;
+  bool fail = false;
+  std::size_t column = 0;
+};
+// Controlled storage boundary: the real query/runtime must move its output to
+// the I/O task, keep it charged to Q, and drain it before returning failure.
+class ProbeSink : public QuerySink {
+ public:
+  explicit ProbeSink(Observed& result) : result_(result) {}
+  InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t index) override {
+    CHECK(index == 0);
+    InvokeResult result;
+    {
+      std::scoped_lock lock(mutex_, output.mutex);
+      if (pending_) return InvokeResult::Waiting;
+      if (output.batch) {
+        pending_ = std::move(output.batch); output.batch.reset(); result = InvokeResult::Ready;
+      } else if (output.finished) {
+        finished_ = true; result = InvokeResult::Finished;
+      } else return InvokeResult::Waiting;
+    }
+    query.Wake();
+    return result;
+  }
+  InvokeResult Write(QueryState& query, std::size_t index) override {
+    std::lock_guard lock(mutex_);
+    if (!pending_) return finished_ ? InvokeResult::Finished : InvokeResult::Waiting;
+    auto batch = std::move(*pending_); pending_.reset();
+    query.StartIO(index, [this, batch = std::move(batch), &query] {
+      result_.entered.count_down(); result_.release.wait();
+      if (result_.fail) throw EngineError(ErrorCode::IO, "sink write failed");
+      auto values = Values(Table::FromBatches(batch.schema(), {batch}), result_.column);
+      result_.values.insert(result_.values.end(), values.begin(), values.end());
+      query.Wake();
+    });
+    query.Wake();
+    return InvokeResult::Waiting;
+  }
+  void RequestCancel() noexcept override { ++result_.cancelled; }
+ private:
+  Observed& result_;
+  std::mutex mutex_;
+  std::optional<Batch> pending_;
+  bool finished_ = false;
+};
+
+struct ParallelObservation {
+  std::latch entered{2}, release{1};
+  std::atomic<bool> visited[2]{}, busy[2]{};
+  std::thread::id workers[2];
+};
+class ParallelProbe : public ProbeSink {
+ public:
+  ParallelProbe(Observed& result, ParallelObservation& parallel) : ProbeSink(result), parallel_(parallel) {}
+  InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t index) override {
+    CHECK(index < 2 && !parallel_.busy[index].exchange(true));
+    struct Leave { std::atomic<bool>& busy; ~Leave() { busy = false; } } leave{parallel_.busy[index]};
+    if (!parallel_.visited[index].exchange(true)) {
+      parallel_.workers[index] = std::this_thread::get_id();
+      parallel_.entered.count_down(); parallel_.release.wait();
+    }
+    return index ? InvokeResult::Finished : ProbeSink::Prepare(query, output, index);
+  }
+ private:
+  ParallelObservation& parallel_;
+};
+
+void ParallelPreparation() {
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{5, {}, 9}})}));
+  for (bool cancel : {false, true}) {
+    Observed result; result.release.count_down();
+    ParallelObservation parallel;
+    auto operation = QueryAccess::StartSink(query,
+        [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t preparations) {
+          CHECK(preparations == 2);
+          return std::make_shared<ParallelProbe>(result, parallel);
+        }, 7, {.max_contexts=3});
+    parallel.entered.wait();
+    CHECK(parallel.workers[0] != parallel.workers[1]);
+    CHECK(parallel.workers[0] != std::this_thread::get_id() && parallel.workers[1] != std::this_thread::get_id());
+    if (cancel) { session.Cancel(); CHECK(!operation.WaitFor(0ms)); }
+    parallel.release.count_down();
+    bool failed = false;
+    try { operation.Finish(); }
+    catch (const EngineError& e) { CHECK(e.code() == ErrorCode::Cancelled); failed = true; }
+    CHECK(failed == cancel);
+    if (!cancel) CHECK(result.values == (std::vector<Cell>{5, {}, 9}));
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0 && runtime->stats().held_bytes == 0);
+  }
+}
+
+int main() {
+  ParallelPreparation();
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, {}, 600, 3}})}))
+      .Filter(Col("x").Less(Lit(int64_t{512}))).Select({Col("x").Add(Lit(int64_t{10})).Alias("value")});
+  for (int mode = 0; mode < 3; ++mode) {
+    Observed result; result.fail = mode == 2;
+    auto operation = QueryAccess::StartSink(query, [&](const Schema& output, std::shared_ptr<QueryBudget>, std::size_t preparations) {
+      CHECK(preparations == 1);
+      CHECK(output.fields[0].name == "value");
+      return std::make_shared<ProbeSink>(result);
+    }, 1, {.max_contexts = 1});
+    result.entered.wait();
+    CHECK(runtime->stats().working_live_bytes > 0 && runtime->stats().held_bytes == 0);
+    CHECK(!operation.WaitFor(0ms));
+    CHECK(Values(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{9}})}))
+        .Select({Col("x").Sum()}).Collect()) == (std::vector<Cell>{9}));
+    if (mode == 1) { session.Cancel(); CHECK(!operation.WaitFor(0ms)); }
+    result.release.count_down();
+    bool failed = false;
+    try { operation.Finish(); }
+    catch (const EngineError& e) {
+      CHECK(e.code() == (mode == 1 ? ErrorCode::Cancelled : ErrorCode::IO)); failed = true;
+    }
+    CHECK(failed == (mode != 0));
+    CHECK(result.cancelled == (mode != 0 ? 1 : 0));
+    if (mode != 2) CHECK(result.values == (std::vector<Cell>{11, 13}));
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+  Observed grouped; grouped.release.count_down(); grouped.column = 1;
+  auto operation = QueryAccess::StartSink(query.GroupBy({Lit(true).Alias("key")}, {CountRows()}),
+      [&](const Schema& schema, std::shared_ptr<QueryBudget>, std::size_t preparations) {
+        CHECK(preparations == 1);
+        CHECK(schema.fields.size() == 2);
+        return std::make_shared<ProbeSink>(grouped);
+      }, 1);
+  operation.Finish();
+  CHECK(grouped.values == (std::vector<Cell>{2}));
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().held_bytes == 0);
+}

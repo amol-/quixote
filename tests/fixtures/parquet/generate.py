@@ -1,0 +1,110 @@
+# /// script
+# requires-python = ">=3.14"
+# dependencies = ["duckdb==1.4.4", "pyarrow==26.0.0", "polars==2.0.0"]
+# ///
+"""Regenerate offline fixtures; see README.md for the pinned corpus/tool build."""
+import argparse
+import csv
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+import duckdb
+import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--corpus", type=Path, required=True)
+parser.add_argument("--extractor", type=Path, required=True)
+args = parser.parse_args()
+out = Path(__file__).resolve().parent
+records = []
+cases = []
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def record(name, outcome="values", expected=None, source=None):
+    path = out / (name + ".parquet")
+    entry = {"name": name, "outcome": outcome, "sha256": sha(path)}
+    if source:
+        entry.update(source=str(source.relative_to(args.corpus)), source_sha256=sha(source))
+        # Extraction changes only the footer, leaving every original page intact.
+        raw = source.read_bytes()
+        end = len(raw) - 8 - int.from_bytes(raw[-8:-4], "little")
+        if name != "invalid-physical-type":
+            assert path.read_bytes()[:end] == raw[:end]
+            entry["unchanged_prefix_bytes"] = end
+            entry["unchanged_prefix_sha256"] = hashlib.sha256(raw[:end]).hexdigest()
+    if outcome == "values":
+        actual = pq.read_table(path).to_pydict()
+        if expected is None:
+            expected = actual
+        assert actual == expected
+        # An independent reader validates both writer output and golden values.
+        with duckdb.connect(":memory:") as db:
+            rows = db.execute("SELECT * FROM read_parquet(?)", [str(path)]).fetchall()
+        assert rows == list(zip(*expected.values()))
+        with (out / (name + ".csv")).open("w", newline="") as file:
+            writer = csv.writer(file, lineterminator="\n")
+            writer.writerow(expected)
+            writer.writerows(["null" if v is None else v for v in row] for row in rows)
+        entry["writer"] = pq.read_metadata(path).created_by
+    cases.append(f"{name} {outcome}\n")
+    records.append(entry)
+
+
+rows = 4097
+expected = {"x": list(range(rows)), "y": [None if i % 7 == 0 else i % 11 - 5 for i in range(rows)]}
+table = pa.table(expected)
+for version, codec in (("1.0", "NONE"), ("2.0", "zstd")):
+    name = "arrow-v1-plain-fallback" if version == "1.0" else "arrow-v2-zstd"
+    pq.write_table(table, out / (name + ".parquet"), compression=codec,
+                   data_page_version=version, row_group_size=2048, data_page_size=1024,
+                   dictionary_pagesize_limit=128, write_batch_size=128)
+    record(name, expected=expected)
+
+with duckdb.connect(":memory:") as db:
+    for codec in ("UNCOMPRESSED", "ZSTD"):
+        name = "duckdb-" + codec.lower()
+        # V1 keeps the high-cardinality column PLAIN; V2 would use delta encoding.
+        db.execute(f"""COPY (SELECT i::BIGINT AS x,
+          CASE WHEN i % 7=0 THEN NULL ELSE (i%11-5)::BIGINT END AS y
+          FROM range({rows}) t(i)) TO '{out / (name + '.parquet')}'
+          (FORMAT PARQUET, COMPRESSION {codec}, PARQUET_VERSION V1, ROW_GROUP_SIZE 2048)""")
+        record(name, expected=expected)
+    name = "duckdb-v2-delta"
+    db.execute(f"""COPY (SELECT i::BIGINT AS x FROM range(100) t(i))
+      TO '{out / (name + '.parquet')}' (FORMAT PARQUET, COMPRESSION ZSTD, PARQUET_VERSION V2)""")
+    record(name, expected={"x": list(range(100))})
+
+for codec in ("uncompressed", "zstd"):
+    name = "polars-" + codec
+    pl.DataFrame(expected).write_parquet(out / (name + ".parquet"), compression=codec,
+                                       row_group_size=2048, data_page_size=1024)
+    record(name, expected=expected)
+
+for name, source, column, outcome in (
+    ("java-tiny-dictionary", "data/alltypes_tiny_pages.parquet", "bigint_col", "values"),
+    ("java-tiny-plain", "data/alltypes_tiny_pages_plain.parquet", "bigint_col", "values"),
+    ("java-required", "data/nonnullable.impala.parquet", "ID", "values"),
+    ("invalid-dictionary-width", "bad_data/ARROW-GH-41321.parquet", "int64", "invalid"),
+):
+    source = args.corpus / source
+    subprocess.run([args.extractor, source, column, out / (name + ".parquet")], check=True)
+    record(name, outcome, source=source)
+
+source = args.corpus / "bad_data/PARQUET-1481.parquet"
+shutil.copyfile(source, out / "invalid-physical-type.parquet")
+record("invalid-physical-type", "invalid", source=source)
+(out / "cases.txt").write_text("".join(cases))
+(out / "provenance.json").write_text(json.dumps({
+    "parquet_testing": "56653c437c8092f704a092d0d1d4e600124cd49f",
+    "writers": {"pyarrow": pa.__version__, "duckdb": duckdb.__version__, "polars": pl.__version__},
+    "files": records,
+}, indent=2) + "\n")

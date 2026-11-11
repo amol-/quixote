@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "bindings.h"
+#include "quixote/error.h"
+#ifdef QUIXOTE_WITH_PARQUET
+#include "quixote/parquet.h"
+#include "parquet/write.h"
+#endif
+#ifdef QUIXOTE_WITH_TBB
+#include "quixote/tbb.h"
+#endif
+#include <charconv>
+#include <limits>
+#include <string_view>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/vector.h>
+#include <nanobind/stl/unique_ptr.h>
+#include <nanobind/make_iterator.h>
+
+namespace quixote::python {
+namespace {
+using namespace nb::literals;
+std::string FilePath(nb::handle input) {
+  auto path = nb::steal(PyOS_FSPath(input.ptr()));
+  if (!path.is_valid()) throw nb::python_error();
+  if (!PyUnicode_Check(path.ptr()))
+    throw nb::type_error("path must be str or os.PathLike[str]");
+  auto encoded = nb::steal(PyUnicode_EncodeFSDefault(path.ptr()));
+  if (!encoded.is_valid()) throw nb::python_error();
+  std::string result(PyBytes_AS_STRING(encoded.ptr()), PyBytes_GET_SIZE(encoded.ptr()));
+  if (result.find('\0') != std::string::npos)
+    throw nb::value_error("path contains a null character");
+  return result;
+}
+
+uint64_t Bytes(nb::handle input) {
+  uint64_t value = 0;
+  if (PyLong_Check(input.ptr()) && !PyBool_Check(input.ptr())) {
+    value = PyLong_AsUnsignedLongLong(input.ptr());
+    if (PyErr_Occurred()) throw nb::python_error();
+  } else if (PyUnicode_Check(input.ptr())) {
+    auto text = nb::cast<std::string>(input);
+    auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{}) throw nb::value_error("memory_limit requires an integer and KiB, MiB or GiB");
+    std::string_view suffix(end, text.data() + text.size());
+    if (suffix.starts_with(' ')) suffix.remove_prefix(1);
+    uint64_t scale = 0;
+    if (suffix == "KiB") scale = 1024;
+    else if (suffix == "MiB") scale = 1024 * 1024;
+    else if (suffix == "GiB") scale = 1024 * 1024 * 1024;
+    else throw nb::value_error("memory_limit units must be KiB, MiB or GiB");
+    if (value > std::numeric_limits<uint64_t>::max() / scale) {
+      PyErr_SetString(PyExc_OverflowError, "memory_limit exceeds uint64"); throw nb::python_error();
+    }
+    value *= scale;
+  } else throw nb::type_error("memory_limit must be an integer byte count or a KiB, MiB or GiB string");
+  if (!value) throw nb::value_error("memory_limit must be positive");
+  return value;
+}
+std::size_t Threads(nb::handle input) {
+  if (!PyLong_Check(input.ptr()) || PyBool_Check(input.ptr())) throw nb::type_error("thread count must be an integer");
+  const auto value = PyLong_AsSize_t(input.ptr());
+  if (PyErr_Occurred()) throw nb::python_error();
+  if (!value) throw nb::value_error("thread count must be positive");
+  return value;
+}
+uint32_t WriterRows(nb::handle input) {
+  if (!PyLong_Check(input.ptr()) || PyBool_Check(input.ptr()))
+    throw nb::type_error("writer row counts must be integers");
+  const auto value = PyLong_AsUnsignedLongLong(input.ptr());
+  if (PyErr_Occurred()) throw nb::python_error();
+  if (value > std::numeric_limits<uint32_t>::max()) {
+    PyErr_SetString(PyExc_OverflowError, "writer row count exceeds uint32");
+    throw nb::python_error();
+  }
+  return static_cast<uint32_t>(value);
+}
+Expr Literal(nb::handle input) {
+  if (PyBool_Check(input.ptr())) return Lit(input.ptr() == Py_True);
+  if (PyLong_Check(input.ptr())) {
+    auto value = PyLong_AsLongLong(input.ptr());
+    if (PyErr_Occurred()) throw nb::python_error();
+    return Lit(static_cast<int64_t>(value));
+  }
+  auto datetime = nb::module_::import_("datetime");
+  auto date = datetime.attr("date");
+  if (nb::isinstance(input, date) && !nb::isinstance(input, datetime.attr("datetime"))) {
+    // Python ordinals start at 0001-01-01; Date32 starts at 1970-01-01.
+    const auto days = nb::cast<int64_t>(date.attr("toordinal")(input)) - 719163;
+    return Lit(std::chrono::sys_days{std::chrono::days{days}});
+  }
+  auto decimal = nb::module_::import_("decimal").attr("Decimal");
+  if (nb::isinstance(input, decimal)) {
+    if (!nb::cast<bool>(decimal.attr("is_finite")(input)))
+      throw EngineError(ErrorCode::Invalid, "decimal literal must be finite");
+    auto parts = decimal.attr("as_tuple")(input);
+    auto digits = nb::cast<nb::tuple>(parts.attr("digits"));
+    auto exponent = parts.attr("exponent");
+    int overflow = 0;
+    const auto scale = PyLong_AsLongLongAndOverflow(exponent.ptr(), &overflow);
+    if (PyErr_Occurred()) throw nb::python_error();
+    if (overflow > 0 || scale > 38) {
+      if (nb::cast<bool>(decimal.attr("is_zero")(input))) return LitDecimal("0");
+    }
+    if (overflow || scale < -38 || scale > 38 || nb::len(digits) > 38)
+      throw EngineError(ErrorCode::Invalid, "decimal literal exceeds supported precision or scale");
+    return LitDecimal(nb::cast<std::string>(decimal.attr("__format__")(input, "f")));
+  }
+  throw nb::type_error("literal must be int64, bool, datetime.date or decimal.Decimal");
+}
+Expr Expression(nb::handle input) {
+  return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
+}
+ExecutionOptions Options(nb::handle memory, nb::handle contexts) {
+  ExecutionOptions options;
+  if (!memory.is_none()) options.memory_limit = Bytes(memory);
+  if (!contexts.is_none()) options.max_contexts = Threads(contexts);
+  return options;
+}
+void CheckSignals() {
+  if (PyErr_CheckSignals() != 0) throw nb::python_error();
+}
+template <class Operation, class Finish>
+auto Wait(Operation& operation, Finish finish) {
+  try {
+    CheckSignals();
+    for (;;) {
+      bool ready;
+      { WithoutGil unlock; ready = operation.WaitFor(std::chrono::milliseconds(50)); }
+      CheckSignals();
+      if (ready) break;
+    }
+    auto value = [&] { WithoutGil unlock; return finish(); }();
+    CheckSignals();
+    return value;
+  } catch (...) {
+    // Keep the original Python exception (including SIGINT) through the drain.
+    auto first = std::current_exception();
+    { WithoutGil unlock; try { operation.Close(); } catch (...) {} }
+    std::rethrow_exception(first);
+  }
+}
+void Close(PyStream& stream) {
+  if (stream.busy) throw nb::value_error("stream is already in use");
+  if (!stream.value) return;
+  Busy busy(stream);
+  WithoutGil unlock;
+  stream.value->Close(); stream.value.reset(); stream.session.reset();
+}
+// Keep translator payloads in interpreter-owned state, so deleting a module
+// reference cannot invalidate a translator registered with nanobind.
+void RegisterErrors(nb::module_& module) {
+  nb::object resource = nb::steal(PyErr_NewException("quixote.ResourceLimitError", PyExc_MemoryError, nullptr));
+  if (!resource.is_valid()) throw nb::python_error();
+  nb::object cancelled = nb::steal(PyErr_NewException("quixote.CancelledError", PyExc_RuntimeError, nullptr));
+  if (!cancelled.is_valid()) throw nb::python_error();
+  resource.attr("__doc__") = "Query or admission memory budget exhausted; a MemoryError subclass.";
+  cancelled.attr("__doc__") = "Query cancelled; accepted work is drained before the error is returned.";
+  module.attr("ResourceLimitError") = resource;
+  module.attr("CancelledError") = cancelled;
+  auto types = nb::make_tuple(resource, cancelled);
+  auto* state = PyInterpreterState_GetDict(PyInterpreterState_Get());
+  if (!state || PyDict_SetItemString(state, "quixote.exception_types", types.ptr()) < 0) throw nb::python_error();
+  nb::register_exception_translator([](const std::exception_ptr& error, void* payload) {
+    try { std::rethrow_exception(error); }
+    catch (const EngineError& e) {
+      auto* types = static_cast<PyObject*>(payload);
+      PyObject* type = PyExc_RuntimeError;
+      switch (e.code()) {
+        case ErrorCode::Invalid: type = PyExc_ValueError; break;
+        case ErrorCode::Type: type = PyExc_TypeError; break;
+        case ErrorCode::ResourceLimit: type = PyTuple_GET_ITEM(types, 0); break;
+        case ErrorCode::Cancelled: type = PyTuple_GET_ITEM(types, 1); break;
+        case ErrorCode::IO: type = PyExc_OSError; break;
+        case ErrorCode::NotImplemented: type = PyExc_NotImplementedError; break;
+        case ErrorCode::Internal: break;
+      }
+      PyErr_SetString(type, e.what());
+    }
+  }, types.ptr());
+}
+}  // namespace
+
+void Bind(nb::module_& module) {
+  RegisterErrors(module);
+  BindTypes(module);
+  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nThread counts are positive integers. memory_limit accepts integer bytes or a\nKiB/MiB/GiB string. Caller-held output can exceed this admission limit.")
+    .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
+                        const std::string& executor) {
+      auto options = RuntimeOptions{Threads(cpu), Threads(io), Bytes(memory)};
+      WithoutGil unlock;
+      if (executor == "thread_pool") new (self) PyRuntime{Runtime::Make(options)};
+      else if (executor == "tbb") {
+#ifdef QUIXOTE_WITH_TBB
+        new (self) PyRuntime{MakeTbbRuntime(options)};
+#else
+        throw EngineError(ErrorCode::NotImplemented, "Quixote was built without the TBB executor");
+#endif
+      } else throw EngineError(ErrorCode::Invalid, "unknown CPU executor: " + executor);
+    }, nb::kw_only(), "cpu_threads"_a = 1, "io_threads"_a = 1, "memory_limit"_a = "512 MiB",
+       "cpu_executor"_a = "thread_pool")
+    .def("close", [](PyRuntime& self) { WithoutGil unlock; self.value->Close(); })
+    .def("stats", [](const PyRuntime& self) {
+      auto stats = self.value->stats(); nb::dict out;
+      out["active_reserved_bytes"] = stats.active_reserved_bytes;
+      out["working_live_bytes"] = stats.working_live_bytes;
+      out["held_bytes"] = stats.held_bytes;
+      out["imported_logical_bytes"] = stats.imported_logical_bytes;
+      out["metadata_logical_bytes"] = stats.metadata_logical_bytes;
+      return out;
+    }, "Current reserved, working, held, imported and metadata byte counts.")
+    .def("__enter__", [](PyRuntime& self) -> PyRuntime& { return self; }, nb::rv_policy::reference_internal)
+    .def("__exit__", [](PyRuntime& self, nb::handle, nb::handle, nb::handle) { WithoutGil unlock; self.value->Close(); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
+  nb::class_<PySession>(module, "Session", "Build queries on an explicit Runtime. query_memory_limit is the per-query default.\n\nClose cancels and drains this session's work. Retained results stay usable.")
+    .def("__init__", [](PySession* self, PyRuntime& runtime, nb::handle memory) {
+      const auto limit = Bytes(memory);
+      auto session = std::shared_ptr<Session>(new Session(runtime.value, limit), [](Session* session) {
+        WithoutGil unlock; delete session;
+      });
+      new (self) PySession{std::move(session)};
+    }, "runtime"_a, nb::kw_only(), "query_memory_limit"_a = "128 MiB")
+    .def("from_arrow", FromArrow, "input"_a,
+         "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nArray inputs can execute repeatedly; imported streams admit one execution.\nQuixote Result/Batch inputs reuse their immutable owners.")
+    .def("scan_parquet", [](PySession& self, nb::handle path,
+                           std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
+#ifdef QUIXOTE_WITH_PARQUET
+      const auto native_path = FilePath(path);
+      WithoutGil unlock;
+      return std::make_unique<PyQuery>(ScanParquet(*self.value, native_path, std::move(columns)), self.value);
+#else
+      throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
+#endif
+    }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
+       "Plan a local Parquet scan from str or PathLike[str]. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
+    .def("cancel", [](PySession& self) { WithoutGil unlock; self.value->Cancel(); })
+    .def("close", [](PySession& self) { WithoutGil unlock; self.value->Close(); })
+    .def("__enter__", [](PySession& self) -> PySession& { return self; }, nb::rv_policy::reference_internal)
+    .def("__exit__", [](PySession& self, nb::handle, nb::handle, nb::handle) { WithoutGil unlock; self.value->Close(); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
+  nb::class_<Expr>(module, "Expr", "Lazy native expression. Use &, | and ~ for booleans, with parentheses around comparisons.\n\nExpressions have no Python truth value. Types and field names bind when added\nto a query; arithmetic/comparison operands do not receive implicit casts.")
+    .def("__add__", [](const Expr& self, nb::handle other) { return self.Add(Expression(other)); }, nb::is_operator())
+    .def("__radd__", [](const Expr& self, nb::handle other) { return Expression(other).Add(self); }, nb::is_operator())
+    .def("__sub__", [](const Expr& self, nb::handle other) { return self.Subtract(Expression(other)); }, nb::is_operator())
+    .def("__rsub__", [](const Expr& self, nb::handle other) { return Expression(other).Subtract(self); }, nb::is_operator())
+    .def("__mul__", [](const Expr& self, nb::handle other) { return self.Multiply(Expression(other)); }, nb::is_operator())
+    .def("__rmul__", [](const Expr& self, nb::handle other) { return Expression(other).Multiply(self); }, nb::is_operator())
+    .def("__lt__", [](const Expr& self, nb::handle other) { return self.Less(Expression(other)); }, nb::is_operator())
+    .def("__gt__", [](const Expr& self, nb::handle other) { return Expression(other).Less(self); }, nb::is_operator())
+    .def("__le__", [](const Expr& self, nb::handle other) { return self.LessEqual(Expression(other)); }, nb::is_operator())
+    .def("__ge__", [](const Expr& self, nb::handle other) { return Expression(other).LessEqual(self); }, nb::is_operator())
+    .def("__eq__", [](const Expr& self, nb::handle other) { return self.Equal(Expression(other)); }, nb::is_operator())
+    .def("__ne__", [](const Expr& self, nb::handle other) { return self.NotEqual(Expression(other)); }, nb::is_operator())
+    .def("__and__", [](const Expr& self, nb::handle other) { return self.And(Expression(other)); }, nb::is_operator())
+    .def("__rand__", [](const Expr& self, nb::handle other) { return Expression(other).And(self); }, nb::is_operator())
+    .def("__or__", [](const Expr& self, nb::handle other) { return self.Or(Expression(other)); }, nb::is_operator())
+    .def("__ror__", [](const Expr& self, nb::handle other) { return Expression(other).Or(self); }, nb::is_operator())
+    .def("__invert__", &Expr::Not, nb::is_operator())
+    .def("is_null", &Expr::IsNull, "Test for null; returns a non-null boolean expression. Argument failures propagate.")
+    .def("is_not_null", &Expr::IsNotNull, "Test for a non-null value; returns a non-null boolean expression.")
+    .def("__bool__", [](const Expr&) -> bool { throw nb::type_error("expressions have no truth value; pass them to filter or select"); })
+    .def("sum", &Expr::Sum, "Sum int64 or decimal values, ignoring nulls. Empty/all-null input returns null.")
+    .def("count", &Expr::Count, "Count non-null values, including false booleans. Empty input returns zero.")
+    .def("alias", &Expr::Alias, "name"_a, "Name this output expression.");
+  module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
+  module.def("lit", Literal, "value"_a, "Create an int64, bool, datetime.date or exact decimal.Decimal literal.\nFloats, datetime.datetime, nonfinite decimals and implicit numeric casts are unsupported.");
+  module.def("count_rows", CountRows, "Count selected rows, including null values. Empty input returns zero.");
+  nb::class_<PyQuery>(module, "Query", "Immutable bound query. Plan methods return new queries; collect/stream/sink execute them.\n\nArray inputs are reusable; imported stream inputs admit one execution. Inspect\nschema or explain without pulling source batches.")
+    .def_prop_ro("schema", [](const PyQuery& self) -> Schema { return self.value->schema(); },
+                 "Independent output schema snapshot; does not execute or retain output buffers.")
+    .def("filter", [](const PyQuery& self, Expr predicate) {
+      return std::make_unique<PyQuery>(self.value->Filter(std::move(predicate)), self.session);
+    }, "predicate"_a, "Keep valid true rows. False and null predicate values are discarded.")
+    .def("select", [](const PyQuery& self, nb::args expressions) {
+      std::vector<Expr> selected; selected.reserve(expressions.size());
+      for (nb::handle expression : expressions)
+        selected.push_back(PyUnicode_Check(expression.ptr()) ? Col(nb::cast<std::string>(expression))
+                                                             : Expression(expression));
+      return std::make_unique<PyQuery>(self.value->Select(std::move(selected)), self.session);
+    }, "Project column names, expressions or scalar literals. Alias computed columns for stable names.\nReductions must be top-level and cannot be mixed with row expressions.")
+    .def("group_by", [](const PyQuery& self, nb::args expressions) {
+      std::vector<Expr> keys; keys.reserve(expressions.size());
+      for (nb::handle key : expressions)
+        keys.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
+      return std::make_unique<PyGroupedQuery>(*self.value, self.session, std::move(keys));
+    }, "Group by one or more int64, boolean or Date32 names/expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
+    .def("limit", [](const PyQuery& self, nb::handle rows) {
+      if (!PyLong_Check(rows.ptr()) || PyBool_Check(rows.ptr()))
+        throw nb::type_error("limit rows must be a nonnegative integer");
+      const auto count = PyLong_AsUnsignedLongLong(rows.ptr());
+      if (PyErr_Occurred()) throw nb::python_error();
+      return std::make_unique<PyQuery>(self.value->Limit(count), self.session);
+    }, "n"_a, "Keep the first n rows in source order; grouped order is unspecified.\nZero preserves the schema without pulling input. Earlier operators execute before the limit.")
+    .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
+         "Describe the bound plan without pulling source batches.")
+    .def("sink_parquet", [](const PyQuery& self, nb::handle path,
+                            const std::string& compression, nb::typed<nb::handle, int> row_group_rows,
+                            nb::typed<nb::handle, int> page_rows, bool overwrite, nb::handle memory, nb::handle contexts) {
+#ifdef QUIXOTE_WITH_PARQUET
+      const auto native_path = FilePath(path);
+      CheckSignals(); const auto execution = Options(memory, contexts);
+      ParquetWriteOptions options{.row_group_rows = WriterRows(row_group_rows),
+                                 .page_rows = WriterRows(page_rows), .overwrite = overwrite};
+      if (compression == "uncompressed") options.compression = ParquetCompression::Uncompressed;
+      else if (compression != "zstd") throw nb::value_error("compression must be zstd or uncompressed");
+      auto operation = [&] {
+        WithoutGil unlock;
+        using namespace detail::parquet_write;
+        return StartWrite(*self.value, OpenWriteFile(native_path, overwrite), options, execution);
+      }();
+      Wait(operation, [&] { operation.Finish(); return 0; });
+#else
+      throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
+#endif
+    }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "row_group_rows"_a = 131072,
+       "page_rows"_a = 8192, "overwrite"_a = false, "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
+       "Execute a bounded local Parquet write. compression is zstd or uncompressed.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
+    .def("collect", [](const PyQuery& self, nb::handle memory, nb::handle contexts) {
+      CheckSignals(); const auto options = Options(memory, contexts);
+      auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
+      return Wait(collection, [&] { return collection.Finish(); });
+    }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
+       "Execute and retain a Result. Complete output must fit the query working budget.\nmemory_limit overrides the session default; max_contexts is a positive CPU-context cap.\nUse stream() when the output would not fit. Python waits are interruptible.")
+    .def("stream", [](const PyQuery& self, nb::handle memory, nb::handle contexts) {
+      CheckSignals(); const auto options = Options(memory, contexts);
+      WithoutGil unlock;
+      return std::make_unique<PyStream>(self.value->Stream(options), self.session);
+    }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
+       "Start bounded batch production. Iterate the single cursor or export it through Arrow.\nRetaining delivered batches does not block later pulls. Close or use a with block.\nmemory_limit and max_contexts have the same meaning as in collect().");
+  nb::class_<PyGroupedQuery>(module, "GroupedQuery", "Grouped query builder; agg binds its reductions and returns a Query.")
+    .def("agg", [](const PyGroupedQuery& self, nb::args expressions) {
+      std::vector<Expr> aggregates; aggregates.reserve(expressions.size());
+      for (nb::handle expression : expressions) aggregates.push_back(Expression(expression));
+      return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, std::move(aggregates)), self.query.session);
+    }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.");
+  nb::class_<Table>(module, "Result", "Immutable retained table. Batch iterators and Arrow stream exports are independent and repeatable.\nThe result and its batches remain usable after session/runtime close.")
+    .def_prop_ro("num_rows", &Table::num_rows)
+    .def_prop_ro("schema", &Table::schema, nb::rv_policy::copy)
+    .def("iter_batches", [](const Table& self) {
+      const auto batches = self.batches();
+      return nb::make_iterator<nb::rv_policy::copy>(nb::type<Table>(), "_BatchIterator",
+                                                   batches.begin(), batches.end());
+    }, nb::keep_alive<0, 1>(), "Iterate immutable batches from the beginning. The iterator retains this result;\neach returned batch owns its storage independently.")
+    .def("__arrow_c_stream__", ExportResult, "requested_schema"_a = nb::none());
+  nb::class_<Batch>(module, "Batch", "Immutable batch with schema, row count and Arrow C Data export. Retains its own storage.")
+    .def_prop_ro("num_rows", &Batch::num_rows)
+    .def_prop_ro("schema", &Batch::schema, nb::rv_policy::copy)
+    .def("__arrow_c_array__", ExportBatch, "requested_schema"_a = nb::none());
+  nb::class_<PyStream>(module, "Stream", "Single-consumer batch cursor. Close or use a with block to cancel/drain unfinished work.\nArrow stream export transfers the cursor; retained batches remain valid.")
+    .def_prop_ro("schema", [](PyStream& self) -> Schema {
+      Busy busy(self);
+      return self.value->schema();
+    })
+    .def("__iter__", [](PyStream& self) -> PyStream& { return self; }, nb::rv_policy::reference_internal)
+    .def("__next__", [](PyStream& self) {
+      Busy busy(self);
+      auto batch = Wait(*self.value, [&] { return self.value->Next(); });
+      if (!batch) throw nb::stop_iteration();
+      return *batch;
+    })
+    .def("close", Close)
+    .def("__enter__", [](PyStream& self) -> PyStream& { return self; }, nb::rv_policy::reference_internal)
+    .def("__exit__", [](PyStream& self, nb::handle, nb::handle, nb::handle) { Close(self); }, nb::arg().none(), nb::arg().none(), nb::arg().none())
+    .def("__arrow_c_stream__", ExportCursor, "requested_schema"_a = nb::none());
+}
+}  // namespace quixote::python
+NB_MODULE(_native, module) {
+  module.doc() = "Quixote native bindings.";
+  module.attr("__version__") = QUIXOTE_VERSION;
+  quixote::python::Bind(module);
+}

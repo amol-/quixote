@@ -1,0 +1,97 @@
+"""Qualify an installed repaired wheel before and after adding Arrow consumers."""
+import argparse
+import hashlib
+from importlib import metadata, util
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def run(*command):
+    print(json.dumps([str(part) for part in command]), flush=True)
+    subprocess.run([str(part) for part in command], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wheel", type=Path)
+    parser.add_argument("--artifacts", type=Path,
+                        default=os.environ.get("QUIXOTE_WHEEL_ARTIFACT_DIR"))
+    args = parser.parse_args()
+    if args.artifacts and (args.wheel is None or not args.wheel.is_file()):
+        parser.error("artifact capture requires an existing --wheel")
+    capture = runpy.run_path(str(ROOT / "scripts/wheel_manifest.py"))["capture_artifacts"]
+    build = ROOT / "build/wheel/portable"
+    if args.artifacts:
+        capture(args.artifacts, args.wheel, build, outcome="running")
+    native = None
+    passed = False
+    try:
+        loaded = runpy.run_path(str(ROOT / "scripts/loaded_libraries.py"))["loaded_libraries"]
+        baseline_libraries = set(loaded())
+        import quixote as qe
+        import quixote._native as native
+
+        origins = [Path(qe.__file__).resolve(), Path(native.__file__).resolve()]
+        if any(path.is_relative_to(ROOT) for path in origins):
+            raise RuntimeError("wheel imports from the source checkout")
+        if Path.cwd().resolve().is_relative_to(ROOT):
+            raise RuntimeError("wheel checks must run outside the source checkout")
+        assert qe.__version__ == metadata.version("quixote-engine")
+        assert all(util.find_spec(name) is None for name in ["pyarrow", "polars"])
+        python = ["uv", "run", "--no-project", "--python", sys.executable, "python", "-I"]
+        run(*python, ROOT / "tests/python/standalone_parquet.py", ROOT / "tests/consumer/numeric.parquet")
+        forbidden = ("libarrow", "libparquet", "libthrift", "libzstd", "libtbb", "libboost")
+        dependencies = set(loaded()) - baseline_libraries
+        assert not any(Path(path).name.startswith(forbidden) for path in dependencies), dependencies
+        print("QUIXOTE_WHEEL_BARE_OK", flush=True)
+
+        run("uv", "export", "--project", ROOT, "--frozen", "--only-group", "wheel-test",
+            "--no-emit-project", "--output-file", "requirements.txt")
+        run("uv", "pip", "install", "--python", sys.executable, "--require-hashes", "-r", "requirements.txt")
+        run(*python, ROOT / "scripts/workspace.py", "check", "--root", ROOT)
+        run("cmake", "-S", ROOT, "-B", build, "-DBUILD_TESTING=ON",
+            f"-DPython_EXECUTABLE={sys.executable}",
+            f"-DCMAKE_MAKE_PROGRAM={shutil.which('ninja')}")
+        run("cmake", "--build", build, "--target", "_quixote_test", "-j4")
+        shutil.copytree(ROOT / "tests/python", "tests/python")
+        shutil.copytree(ROOT / "tests/fixtures", "tests/fixtures")
+        os.environ["QUIXOTE_TEST_EXTENSION_DIR"] = str(build)
+        os.environ["QUIXOTE_TEST_PARQUET"] = "1"
+        run(*python, "-m", "pytest", "tests/python", "-q", "--junitxml=checks.xml")
+        run(*python, ROOT / "examples/getting_started.py")
+        suite = ET.parse("checks.xml").getroot().find("testsuite")
+        assert suite is not None
+        counts = {key: int(suite.attrib[key]) for key in ["tests", "errors", "failures", "skipped"]}
+        assert counts["errors"] == counts["failures"] == 0, counts
+        assert counts["skipped"] == (1 if sys.platform == "darwin" else 0), counts
+        import pyarrow
+        import pyarrow.parquet
+        paths = {str(Path(path).resolve()) for path in loaded()
+                 if Path(path).name.startswith(("libarrow.", "libparquet."))}
+        expected = Path(pyarrow.__file__).resolve().parent
+        assert len(paths) == 2 and all(Path(path).parent == expected for path in paths), paths
+        result = dict(python=sys.version, version=qe.__version__, origins=[str(p) for p in origins],
+                      module_sha256=hashlib.sha256(origins[1].read_bytes()).hexdigest(),
+                      checks=counts, arrow_libraries=sorted(paths),
+                      baseline_libraries=sorted(baseline_libraries),
+                      engine_libraries=sorted(dependencies))
+        print("QUIXOTE_WHEEL_INTEROP_OK " + json.dumps(result), flush=True)
+        passed = True
+    finally:
+        if args.artifacts:
+            capture(args.artifacts, args.wheel, build,
+                    outcome="passed" if passed else "failed",
+                    module_path=Path(native.__file__) if native is not None else None,
+                    error=repr(sys.exc_info()[1]) if not passed else None)
+
+
+if __name__ == "__main__":
+    main()

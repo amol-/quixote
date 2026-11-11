@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.28)
+project(QuixoteQuickstart LANGUAGES CXX)
+find_package(Quixote CONFIG REQUIRED)
+add_executable(quixote_quickstart main.cc)
+target_link_libraries(quixote_quickstart PRIVATE Quixote::interchange)

@@ -1,0 +1,1207 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "runtime_factory.h"
+#include <algorithm>
+#include <atomic>
+#include <array>
+#include <iostream>
+#include <latch>
+#include <limits>
+#include <future>
+#include <thread>
+
+#include "array_fixture.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "query.h"
+#include "runtime.h"
+#include "kernels.h"
+#include "pipeline.h"
+
+using namespace quixote;
+using namespace std::chrono_literals;
+
+void CompletedCollectionDoesNotNeedAnotherWorker() {
+  using namespace quixote::detail;
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{3, {}, 8}})}))
+      .Select({Col("x").Sum()});
+  auto collection = QueryAccess::StartCollect(query);
+  CHECK(collection.WaitFor(2s));
+  CHECK(runtime->stats().active_reserved_bytes == (1 << 20) && runtime->stats().held_bytes == 0);
+  std::latch entered(1), release(1);
+  auto busy = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    entered.count_down(); release.wait(); return InvokeResult::Finished;
+  });
+  entered.wait();
+  std::packaged_task<Table()> finish([&] { return collection.Finish(); });
+  auto result = finish.get_future();
+  std::jthread consumer(std::move(finish));
+  const bool completed = result.wait_for(2s) == std::future_status::ready;
+  const auto handed_off = runtime->stats();
+  // Always release the unrelated task, including when the old handshake fails.
+  release.count_down(); busy->Wait(); consumer.join();
+  CHECK(completed);
+  CHECK(handed_off.active_reserved_bytes == (1 << 20) && handed_off.held_bytes > 0);
+  CHECK(Values(result.get()) == (std::vector<Cell>{11}));
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+namespace {
+using namespace quixote::detail;
+
+struct MemoryInvocationGate {
+  std::latch entered{1}, release{1};
+  std::atomic<int> calls{0};
+  bool failed = false;
+  Invocation Gate(Invocation body) {
+    return [this, body = std::move(body)](QueryState& state, std::size_t index) {
+      const bool first = ++calls == 1;
+      InvokeResult result;
+      try { result = body(state, index); }
+      catch (...) {
+        if (first) { failed = true; entered.count_down(); release.wait(); }
+        throw;
+      }
+      if (first) { entered.count_down(); release.wait(); }
+      return result;
+    };
+  }
+};
+
+void FiniteScalarReductionFitsWideBudget() {
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  Schema schema;
+  std::vector<Expr> sums;
+  for (int i = 0; i < 512; ++i) {
+    auto name = "c" + std::to_string(i);
+    schema.fields.push_back({name, Type::Int64, true, {}});
+    sums.push_back(Col(name).Sum());
+  }
+  auto owner = std::make_shared<QueryBudget>(RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), 1 << 20);
+  const std::array<int64_t, 4> values{99, 3, 0, 8};
+  const std::array validity{std::byte{0b00001010}};
+  const auto data = Buffer::Copy(owner, std::as_bytes(std::span(values)));
+  const auto bitmap = Buffer::Copy(owner, validity);
+  auto batch = MakeBatch(owner, schema, 3, std::vector<Column>(512, Column{data, bitmap, 1}));
+  ExportBatch(batch);
+  owner->Close();
+  auto query = session.FromTable(Table::FromBatches(schema, {batch})).Select(std::move(sums));
+  auto result = query.Collect({.memory_limit = 128 << 10, .max_contexts = 1});
+  bool exhausted = false;
+  try { (void)query.Collect({.memory_limit = 16 << 10, .max_contexts = 1}); }
+  catch (const EngineError& error) { exhausted = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(exhausted);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().imported_logical_bytes == 0);
+  runtime->Close();
+  CHECK(result.num_rows() == 1 && result.schema().fields.size() == 512);
+  for (std::size_t i = 0; i < 512; ++i) CHECK(Values(result, i) == (std::vector<Cell>{11}));
+}
+
+void FiniteScalarPublishesInDataInvocation() {
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto input = std::make_shared<Input>(Table::FromBatches(schema,
+      {FixtureBatch(schema, {{3, {}, 8}}, 3, true)}));
+  auto plan = std::make_shared<BoundPlan>(BindSelect(BindInput(schema), {Col("x").Sum()}));
+  auto output = std::make_shared<OutputState>();
+  MemoryInvocationGate gate;
+  auto query = RuntimeAccess::Start(session,
+      gate.Gate(MakePipeline(input, plan, output, true, 1, 1 << 20).invoke), {}, [output] { output->Fail(); });
+  gate.entered.wait();
+  std::optional<Table> snapshot;
+  {
+    std::lock_guard lock(output->mutex);
+    snapshot = output->table;
+  }
+  query->Cancel();
+  gate.release.count_down();
+  bool cancelled = false;
+  try { query->Wait(); }
+  catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+  CHECK(cancelled && gate.calls == 1);
+  CHECK(snapshot.has_value());
+  CHECK(Values(*snapshot) == (std::vector<Cell>{11}));
+  snapshot.reset();
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().held_bytes == 0);
+}
+
+void CancelledInitializationDoesNotStartADataBatch() {
+  using namespace quixote::detail;
+  const Schema schema{{{"x", Type::Int64, false, {}}, {"y", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 4 << 20);
+  auto input = std::make_shared<Input>(Table::FromBatches(schema,
+      {FixtureBatch(schema, {std::vector<Cell>(65536, 1), std::vector<Cell>(65536, 2)})}));
+  auto plan = std::make_shared<BoundPlan>(BindSelect(
+      BindFilter(BindInput(schema), Col("x").Less(Lit(int64_t{512}))),
+      {Col("x").Add(Col("y")).Alias("value")}));
+  auto output = std::make_shared<OutputState>();
+  auto pipeline = MakePipeline(input, plan, output, true, 1, 4 << 20);
+  std::latch entered(1), release(1);
+  auto result = InvokeResult::Waiting;
+  auto query = RuntimeAccess::Start(session,
+      [body = std::move(pipeline.invoke), &entered, &release, &result](QueryState& state, std::size_t index) {
+        entered.count_down();
+        release.wait();
+        result = body(state, index);
+        return result;
+      }, {}, [output] { output->Fail(); });
+  entered.wait();
+  query->Cancel();
+  release.count_down();
+  bool cancelled = false;
+  try { query->Wait(); }
+  catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+  CHECK(cancelled && result == InvokeResult::Cancelled);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+void BoundedMemoryWorkBeforeFault(bool empty, bool cancel) {
+  const Schema schema{{{"x", Type::Decimal128(38, 0), false, {}}}, {}};
+  std::vector<Batch> batches;
+  if (empty) {
+    for (int i = 0; i < 1000; ++i) batches.push_back(FixtureBatch(schema, {std::vector<Cell>{}}));
+    batches.push_back(FixtureBatch(schema, {{2}}));
+  } else {
+    batches.push_back(FixtureBatch(schema, {std::vector<Cell>(20000, 1)}));
+    std::vector<Cell> tail(20000, 1); tail[12768] = 2;
+    batches.push_back(FixtureBatch(schema, {tail}));
+  }
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 8 << 20);
+  auto plan = std::make_shared<BoundPlan>(BindSelect(BindInput(schema), {
+      Col("x").Multiply(LitDecimal("99999999999999999999999999999999999999"))}));
+  auto output = std::make_shared<OutputState>();
+  MemoryInvocationGate gate;
+  auto query = RuntimeAccess::Start(session,
+      gate.Gate(MakePipeline(std::make_shared<Input>(Table::FromBatches(schema, std::move(batches))),
+          plan, output, true, 1, 8 << 20).invoke), {}, [output] { output->Fail(); });
+  gate.entered.wait();
+  const bool failed_in_first = gate.failed;
+  if (cancel) query->Cancel();
+  gate.release.count_down();
+  bool expected_error = false;
+  try { query->Wait(); }
+  catch (const EngineError& e) {
+    expected_error = e.code() == (cancel ? ErrorCode::Cancelled : ErrorCode::Invalid);
+  }
+  CHECK(!failed_in_first && expected_error);
+  if (cancel) CHECK(gate.calls == 1);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+}  // namespace
+
+void LiteralQueries() {
+  const Schema schema{{{"x", Type::Int64, true, {{"unit", "items"}}},
+                        {"y", Type::Int64, true, {}}}, {{"source", "literal"}}};
+  auto input = Table::FromBatches(schema, {FixtureBatch(schema,
+      {{1, 600, {}, 3}, {10, 20, 30, {}}}, 3, true)});
+  auto runtime = MakeTestRuntime();
+  Session session(runtime);
+  auto query = session.FromTable(input).Filter(Col("x").Less(Lit(int64_t{512})))
+      .Select({Col("x").Add(Col("y")).Alias("z")});
+  CHECK(Values(query.Collect()) == (std::vector<Cell>{11, {}}));
+  CHECK(Values(query.Collect()) == (std::vector<Cell>{11, {}}));
+  auto reduced = query.Select({Col("z").Sum().Alias("s"),
+                               Col("z").Count().Alias("n"), CountRows().Alias("rows")}).Collect();
+  CHECK(reduced.num_rows() == 1);
+  CHECK(Values(reduced, 0) == (std::vector<Cell>{11}));
+  CHECK(Values(reduced, 1) == (std::vector<Cell>{1}));
+  CHECK(Values(reduced, 2) == (std::vector<Cell>{2}));
+  CHECK(reduced.schema().metadata == schema.metadata);
+  auto alias = session.FromTable(input).Select({Col("x").Alias("renamed")}).Collect();
+  CHECK(alias.schema().fields[0].metadata == schema.fields[0].metadata);
+  CHECK(alias.schema().fields[0].name == "renamed");
+  CHECK(query.Collect().schema().fields[0].metadata.empty());
+  auto chained = session.FromTable(input).Select({Col("x").Add(Lit(int64_t{1})).Alias("z")})
+      .Filter(Col("z").Less(Lit(int64_t{5}))).Select({Col("z").Add(Lit(int64_t{10}))}).Collect();
+  CHECK(Values(chained) == (std::vector<Cell>{12, 14}));
+}
+
+void DecimalQueries() {
+  using namespace std::chrono;
+  const auto decimal = Type::Decimal128(15, 2);
+  const Schema schema{{{"quantity", decimal, true, {}}, {"price", decimal, true, {}},
+                        {"discount", decimal, true, {}}, {"day", Type::Date32, true, {}}}, {}};
+  auto batch = FixtureBatch(schema, {
+      {2300, 100, 100, 100, 100, 100, 2400, {}, 100, 100, 100},
+      {10000, 20000, 90000, 90000, 90000, 90000, 90000, 90000, {}, 90000, 90000},
+      {5, 7, 6, 6, 4, 8, 6, 6, 6, {}, 6},
+      {8766, 9130, 8765, 9131, 8766, 8766, 8766, 8766, 8766, 8766, {}}}, 3, true);
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20}); Session session(runtime, 4 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto selected = input.Filter(Lit(sys_days{year{1994}/1/1}).LessEqual(Col("day")))
+      .Filter(Col("day").Less(Lit(sys_days{year{1995}/1/1})))
+      .Filter(LitDecimal("0.05").LessEqual(Col("discount")))
+      .Filter(Col("discount").LessEqual(LitDecimal("0.07")))
+      .Filter(Col("quantity").Less(LitDecimal("24")));
+  auto revenue = Col("price").Multiply(Col("discount"));
+  auto result = selected.Select({revenue.Sum().Alias("revenue"), CountRows()}).Collect();
+  CHECK(result.schema().fields[0].type == Type::Decimal128(38, 4));
+  CHECK(Values(result) == (std::vector<Cell>{190000}) && Values(result, 1) == (std::vector<Cell>{3}));
+  auto empty = selected.Filter(Col("quantity").Less(LitDecimal("-1")))
+      .Select({revenue.Sum(), CountRows()}).Collect();
+  CHECK(Values(empty) == (std::vector<Cell>{{}}) && Values(empty, 1) == (std::vector<Cell>{0}));
+  auto grouped = selected.GroupBy({Col("day")}, {revenue.Sum()}).Collect();
+  CHECK(grouped.schema().fields[1].type == Type::Decimal128(38, 4));
+  auto days = Values(grouped), sums = Values(grouped, 1);
+  CHECK(days.size() == 2);
+  for (std::size_t i = 0; i < days.size(); ++i)
+    CHECK((days[i] == 8766 && sums[i] == 50000) || (days[i] == 9130 && sums[i] == 140000));
+  for (auto expression : {LitDecimal("99999999999999999999999999999999999999").Add(LitDecimal("1")),
+                          LitDecimal("99999999999999999999999999999999999999").Multiply(LitDecimal("2"))}) {
+    bool rejected = false;
+    try { (void)input.Select({expression}).Collect(); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+    CHECK(rejected);
+  }
+  const auto large = LitDecimal("18000000000000000000000000000000000000");
+  const auto cancel = LitDecimal("-9000000000000000000000000000000000000.0");
+  for (auto expression : {large.Add(cancel), cancel.Add(large)}) {
+    const auto sum = input.Select({expression}).Collect();
+    CHECK(sum.schema().fields[0].type == Type::Decimal128(38, 1));
+    detail::Int128 value; std::memcpy(&value, detail::Columns(sum.batches()[0])[0].values.data(), 16);
+    CHECK(value == detail::Int128{9000000000000000000LL} * 10000000000000000000ULL);
+  }
+  const Schema nullable{{{"y", Type::Decimal128(38, 0), true, {}}}, {}};
+  auto null_input = session.FromTable(Table::FromBatches(nullable, {FixtureBatch(nullable, {{{}}}, 3, true)}));
+  const auto overflow = LitDecimal("99999999999999999999999999999999999999").Multiply(LitDecimal("2"));
+  for (auto expression : {overflow.Add(Col("y")), Col("y").Add(overflow)}) {
+    CHECK(Values(null_input.Select({expression}).Collect()) == (std::vector<Cell>{{}}));
+    CHECK(Values(null_input.Select({expression.Less(LitDecimal("0"))}).Collect()) == (std::vector<Cell>{{}}));
+  }
+}
+
+void Dates() {
+  using namespace std::chrono;
+  const Schema schema{{{"day", Type::Date32, true, {}}, {"value", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 4 << 20);
+  auto batch = FixtureBatch(schema, {{-1, 8766, {}, 9130, 9131, 8766}, {9, 5, 7, 8, 10, 2}}, 3, true);
+  auto query = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto selected = query.Filter(Lit(sys_days{year{1994}/1/1}).LessEqual(Col("day")))
+      .Filter(Col("day").Less(Lit(sys_days{year{1995}/1/1})));
+  auto dates = selected.Select({Col("day")}).Collect();
+  CHECK(dates.schema().fields[0].type == Type::Date32);
+  CHECK(Values(dates) == (std::vector<Cell>{8766, 9130, 8766}));
+  CHECK(Values(selected.Select({Col("value").Sum()}).Collect()) == (std::vector<Cell>{15}));
+  auto grouped = selected.GroupBy({Col("day")}, {Col("value").Sum()}).Collect();
+  auto keys = Values(grouped), sums = Values(grouped, 1);
+  CHECK(grouped.schema().fields[0].type == Type::Date32 && keys.size() == 2);
+  for (std::size_t i = 0; i < keys.size(); ++i)
+    CHECK((keys[i] == 8766 && sums[i] == 7) || (keys[i] == 9130 && sums[i] == 8));
+  CHECK(Values(query.Select({Col("day").LessEqual(Lit(sys_days{}))}).Collect()) ==
+        (std::vector<Cell>{1, 0, {}, 0, 0, 0}));
+  CHECK(Values(query.Select({Lit(sys_days{days{-1}})}).Collect()) ==
+        (std::vector<Cell>{-1, -1, -1, -1, -1, -1}));
+  for (auto invalid : {Col("day").Sum(), Col("day").Add(Col("day")),
+                       Col("day").Equal(Lit(int64_t{0}))}) {
+    bool rejected = false;
+    try { query.Select({invalid}); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Type; }
+    CHECK(rejected);
+  }
+  if constexpr (sizeof(days::rep) > 4) {
+    for (const int64_t outside : {-2147483649LL, 2147483648LL}) {
+      bool rejected = false;
+      try { (void)Lit(sys_days{days{outside}}); }
+      catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+      CHECK(rejected);
+    }
+  }
+}
+
+void Multiplication() {
+  const Schema schema{{{"x", Type::Int64, true, {}}, {"y", Type::Int64, true, {}},
+                        {"b", Type::Boolean, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 4 << 20);
+  auto input = FixtureBatch(schema, {{2, {}, -3, 4, INT64_MIN, INT64_MAX, 4294967296LL},
+      {5, 9, -7, {}, -1, 2, 4294967296LL}, {1, 1, 1, 1, 1, 1, 1}}, 7, true);
+  auto query = session.FromTable(Table::FromBatches(schema, {input}));
+  auto product = Col("x").Multiply(Col("y"));
+  CHECK(Values(query.Select({product}).Collect()) ==
+        (std::vector<Cell>{10, {}, 21, {}, INT64_MIN, -2, 0}));
+  CHECK(Values(query.Filter(product.Less(Lit(int64_t{20}))).Select({product}).Collect()) ==
+        (std::vector<Cell>{10, INT64_MIN, -2, 0}));
+  CHECK(Values(query.Select({Col("x").Add(Lit(int64_t{1})).Multiply(Col("y"))
+      .Add(Lit(int64_t{3}))}).Collect()) ==
+        (std::vector<Cell>{18, {}, 17, {}, -9223372036854775806LL, 3, 4294967299LL}));
+  CHECK(Values(query.Select({product.Sum()}).Collect()) ==
+        (std::vector<Cell>{-9223372036854775779LL}));
+  CHECK(Values(query.GroupBy({Col("b")}, {product.Sum()}).Collect(), 1) ==
+        (std::vector<Cell>{-9223372036854775779LL}));
+  bool rejected = false;
+  try { query.Select({Col("b").Multiply(Col("b"))}); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Type; }
+  CHECK(rejected);
+
+  const Schema dense{{{"x", Type::Int64, false, {}}}, {}};
+  for (const std::size_t rows : {0, 32769}) {
+    auto batch = FixtureBatch(dense, {std::vector<Cell>(rows, 3)}, 1, true);
+    auto output = session.FromTable(Table::FromBatches(dense, {batch}))
+        .Select({Lit(int64_t{-7}).Multiply(Col("x"))}).Collect({{}, 2});
+    CHECK(output.num_rows() == rows);
+    for (auto value : Values(output)) CHECK(value == -21);
+  }
+}
+
+void NullsOverflowAndBoundaries() {
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime();
+  Session session(runtime);
+  for (auto input : {std::vector<Cell>{}, std::vector<Cell>{{}, {}}}) {
+    auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {input})}));
+    auto result = query.Select({Col("x").Sum().Alias("s"), Col("x").Count().Alias("n")}).Collect();
+    CHECK(Values(result, 0) == (std::vector<Cell>{{}}));
+    CHECK(Values(result, 1) == (std::vector<Cell>{0}));
+  }
+  auto overflow = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema,
+      {{std::numeric_limits<int64_t>::max()}})})).Select({Col("x").Add(Lit(int64_t{1}))}).Collect();
+  CHECK(Values(overflow) == (std::vector<Cell>{std::numeric_limits<int64_t>::min()}));
+  auto sum_overflow = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema,
+      {{std::numeric_limits<int64_t>::max(), 1}})})).Select({Col("x").Sum()}).Collect();
+  CHECK(Values(sum_overflow) == (std::vector<Cell>{std::numeric_limits<int64_t>::min()}));
+  for (std::size_t rows : {0, 1, 32767, 32768, 32769}) {
+    auto input = FixtureBatch(schema, {std::vector<Cell>(rows, 1)}, 1, true);
+    auto query = session.FromTable(Table::FromBatches(schema, {input}))
+        .Filter(Col("x").Equal(Lit(int64_t{1}))).Select({Col("x").Add(Lit(int64_t{2}))});
+    auto result = query.Collect();
+    CHECK(result.num_rows() == rows);
+    for (const auto value : Values(result)) CHECK(value == 3);
+  }
+  const Schema boolean{{{"b", Type::Boolean, true, {}}, {"x", Type::Int64, false, {}}}, {}};
+  auto data = FixtureBatch(boolean, {{1, 0, {}, 1, 0, 1, {}, 1, 0}, {7, 9, 11, 13, 15, 17, 19, 21, 23}}, 7, true);
+  auto q = session.FromTable(Table::FromBatches(boolean, {data}));
+  CHECK(Values(q.Filter(Col("b")).Select({Col("x")}).Collect()) == (std::vector<Cell>{7, 13, 17, 21}));
+  CHECK(Values(q.Select({Col("b").Equal(Lit(true))}).Collect()) ==
+        (std::vector<Cell>{1, 0, {}, 1, 0, 1, {}, 1, 0}));
+  CHECK(Values(q.Select({Col("b").Count()}).Collect()) == (std::vector<Cell>{7}));
+}
+
+void NestedBatchExpressions() {
+  // Both branches need temporaries. Slices, nulls and multiple morsels catch
+  // incorrect scratch reuse, bitmap offsets and selection-index rebinding.
+  const Schema schema{{{"x", Type::Int64, true, {}}, {"y", Type::Int64, true, {}},
+                       {"b", Type::Boolean, true, {}}}, {}};
+  const std::vector<std::vector<Cell>> pattern{
+      {1, 2, {}, 4, 5, 6, 7, 8, 9}, {10, {}, 30, 40, 50, 60, {}, 80, 90},
+      {1, 0, 1, {}, 0, 1, 0, 1, {}}};
+  std::vector<std::vector<Cell>> columns(3);
+  std::vector<Cell> expected_z, expected_b;
+  for (int i = 0; i < 4097; ++i) {
+    for (int c = 0; c < 3; ++c) columns[c].insert(columns[c].end(), pattern[c].begin(), pattern[c].end());
+    expected_z.insert(expected_z.end(), {14, 47, 58, 69});
+    expected_b.insert(expected_b.end(), {0, {}, 1, 0});
+  }
+  auto runtime = MakeTestRuntime({4, 1, 32 * 1024 * 1024});
+  Session session(runtime, 16 * 1024 * 1024);
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, columns, 7, true)}));
+  auto filtered = input.Filter(Col("x").Add(Lit(int64_t{1})).Less(Lit(int64_t{9})))
+      .Filter(Col("y").Add(Lit(int64_t{2})).Less(Lit(int64_t{65})));
+  auto z = Col("x").Add(Lit(int64_t{1})).Add(Col("y").Add(Lit(int64_t{2})));
+  for (std::size_t contexts : {1, 4}) {
+    auto result = filtered.Select({z.Alias("z"), Col("b").Equal(Lit(false)).Alias("b"),
+                                  Lit(true).Alias("literal")}).Collect({.max_contexts = contexts});
+    CHECK(Values(result, 0) == expected_z);
+    CHECK(Values(result, 1) == expected_b);
+    CHECK(Values(result, 2) == std::vector<Cell>(16388, 1));
+    auto reduced = filtered.Select({z.Sum(), Col("b").Count(), CountRows()})
+        .Collect({.max_contexts = contexts});
+    CHECK(Values(reduced, 0) == (std::vector<Cell>{770236}));
+    CHECK(Values(reduced, 1) == (std::vector<Cell>{12291}));
+    CHECK(Values(reduced, 2) == (std::vector<Cell>{16388}));
+  }
+  auto small = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, pattern, 3, true)}));
+  CHECK(Values(small.Select({Col("x").Less(Lit(int64_t{6})).Equal(Col("b"))}).Collect()) ==
+        (std::vector<Cell>{1, 0, {}, {}, 0, 0, 1, 0, {}}));
+  CHECK(Values(small.Filter(Lit(false)).Select({z.Sum()}).Collect()) == (std::vector<Cell>{{}}));
+}
+
+void RequiredFilterProjection() {
+  using namespace quixote::detail;
+  const auto low = std::numeric_limits<int64_t>::min();
+  const auto high = std::numeric_limits<int64_t>::max();
+  const Schema schema{{{"x", Type::Int64, false, {}}, {"y", Type::Int64, false, {}},
+                       {"p", Type::Int64, false, {}}}, {}};
+  const std::vector<std::vector<Cell>> input{
+      {high, 10, -30, low, 5, -9, 42, 0, high, 10, -30, low, 5, -9, 42, 0, high},
+      {1, 3, 8, -1, 7, 9, -42, -5, 1, 3, 8, -1, 7, 9, -42, -5, 1},
+      {-1, high, -1, high, -1, high, -1, high, -1, high, -1, high, -1, high, -1, high, -1}};
+  const std::vector<Cell> wanted{low, -22, 12, 0, low, -22, 12, 0, low};
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto owner = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  for (std::size_t offset = 0; offset < 8; ++offset) {
+    for (std::size_t count = 0; count <= input[0].size(); ++count) {
+      auto batch = FixtureBatch(schema, {
+          {input[0].begin(), input[0].begin() + count},
+          {input[1].begin(), input[1].begin() + count},
+          {input[2].begin(), input[2].begin() + count}}, offset, true);
+      auto columns = std::vector<Column>(Columns(batch).begin(), Columns(batch).end());
+      // Most fixtures carry all-valid bitmaps even for required fields.
+      for (auto& column : columns) column.validity = {};
+      auto table = Table::FromBatches(schema, {MakeBatch(owner, schema, count, columns)});
+      const std::vector<Cell> expected(wanted.begin(), wanted.begin() + (count + 1) / 2);
+      for (const auto& predicate : {Col("p").Less(Lit(int64_t{0})), Col("p").Equal(Lit(int64_t{-1}))}) {
+        auto query = session.FromTable(table).Filter(predicate)
+            .Select({Col("y").Add(Col("x")).Alias("z")});
+        CHECK(Values(query.Collect({{}, 1})) == expected);
+        auto stream = query.Stream({{}, 1});
+        std::vector<Batch> retained;
+        while (auto next = stream.Next()) retained.push_back(std::move(*next));
+        const auto output_schema = stream.schema();
+        stream.Close();
+        CHECK(Values(Table::FromBatches(output_schema, std::move(retained))) == expected);
+      }
+    }
+  }
+}
+
+void IntegerSelectionMasks() {
+  using namespace quixote::detail;
+  const Schema schema{{{"x", Type::Int64, true, {}}, {"row", Type::Int64, false, {}}}, {}};
+  const auto low = std::numeric_limits<int64_t>::min();
+  auto runtime = MakeTestRuntime();
+  Session session(runtime);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  for (bool nullable : {false, true}) {
+    std::vector<Cell> values, rows, expected;
+    // Every eight-row selection mask, including empty/full groups and signed extrema.
+    for (unsigned mask = 0; mask < 256; ++mask) {
+      for (unsigned lane = 0; lane < 8; ++lane) {
+        const auto row = values.size();
+        rows.push_back(row);
+        if (nullable && row % 7 == 0) values.push_back({});
+        else {
+          const bool match = mask & (1U << lane);
+          values.push_back(match ? low : std::numeric_limits<int64_t>::max());
+          if (match) expected.push_back(row);
+        }
+      }
+    }
+    for (std::size_t offset : {0, 3}) {
+      for (std::size_t tail = 0; tail < 8; ++tail) {
+        const auto count = values.size() - tail;
+        auto batch = FixtureBatch(schema,
+            {std::vector<Cell>(values.begin(), values.begin() + count),
+             std::vector<Cell>(rows.begin(), rows.begin() + count)}, offset, true);
+        std::array<Column, 2> columns{Columns(batch)[0], Columns(batch)[1]};
+        if (!nullable) columns[0].validity = {};
+        auto input = session.FromTable(Table::FromBatches(schema,
+            {MakeBatch(budget, schema, count, columns)}));
+        const std::vector<Cell> wanted(expected.begin(),
+            std::lower_bound(expected.begin(), expected.end(), Cell(count)));
+        for (const auto& predicate : {Col("x").Less(Lit(int64_t{0})), Col("x").Equal(Lit(low))}) {
+          auto query = input.Filter(predicate).Select({Col("row")});
+          CHECK(Values(query.Collect()) == wanted);
+          CHECK(Values(query.Filter(Col("row").Less(Lit(int64_t{16}))).Collect()) ==
+                (std::vector<Cell>{8}));
+        }
+      }
+    }
+  }
+}
+
+void NullableSelectionTails() {
+  using namespace quixote::detail;
+  const auto low = std::numeric_limits<int64_t>::min();
+  const auto high = std::numeric_limits<int64_t>::max();
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  const std::vector<Cell> pattern{{}, low, 0, {}, high, -1, 0, {}, low,
+                                 {}, low, 0, {}, high, -1, 0, {}, low};
+  const std::array<std::vector<uint32_t>, 2> matches{{{1, 2, 5, 6, 8, 10, 11, 14, 15, 17}, {2, 6, 11, 15}}};
+  const std::array plans{BindFilter(BindInput(schema), Col("x").Less(Lit(int64_t{1}))),
+                         BindFilter(BindInput(schema), Col("x").Equal(Lit(int64_t{0})))};
+  // The fixture has exact-sized validity and unaligned value allocations.
+  // Null payloads are zero, so both predicates require validity masking.
+  // Every bit offset, short prefix/tail and partial final byte is exercised.
+  for (std::size_t offset = 0; offset < 8; ++offset) {
+    for (std::size_t begin = 0; begin < 8; ++begin) {
+      for (std::size_t count = 0; count <= pattern.size() - begin; ++count) {
+        auto batch = FixtureBatch(schema,
+            {std::vector<Cell>(pattern.begin(), pattern.begin() + begin + count)}, offset, true);
+        for (std::size_t p = 0; p < plans.size(); ++p) {
+          KernelScratch scratch(std::pmr::get_default_resource());
+          std::pmr::vector<uint32_t> selection;
+          const auto actual = SelectRows(scratch, plans[p], Columns(batch), begin, count, selection);
+          std::vector<uint32_t> expected;
+          for (auto row : matches[p])
+            if (row >= begin && row < begin + count) expected.push_back(row - begin);
+          CHECK(std::vector<uint32_t>(actual.begin(), actual.end()) == expected);
+        }
+      }
+    }
+  }
+}
+
+void SelectionAcrossBatches() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  for (bool nullable : {false, true}) {
+    const Schema schema{{{"x", Type::Int64, nullable, {}}, {"row", Type::Int64, false, {}}}, {}};
+    std::vector<Cell> rejected(32768, 600), sparse = rejected, rows(32768, 0);
+    if (nullable) rejected[123] = sparse[123] = {};
+    sparse.front() = 2; sparse.back() = 4;
+    rows.front() = 21; rows.back() = 22;
+    std::vector<Batch> batches{
+        FixtureBatch(schema, {rejected, rows}),
+        FixtureBatch(schema, {{1, 600, 3}, {11, 12, 13}}, 3, true),
+        FixtureBatch(schema, {sparse, rows}),
+        FixtureBatch(schema, {{600}, {31}}),
+        FixtureBatch(schema, {{5}, {41}})};
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    if (!nullable) for (auto& batch : batches) {
+      std::array<Column, 2> columns{Columns(batch)[0], Columns(batch)[1]};
+      columns[0].validity = {};
+      batch = MakeBatch(budget, schema, batch.num_rows(), columns);
+    }
+    auto query = session.FromTable(Table::FromBatches(schema, std::move(batches)))
+        .Filter(Col("x").Less(Lit(int64_t{512}))).Select({Col("row")});
+    // One context reuses its selection across large, small, sparse and empty batches.
+    CHECK(Values(query.Collect({{}, 1})) == (std::vector<Cell>{11, 13, 21, 22, 41}));
+    CHECK(Values(query.Filter(Col("row").Less(Lit(int64_t{30}))).Collect({{}, 1})) ==
+          (std::vector<Cell>{11, 13, 21, 22}));
+    CHECK(Values(query.Select({Col("row").Sum()}).Collect({{}, 1})) == (std::vector<Cell>{108}));
+  }
+}
+
+void SelectionGrowthBudget() {
+  auto runtime = MakeTestRuntime({1, 1, 1 << 20});
+  Session session(runtime, 224 << 10);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto input = Table::FromBatches(schema, {
+      FixtureBatch(schema, {std::vector<Cell>(20000, 600)}),
+      FixtureBatch(schema, {std::vector<Cell>(32768, 600)})});
+  // The budget fits old and replacement scratch together during growth.
+  auto result = session.FromTable(input).Filter(Col("x").Less(Lit(int64_t{512})))
+      .Select({Col("x").Sum()}).Collect({{}, 1});
+  CHECK(Values(result) == (std::vector<Cell>{{}}));
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+void ExpressionScratchBudget() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 2 << 20});
+  Session session(runtime, 1 << 20);
+  auto input = Table::FromBatches(schema, {FixtureBatch(schema, {std::vector<Cell>(32768, 7)})});
+  auto query = session.FromTable(input).Select({Col("x").Add(Lit(int64_t{1}))
+      .Add(Col("x").Add(Lit(int64_t{2}))).Sum()});
+  bool exhausted = false;
+  try { query.Collect({.memory_limit = 65536}); }
+  catch (const EngineError& error) { exhausted = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(exhausted);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().held_bytes == 0);
+  CHECK(Values(query.Collect()) == (std::vector<Cell>{557056}));
+}
+
+class Source : public BatchSource {
+ public:
+  explicit Source(Batch batch, bool pause = false, bool fail = false)
+      : batch_(std::move(batch)), pause_(pause), fail_(fail) {}
+  const Schema& schema() const override { return batch_.schema(); }
+  std::optional<Batch> Next() override {
+    const auto call = calls.fetch_add(1);
+    if (call == 0) {
+      entered.count_down();
+      if (pause_) release.wait();
+      return batch_;
+    }
+    if (fail_) throw EngineError(ErrorCode::IO, "fixture source failure");
+    return {};
+  }
+  void RequestCancel() noexcept override { ++cancel_calls; Release(); }
+  void Release() noexcept { if (!released_.exchange(true)) release.count_down(); }
+  std::atomic<int> calls{0};
+  std::atomic<int> cancel_calls{0};
+  std::latch entered{1};
+ private:
+  Batch batch_;
+  bool pause_, fail_;
+  std::latch release{1};
+  std::atomic<bool> released_{false};
+};
+
+void SchemaInspectionDoesNotConsumeSource() {
+  const Schema schema{{{"x", Type::Int64, true, {{"unit", "items"}}}},
+                      {{"source", std::string("a\0b", 3)}}};
+  auto source = std::make_shared<Source>(FixtureBatch(schema, {{1, {}, 3}}));
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto input = session.FromSource(source);
+  auto renamed = input.Select({Col("x").Alias("renamed")});
+  const Schema expected{{{"renamed", Type::Int64, true, {{"unit", "items"}}}}, schema.metadata};
+  CHECK(renamed.schema() == expected);
+  auto count = input.Select({CountRows().Alias("rows")});
+  const Schema count_schema{{{"rows", Type::Int64, false, {}}}, schema.metadata};
+  CHECK(count.schema() == count_schema);
+  CHECK(source->calls == 0 && source->cancel_calls == 0);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  auto result = renamed.Collect();
+  CHECK(result.schema() == renamed.schema());
+  CHECK(Values(result) == (std::vector<Cell>{1, {}, 3}));
+  session.Close(); runtime->Close();
+  CHECK(renamed.schema() == expected);
+}
+
+void SourcesBackpressureAndFailure() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto input = FixtureBatch(schema, {{5, 9}});
+  auto runtime = MakeTestRuntime({1, 1, 1024 * 1024});
+  Session session(runtime, 65536);
+  auto source = std::make_shared<Source>(input, true);
+  auto query = session.FromSource(source);
+  auto copy = query;
+  CHECK(!query.Explain().empty() && source->calls == 0);
+  auto stream = query.Stream();
+  source->entered.wait();
+  CHECK(Values(session.FromTable(Table::FromBatches(schema, {input})).Collect()) ==
+        (std::vector<Cell>{5, 9}));
+  source->Release();
+  CHECK(stream.WaitFor(1s));  // Leave the one-slot sink full.
+  CHECK(Values(session.FromTable(Table::FromBatches(schema, {input})).Collect())[0] == 5);
+  CHECK(source->calls == 1);
+  auto batch = stream.Next();
+  CHECK(batch && Values(Table::FromBatches(schema, {*batch})) == (std::vector<Cell>{5, 9}));
+  CHECK(!stream.Next());
+  bool rejected = false;
+  try { copy.Collect(); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+  CHECK(rejected);
+
+  auto failing = std::make_shared<Source>(input, false, true);
+  auto failed_stream = session.FromSource(failing).Stream();
+  auto retained = failed_stream.Next();
+  CHECK(retained.has_value());
+  rejected = false;
+  try { failed_stream.Next(); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::IO; }
+  CHECK(rejected && failing->calls == 2);
+  failed_stream.Close();
+  CHECK(Values(Table::FromBatches(schema, {*retained})) == (std::vector<Cell>{5, 9}));
+
+  auto cancelled = session.FromTable(Table::FromBatches(schema, {input})).Stream();
+  CHECK(cancelled.WaitFor(1s));
+  session.Cancel();
+  rejected = false;
+  try { cancelled.Next(); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Cancelled; }
+  CHECK(rejected);
+}
+
+void FailedCollectionIsConsumed() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto input = FixtureBatch(schema, {{5, 9}});
+  auto runtime = MakeTestRuntime({1, 1, 1 << 20});
+  Session session(runtime, 65536);
+  auto retry = session.FromTable(Table::FromBatches(schema, {input}));
+  for (bool cancel : {false, true}) {
+    auto query = cancel ? retry : session.FromSource(std::make_shared<Source>(input, false, true));
+    auto collection = quixote::detail::QueryAccess::StartCollect(query);
+    CHECK(collection.WaitFor(2s));
+    if (cancel) session.Cancel();
+    bool original = false;
+    try { (void)collection.Finish(); }
+    catch (const EngineError& error) {
+      original = error.code() == (cancel ? ErrorCode::Cancelled : ErrorCode::IO) &&
+          (cancel || std::string(error.what()) == "fixture source failure");
+    }
+    CHECK(original);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    CHECK(runtime->stats().held_bytes == 0);
+    bool consumed = false;
+    try { (void)collection.Finish(); }
+    catch (const EngineError& error) { consumed = error.code() == ErrorCode::Invalid; }
+    CHECK(consumed && collection.WaitFor(0ms));
+    CHECK(Values(retry.Collect()) == (std::vector<Cell>{5, 9}));
+  }
+}
+
+void CollectBudgetAndRetainedStream() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> batches;
+  for (int i = 0; i < 16; ++i) batches.push_back(FixtureBatch(schema, {std::vector<Cell>(64, 7)}));
+  auto runtime = MakeTestRuntime({1, 1, 4096});
+  Session session(runtime, 4096);
+  auto query = session.FromTable(Table::FromBatches(schema, batches)).Select({Col("x").Add(Lit(int64_t{1}))});
+  bool rejected = false;
+  try { query.Collect(); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(rejected);
+  CHECK(runtime->stats().held_bytes == 0 && runtime->stats().working_live_bytes == 0);
+  std::vector<Batch> retained;
+  auto stream = query.Stream();
+  while (auto batch = stream.Next()) retained.push_back(*batch);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+  CHECK(runtime->stats().held_bytes > 4096);
+  CHECK(retained.size() == 16);
+  auto result = Table::FromBatches(stream.schema(), std::move(retained));
+  runtime->Close();
+  CHECK(result.num_rows() == 1024);
+  for (const auto value : Values(result)) CHECK(value == 8);
+}
+
+void RetainedSourceOwner() {
+  using namespace quixote::detail;
+  const Schema schema{{{"x", Type::Int64, false, {}}, {"y", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime();
+  Session session(runtime);
+  int releases = 0;
+  std::weak_ptr<BatchSource> source_observer;
+  std::optional<Batch> retained;
+  const std::byte* original_address = nullptr;
+  {
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 4096);
+    auto owner = std::shared_ptr<int64_t>(new int64_t[2]{101, 103}, [&](int64_t* ptr) {
+      delete[] ptr;
+      ++releases;
+    });
+    auto buffer = Buffer::Import(ledger, owner,
+        {reinterpret_cast<const std::byte*>(owner.get()), 16});
+    original_address = buffer.data();
+    const std::array columns{Column{buffer.Slice(0, 8), {}, 0}, Column{buffer.Slice(8, 8), {}, 0}};
+    auto source = std::make_shared<Source>(MakeBatch(budget, schema, 1, columns));
+    source_observer = source;
+    auto stream = session.FromSource(source).Stream();
+    retained = stream.Next();
+    stream.Close();
+  }
+  runtime->Close();
+  CHECK(source_observer.expired() && releases == 0);
+  CHECK(runtime->stats().imported_logical_bytes == 16);
+  CHECK(Columns(*retained)[0].values.data() == original_address);
+  CHECK(Values(Table::FromBatches(schema, {*retained}), 0) == (std::vector<Cell>{101}));
+  CHECK(Values(Table::FromBatches(schema, {*retained}), 1) == (std::vector<Cell>{103}));
+  retained.reset();
+  CHECK(releases == 1);
+  CHECK(runtime->stats().imported_logical_bytes == 0);
+}
+
+void BindingErrors() {
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime();
+  Session session(runtime);
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1}})}));
+  int errors = 0;
+  try { query.Select({Col("missing")}); } catch (const EngineError&) { ++errors; }
+  try { query.Select({Col("x"), Col("x")}); } catch (const EngineError&) { ++errors; }
+  try { query.Select({Col("x"), Col("x").Sum()}); } catch (const EngineError&) { ++errors; }
+  try { query.Filter(Col("x")); } catch (const EngineError&) { ++errors; }
+  try { query.Select({Col("x").Equal(Lit(true))}); } catch (const EngineError&) { ++errors; }
+  CHECK(errors == 5);
+}
+
+void SourceAdmissionRetryAndCompetingExecution() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto batch = FixtureBatch(schema, {{5, 9}});
+  {
+    auto runtime = MakeTestRuntime({1, 1, 4096});
+    Session session(runtime, 4096);
+    std::optional<Table> held = session.FromTable(Table::FromBatches(schema, {batch}))
+        .Select({Col("x").Add(Lit(int64_t{1}))}).Collect();
+    auto source = std::make_shared<Source>(batch);
+    auto query = session.FromSource(source);
+    bool rejected = false;
+    try { query.Collect(); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::ResourceLimit; }
+    CHECK(rejected && source->calls == 0 && source->cancel_calls == 0);
+    held.reset();
+    CHECK(Values(query.Collect()) == (std::vector<Cell>{5, 9}));
+  }
+  {
+    auto runtime = MakeTestRuntime();
+    Session session(runtime, 65536);
+    auto source = std::make_shared<Source>(batch, true);
+    auto query = session.FromSource(source);
+    auto first = query.Stream();
+    source->entered.wait();
+    auto second = session.FromSource(source).Stream();
+    bool rejected = false;
+    try { second.Next(); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+    const auto cancels = source->cancel_calls.load();
+    source->Release();
+    auto result = first.Next();
+    CHECK(rejected && cancels == 0 && result.has_value());
+    CHECK(Values(Table::FromBatches(schema, {*result})) == (std::vector<Cell>{5, 9}));
+    CHECK(!first.Next());
+  }
+}
+
+void TypedBitmapBoundaries() {
+  const Schema schema{{{"x", Type::Int64, true, {}}, {"b", Type::Boolean, true, {}},
+      {"day", Type::Date32, true, {}}, {"d", Type::Decimal128(15, 0), true, {}},
+      {"keep", Type::Boolean, false, {}}}, {}};
+  const std::vector<Cell> x{{}, 10, {}, 30, 40, {}, 60, 70, {}, 90,
+                           100, {}, 120, {}, 140, 150, 160, {}, 180};
+  const std::vector<Cell> b{{}, 0, 1, {}, 1, 0, {}, 1, 0, {}, 0, 1, 0, {}, 1, 0, {}, 1, 0};
+  const std::vector<Cell> keep{1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1};
+  const std::vector<Cell> plus_one{{}, 11, {}, 31, 41, {}, 61, 71, {}, 91,
+                                 101, {}, 121, {}, 141, 151, 161, {}, 181};
+  const std::vector<Cell> is_false{{}, 1, 0, {}, 0, 1, {}, 0, 1, {}, 1, 0, 1, {}, 0, 1, {}, 0, 1};
+  const std::array<std::size_t, 11> selected{0, 2, 3, 5, 8, 9, 12, 13, 15, 17, 18};
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 4 << 20);
+  for (std::size_t offset = 0; offset < 8; ++offset) {
+    for (std::size_t count = 0; count <= x.size(); ++count) {
+      const std::vector<Cell> values(x.begin(), x.begin() + count);
+      auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema,
+          {values, std::vector<Cell>(b.begin(), b.begin() + count), values, values,
+           std::vector<Cell>(keep.begin(), keep.begin() + count)}, offset, true)}));
+      for (bool sparse : {false, true}) {
+        auto query = (sparse ? input.Filter(Col("keep")) : input).Select({
+            Col("x").Add(Lit(int64_t{1})), Col("b").Equal(Lit(false)),
+            Col("day"), Col("d").Add(LitDecimal("1"))});
+        std::vector<Cell> wanted_x, wanted_b, wanted_day;
+        if (sparse) {
+          for (auto row : selected) if (row < count) {
+            wanted_x.push_back(plus_one[row]); wanted_b.push_back(is_false[row]); wanted_day.push_back(x[row]);
+          }
+        } else {
+          wanted_x.assign(plus_one.begin(), plus_one.begin() + count);
+          wanted_b.assign(is_false.begin(), is_false.begin() + count); wanted_day=values;
+        }
+        auto result = query.Collect();
+        CHECK(Values(result, 0) == wanted_x && Values(result, 1) == wanted_b);
+        CHECK(Values(result, 2) == wanted_day && Values(result, 3) == wanted_x);
+        CHECK(result.schema().fields[2].type == Type::Date32);
+        CHECK(result.schema().fields[3].type == Type::Decimal128(16, 0));
+        auto stream = query.Stream(); std::vector<Batch> held;
+        while (auto batch = stream.Next()) held.push_back(std::move(*batch));
+        auto retained = Table::FromBatches(result.schema(), std::move(held));
+        CHECK(Values(retained, 0) == wanted_x && Values(retained, 1) == wanted_b);
+        CHECK(Values(retained, 2) == wanted_day && Values(retained, 3) == wanted_x);
+      }
+    }
+  }
+  runtime->Close();
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+void TypedProjectionBudgetAndCheckedNulls() {
+  const auto decimal = Type::Decimal128(38, 0);
+  const Schema schema{{{"d", decimal, true, {}}, {"x", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20}); Session session(runtime, 4 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema,
+      {FixtureBatch(schema, {std::vector<Cell>(4096), std::vector<Cell>(4096, 7)}, 7, true)}));
+  auto overflow = LitDecimal("99999999999999999999999999999999999999").Multiply(LitDecimal("2"));
+  auto nulls = input.Select({Col("d").Add(overflow)}).Collect();
+  CHECK(nulls.num_rows() == 4096);
+  for (auto value : Values(nulls)) CHECK(!value);
+  auto query = input.Select({Col("x").Add(Lit(int64_t{1})), Col("d").Add(LitDecimal("1"))});
+  bool exhausted = false;
+  try { query.Collect({uint64_t{32768}, 1}); }
+  catch (const EngineError& e) { exhausted = e.code() == ErrorCode::ResourceLimit; }
+  CHECK(exhausted && runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  auto result = query.Collect();
+  CHECK(result.num_rows() == 4096);
+  for (auto value : Values(result, 0)) CHECK(value == 8);
+  for (auto value : Values(result, 1)) CHECK(!value);
+}
+
+void SubtractionAndInequality() {
+  const auto low = std::numeric_limits<int64_t>::min();
+  const auto high = std::numeric_limits<int64_t>::max();
+  const Schema schema{{{"x", Type::Int64, true, {}}, {"y", Type::Int64, true, {}},
+                       {"b", Type::Boolean, true, {}}, {"day", Type::Date32, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema,
+      {{low, high, 0, {}, 7}, {1, -1, low, 5, {}}, {1, 0, {}, 1, 0}, {-1, 0, 1, {}, 2}}, 7, true)}));
+  const auto difference = Col("x").Subtract(Col("y"));
+  auto result = input.Select({difference.Alias("difference"),
+      Col("x").NotEqual(Col("y")).Alias("different"),
+      Col("b").NotEqual(Lit(true)).Alias("flag"),
+      Col("day").NotEqual(Lit(std::chrono::sys_days{})).Alias("day")}).Collect();
+  CHECK(Values(result) == (std::vector<Cell>{high, low, low, {}, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{1, 1, 1, {}, {}}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{0, 1, {}, 0, 1}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{1, 0, 1, {}, 1}));
+  auto summary = input.Filter(Col("x").NotEqual(Col("y")))
+      .Select({difference.Sum().Alias("sum"), difference.Count().Alias("n")}).Collect();
+  CHECK(Values(summary) == (std::vector<Cell>{high}));
+  CHECK(Values(summary, 1) == (std::vector<Cell>{3}));
+  CHECK(input.Select({difference}).schema().fields[0].name == "(x - y)");
+  CHECK(input.Select({Col("x").NotEqual(Lit(int64_t{1}))}).schema().fields[0].name == "(x != 1)");
+  const Schema decimal_schema{{{"d", Type::Decimal128(7, 2), true, {}}}, {}};
+  auto decimals = session.FromTable(Table::FromBatches(decimal_schema,
+      {FixtureBatch(decimal_schema, {{123, -234, {}, 0}}, 3, true)}));
+  auto projected = decimals.Select({Col("d").Subtract(LitDecimal("0.001")).Alias("value"),
+      Col("d").NotEqual(LitDecimal("1.230")).Alias("different")}).Collect();
+  CHECK(projected.schema().fields[0].type == Type::Decimal128(9, 3));
+  CHECK(Values(projected) == (std::vector<Cell>{1229, -2341, {}, -1}));
+  CHECK(Values(projected, 1) == (std::vector<Cell>{0, 1, {}, 1}));
+  const auto overflow = LitDecimal("99999999999999999999999999999999999999").Subtract(LitDecimal("-1"));
+  bool rejected = false;
+  try { (void)decimals.Select({overflow}).Collect(); }
+  catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+  CHECK(rejected);
+  const Schema null_schema{{{"d", Type::Decimal128(38, 0), true, {}}}, {}};
+  auto nulls = session.FromTable(Table::FromBatches(null_schema, {FixtureBatch(null_schema, {{{}}})}));
+  CHECK(Values(nulls.Select({overflow.Subtract(Col("d"))}).Collect()) == (std::vector<Cell>{{}}));
+  CHECK(Values(nulls.Select({overflow.NotEqual(Col("d"))}).Collect()) == (std::vector<Cell>{{}}));
+}
+
+void BooleanLogicAndCheckedErrors() {
+  const Schema schema{{{"a", Type::Boolean, true, {}}, {"b", Type::Boolean, true, {}},
+      {"n", Type::Boolean, true, {}}, {"d", Type::Decimal128(38, 0), true, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20}); Session session(runtime, 8 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema,
+      {{0, 0, 0, 1, 1, 1, {}, {}, {}}, {0, 1, {}, 0, 1, {}, 0, 1, {}},
+       std::vector<Cell>(9), std::vector<Cell>(9)}, 7, true)}));
+  const auto a = Col("a"), b = Col("b");
+  auto result = input.Select({a.And(b).Alias("and"), a.Or(b).Alias("or"), a.Not().Alias("not"),
+      a.IsNull().Alias("null"), a.IsNotNull().Alias("present")}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{0, 0, 0, 0, 1, {}, 0, {}, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{0, 1, {}, 1, 1, 1, {}, 1, {}}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, 1, 1, 0, 0, 0, {}, {}, {}}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{0, 0, 0, 0, 0, 0, 1, 1, 1}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{1, 1, 1, 1, 1, 1, 0, 0, 0}));
+  CHECK(!result.schema().fields[3].nullable && !result.schema().fields[4].nullable);
+  auto grouped = input.GroupBy({Col("d").IsNotNull()}, {CountRows()}).Collect();
+  CHECK(Values(grouped) == (std::vector<Cell>{0}));
+  CHECK(Values(grouped, 1) == (std::vector<Cell>{9}));
+  const auto overflow = LitDecimal("99999999999999999999999999999999999999").Add(LitDecimal("1"));
+  const auto predicate = overflow.Less(LitDecimal("0"));
+  for (auto expression : {Lit(false).And(predicate), Lit(true).Or(predicate),
+                         predicate.And(Col("n")).Not(), overflow.IsNull()}) {
+    bool rejected = false;
+    try { (void)input.Select({expression}).Collect(); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+    CHECK(rejected && runtime->stats().working_live_bytes == 0);
+  }
+  auto masked = input.Select({predicate.And(Col("n")).Equal(Col("n")).Alias("masked"),
+      overflow.Add(Col("d")).IsNull().Alias("known")}).Collect();
+  CHECK(Values(masked) == std::vector<Cell>(9));
+  CHECK(Values(masked, 1) == std::vector<Cell>(9, 1));
+}
+
+void AggregateStages() {
+  const Schema schema{{{"key", Type::Int64, true, {}}, {"value", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20}); Session session(runtime, 8 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema,
+      {{1, 1, 2, 2, {}, {}}, {10, {}, -1, -2, 4, 6}}, 3, true)}));
+  auto grouped = input.GroupBy({Col("key")}, {Col("value").Sum().Alias("total")});
+  auto query = grouped.Filter(Lit(int64_t{0}).LessEqual(Col("total")))
+      .Select({Col("key").Alias("k"), Col("total").Add(Lit(int64_t{10})).Alias("shifted")});
+  auto result = query.Collect();
+  const auto keys = Values(result, 0), values = Values(result, 1);
+  std::vector<std::pair<Cell, Cell>> rows;
+  for (std::size_t i = 0; i < keys.size(); ++i) rows.emplace_back(keys[i], values[i]);
+  std::sort(rows.begin(), rows.end());
+  CHECK(rows == (std::vector<std::pair<Cell, Cell>>{{{}, 20}, {1, 20}}));
+  auto reduced = query.Select({Col("shifted").Sum().Alias("sum"), CountRows().Alias("groups")}).Collect();
+  CHECK(Values(reduced) == (std::vector<Cell>{40}));
+  CHECK(Values(reduced, 1) == (std::vector<Cell>{2}));
+  auto empty = input.Filter(Lit(false)).Select({Col("value").Sum().Alias("total"), CountRows().Alias("n")})
+      .Filter(Col("total").IsNull()).Select({Col("n").Add(Lit(int64_t{1})).Alias("answer")}).Collect();
+  CHECK(Values(empty) == (std::vector<Cell>{1}));
+  auto stream = query.Stream();
+  std::vector<Batch> retained;
+  while (auto batch = stream.Next()) retained.push_back(std::move(*batch));
+  CHECK(Table::FromBatches(query.schema(), std::move(retained)).num_rows() == 2);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+void OrderedLimits() {
+  const Schema schema{{{"x", Type::Int64, true, {{"field", "keep"}}}}, {{"schema", "keep"}}};
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20}); Session session(runtime, 4 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema,
+      {FixtureBatch(schema, {{0, 1, 2, 3, {}, 5}}, 3, true)}));
+  CHECK(Values(input.Limit(4).Filter(Lit(int64_t{2}).LessEqual(Col("x"))).Collect()) ==
+        (std::vector<Cell>{2, 3}));
+  CHECK(Values(input.Filter(Lit(int64_t{2}).LessEqual(Col("x"))).Limit(4).Collect()) ==
+        (std::vector<Cell>{2, 3, 5}));
+  CHECK(Values(input.Limit(2).Select({Col("x").Sum()}).Collect()) == (std::vector<Cell>{1}));
+  CHECK(input.Limit(0).schema() == schema);
+  CHECK(input.Limit(0).Collect().num_rows() == 0);
+  CHECK(Values(input.Limit(0).Select({Col("x").Sum(), CountRows()}).Collect(), 0) ==
+        (std::vector<Cell>{{}}));
+  CHECK(Values(input.Limit(0).Select({CountRows()}).Collect()) == (std::vector<Cell>{0}));
+  CHECK(input.Select({Col("x").Sum()}).Limit(0).Collect().num_rows() == 0);
+  auto stream = input.Limit(UINT64_MAX).Limit(3).Stream({.max_contexts = 4});
+  std::vector<Batch> held;
+  while (auto batch = stream.Next()) held.push_back(*batch);
+  CHECK(Values(Table::FromBatches(schema, std::move(held))) == (std::vector<Cell>{0, 1, 2}));
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+void LimitDrainsAcceptedSourceIO() {
+  using namespace quixote::detail;
+  struct TailSource final : BatchSource {
+    TailSource(Batch value, bool failure) : batch(std::move(value)), fail(failure),
+        entered(entered_promise.get_future().share()) {}
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override {
+      if (++calls == 1) return batch;
+      entered_promise.set_value();
+      release.wait();
+      throw EngineError(fail ? ErrorCode::IO : ErrorCode::Cancelled, "accepted tail read stopped");
+    }
+    void RequestCancel() noexcept override {
+      ++cancels;
+      if (!released.exchange(true)) release.count_down();
+    }
+    Batch batch;
+    bool fail;
+    std::promise<void> entered_promise;
+    std::shared_future<void> entered;
+    std::latch release{1};
+    std::atomic<int> calls{0}, cancels{0};
+    std::atomic<bool> released{false};
+  };
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  for (bool fail : {false, true}) {
+    auto runtime = MakeTestRuntime({1, 1, 8 << 20}); Session session(runtime, 4 << 20);
+    auto source = std::make_shared<TailSource>(FixtureBatch(schema, {{1, 2, 3}}), fail);
+    auto output = std::make_shared<OutputState>();
+    auto prepared = MakePipeline(std::make_shared<Input>(source),
+        std::make_shared<BoundPlan>(BindLimit(BindInput(schema), 1)), output, false, 4, 4 << 20);
+    // One CPU worker makes the gate deterministic: after the first data quantum,
+    // publishing its channel batch also submits the tail read. Hold that return
+    // until the real I/O worker has entered Next, before allowing Limit to run.
+    struct Gate { bool ready = false, gated = false; };
+    auto gate = std::make_shared<Gate>();
+    auto invocation = [body = std::move(prepared.invoke), source, gate](QueryState& query, std::size_t index) {
+      const auto result = body(query, index);
+      if (result == InvokeResult::Waiting && gate->ready && !gate->gated) {
+        gate->gated = true;
+        if (source->entered.wait_for(2s) != std::future_status::ready)
+          throw EngineError(ErrorCode::Internal, "tail read did not start");
+      }
+      gate->ready |= result == InvokeResult::Ready;
+      return result;
+    };
+    auto state = RuntimeAccess::Start(RuntimeAccess::Bind(session), std::move(invocation), {},
+        [output, source] { output->Fail(); if (output->source_claimed) source->RequestCancel(); },
+        4, prepared.reservation);
+    std::optional<Batch> retained;
+    bool published;
+    {
+      std::unique_lock lock(output->mutex);
+      published = output->changed.wait_for(lock, 3s, [&] { return output->batch || output->failed; });
+      if (output->batch) {
+        state->TransferOutput(*output->batch);
+        retained = std::move(output->batch); output->batch.reset();
+      }
+    }
+    state->Wake();
+    const bool drained = state->WaitFor(3s);
+    if (!drained) state->Cancel();
+    bool saw_io_error = false;
+    try { state->Wait(); }
+    catch (const EngineError& e) {
+      saw_io_error = e.code() == ErrorCode::IO && std::string(e.what()) == "accepted tail read stopped";
+      if (!saw_io_error) throw;
+    }
+    CHECK(published && drained && source->calls == 2 && source->cancels >= 1);
+    CHECK(saw_io_error == fail);
+    if (!fail) {
+      CHECK(retained && retained->num_rows() == 1);
+      CHECK(Values(Table::FromBatches(schema, {*retained})) == (std::vector<Cell>{1}));
+    }
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
+void StagedSourceOwnershipAndCancellation() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto batch = FixtureBatch(schema, {{1, 1, 2}});
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20}); Session session(runtime, 4 << 20);
+  auto source = std::make_shared<Source>(batch, true);
+  auto query = session.FromSource(source).GroupBy({Col("x")}, {CountRows().Alias("n")})
+      .Select({Col("n").Add(Lit(int64_t{1})).Alias("answer")});
+  auto active = query.Stream();
+  source->entered.wait();
+  auto competing = query.Stream();
+  CHECK(competing.WaitFor(2s));
+  bool rejected = false;
+  try { (void)competing.Next(); }
+  catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+  const bool owner_untouched = source->cancel_calls == 0;
+  source->Release();
+  CHECK(rejected && owner_untouched);
+  std::vector<Cell> values;
+  while (auto output = active.Next()) {
+    auto next = Values(Table::FromBatches(query.schema(), {*output}));
+    values.insert(values.end(), next.begin(), next.end());
+  }
+  std::sort(values.begin(), values.end());
+  CHECK(values == (std::vector<Cell>{2, 3}));
+  auto failed = session.FromSource(std::make_shared<Source>(batch, false, true))
+      .Select({Col("x").Sum().Alias("total")}).Select({Col("total").Add(Lit(int64_t{1}))}).Stream();
+  CHECK(failed.WaitFor(2s));
+  bool original = false;
+  try { (void)failed.Next(); }
+  catch (const EngineError& e) {
+    original = e.code() == ErrorCode::IO && std::string(e.what()) == "fixture source failure";
+  }
+  CHECK(original);
+  auto blocked = std::make_shared<Source>(batch, true);
+  auto cancelled = session.FromSource(blocked).Select({Col("x").Sum().Alias("total")})
+      .Select({Col("total").Add(Lit(int64_t{1}))}).Limit(1).Stream();
+  blocked->entered.wait();
+  auto stop = std::async(std::launch::async, [&] {
+    session.Cancel();
+    try { (void)cancelled.Next(); }
+    catch (const EngineError& e) { return e.code() == ErrorCode::Cancelled; }
+    return false;
+  });
+  const bool settled = stop.wait_for(2s) == std::future_status::ready;
+  blocked->Release();  // Let a failed cancellation assertion unwind without hanging.
+  CHECK(stop.get() && settled && blocked->cancel_calls == 1);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+int main() {
+  try {
+    CompletedCollectionDoesNotNeedAnotherWorker();
+    FiniteScalarReductionFitsWideBudget();
+    FiniteScalarPublishesInDataInvocation();
+    CancelledInitializationDoesNotStartADataBatch();
+    BoundedMemoryWorkBeforeFault(false, false);
+    BoundedMemoryWorkBeforeFault(true, false);
+    BoundedMemoryWorkBeforeFault(true, true);
+    TypedBitmapBoundaries();
+    TypedProjectionBudgetAndCheckedNulls();
+    LiteralQueries();
+    DecimalQueries();
+    SubtractionAndInequality();
+    BooleanLogicAndCheckedErrors();
+    AggregateStages();
+    OrderedLimits();
+    LimitDrainsAcceptedSourceIO();
+    StagedSourceOwnershipAndCancellation();
+    Dates();
+    Multiplication();
+    NullsOverflowAndBoundaries();
+    NestedBatchExpressions();
+    RequiredFilterProjection();
+    IntegerSelectionMasks();
+    NullableSelectionTails();
+    SelectionAcrossBatches();
+    SelectionGrowthBudget();
+    ExpressionScratchBudget();
+    SchemaInspectionDoesNotConsumeSource();
+    SourcesBackpressureAndFailure();
+    FailedCollectionIsConsumed();
+    CollectBudgetAndRetainedStream();
+    RetainedSourceOwner();
+    BindingErrors();
+    SourceAdmissionRetryAndCompetingExecution();
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

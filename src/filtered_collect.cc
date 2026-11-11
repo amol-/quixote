@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "filtered_collect.h"
+#include "masked_projection.h"
+#include "table_input.h"
+#include "task_trace.h"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+
+namespace quixote::detail {
+namespace {
+constexpr uint64_t kRowsPerInvocation = 32768;
+constexpr uint64_t kOutputBytes = 1 << 20;
+constexpr uint64_t kOutputRows = kOutputBytes / sizeof(int64_t);
+
+class FilteredCollect {
+ public:
+  FilteredCollect(std::shared_ptr<BudgetResource> resource,
+      std::shared_ptr<QueryBudget> budget, const Input& input,
+      std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
+      std::size_t contexts)
+      : resource_(std::move(resource)), budget_(std::move(budget)),
+        output_resource_(std::make_shared<BudgetResource>(budget_)),
+        plan_(std::move(plan)), output_(std::move(output)),
+        input_(budget_->state()->ledger, *input.table, resource_.get()),
+        masked_(SupportsMaskedProjection(*plan_)),
+        locals_(resource_.get()) {
+    locals_.reserve(contexts);
+    const auto each = input_.table().num_rows() / contexts;
+    const auto extra = input_.table().num_rows() % contexts;
+    const auto batches = input_.table().batches();
+    std::size_t batch = 0;
+    uint64_t begin = 0;
+    for (std::size_t i = 0; i < contexts; ++i) {
+      auto& local = locals_.emplace_back(resource_.get());
+      local.batch = batch;
+      local.begin = begin;
+      local.remaining = each + (i < extra);
+      auto remaining = local.remaining;
+      while (remaining) {
+        const auto count = std::min(remaining, batches[batch].num_rows() - begin);
+        remaining -= count;
+        begin += count;
+        if (begin == batches[batch].num_rows()) { ++batch; begin = 0; }
+      }
+    }
+    if (masked_ && each > kRowsPerInvocation) {
+      const auto& state = *budget_->state();
+      std::lock_guard lock(state.ledger->mutex);
+      const auto available = state.used < state.limit ? state.limit - state.used : 0;
+      WorkingBound chunks(available);
+      chunks.Add(input_.table().num_rows() / kOutputRows);
+      chunks.Add(contexts);
+      WorkingBound needed(available);
+      needed.Add(input_.table().num_rows(), sizeof(int64_t));
+      needed.Add(contexts, 2 * kOutputBytes);
+      needed.Add(chunks.bytes(), 3 * (sizeof(Column) + sizeof(Batch)));
+      coalesced_ = needed.bytes() < available;
+    }
+  }
+
+  uint64_t WorkingBytes() const {
+    const auto limit = budget_->state()->limit;
+    if (!masked_) return limit;
+    const auto rows = input_.table().num_rows();
+    WorkingBound batches(limit);
+    if (coalesced_) {
+      batches.Add(rows / kOutputRows);
+    } else {
+      batches.Add(input_.table().batches().size());
+      batches.Add(rows / kRowsPerInvocation + (rows % kRowsPerInvocation != 0));
+    }
+    batches.Add(locals_.size());
+    if (batches.bytes() == limit) return limit;
+    WorkingBound total(limit);
+    total.Add(rows, sizeof(int64_t));
+    // Covers local growth overlap, or retained local capacities plus final merge.
+    total.Add(batches.bytes(), 3 * (sizeof(Column) + sizeof(Batch)));
+    // A growing mask vector may retain its old allocation during reserve.
+    total.Add(locals_.size(), 2 * ((kRowsPerInvocation + 63) / 64) * sizeof(uint64_t));
+    if (coalesced_) total.Add(locals_.size(), 2 * kOutputBytes);
+    return total.bytes();
+  }
+
+  InvokeResult Invoke(std::size_t index) {
+    auto& local = locals_[index];
+    if (local.done) return InvokeResult::Waiting;
+    if (!local.remaining) return coalesced_ ? FinishTail(local) : Complete(local);
+    const auto batches = input_.table().batches();
+    while (local.begin == batches[local.batch].num_rows()) {
+      ++local.batch;
+      local.begin = 0;
+    }
+    const auto& batch = batches[local.batch];
+    const auto count = std::min({kRowsPerInvocation, local.remaining,
+                                 batch.num_rows() - local.begin});
+    const auto columns = Columns(batch);
+    if (coalesced_) {
+      ProjectCoalesced(local, columns, count);
+    } else {
+      std::optional<Batch> result;
+      if (masked_) {
+        result = ProjectMasked(budget_, *plan_, columns, local.begin, count, local.masks);
+      } else {
+        const auto selection = SelectRows(local.scratch, *plan_, columns,
+            local.begin, count, local.selection);
+        if (!selection.empty())
+          result = Project(budget_, resource_.get(), local.scratch,
+              *plan_, columns, local.begin, count, Selection{selection});
+      }
+      if (result) local.batches.push_back(std::move(*result));
+    }
+    local.begin += count;
+    local.remaining -= count;
+    return local.remaining || (coalesced_ && local.filled) ? InvokeResult::Ready : Complete(local);
+  }
+
+ private:
+  struct Local {
+    explicit Local(std::pmr::memory_resource* resource)
+        : scratch(resource), selection(resource), masks(resource), batches(resource) {}
+    std::size_t batch = 0;
+    uint64_t begin = 0, remaining = 0;
+    bool done = false;
+    KernelScratch scratch;
+    std::pmr::vector<uint32_t> selection;
+    std::pmr::vector<uint64_t> masks;
+    std::pmr::vector<Batch> batches;
+    MutableBuffer values, tail;
+    uint64_t filled = 0, copied = 0;
+  };
+
+  void PushBatch(Local& local, MutableBuffer values, uint64_t rows) {
+    const std::array<Column, 1> columns{{{std::move(values).Freeze(), {}, 0}}};
+    local.batches.push_back(MakeBatch(budget_, plan_->schema, rows, columns));
+  }
+
+  void ProjectCoalesced(Local& local, std::span<const Column> input, uint64_t count) {
+    const auto words = (count + 63) / 64;
+    if (local.masks.capacity() < words) { local.masks.clear(); local.masks.reserve(words); }
+    local.masks.resize(words);
+    const auto& predicate = *plan_->predicates[0];
+    const auto& column = input[predicate.left->column];
+    const auto selected = SelectInt64Masks(
+        column.values.data() + (column.offset + local.begin) * 8,
+        count, predicate.right->value, predicate.op == Op::Less, local.masks.data());
+    if (!selected) return;
+    if (!local.values.size()) local.values = MutableBuffer::Allocate(budget_, kOutputBytes);
+    const auto& expr = *plan_->values[0];
+    const auto& left = input[expr.left->column];
+    const auto& right = input[expr.right->column];
+    const auto* x = left.values.data() + (left.offset + local.begin) * 8;
+    const auto* y = right.values.data() + (right.offset + local.begin) * 8;
+    const auto free = kOutputRows - local.filled;
+    if (selected > free) {
+      uint64_t needed = free;
+      std::size_t word = 0;
+      while (needed > static_cast<uint64_t>(std::popcount(local.masks[word])))
+        needed -= std::popcount(local.masks[word++]);
+      auto suffix = local.masks[word];
+      for (uint64_t i = 0; i < needed; ++i) suffix &= suffix - 1;
+      const auto prefix = local.masks[word] ^ suffix;
+      local.masks[word] = prefix;
+      const auto prefix_rows = word * 64 + 64 - std::countl_zero(prefix);
+      AddMaskedInt64(x, y, prefix_rows, local.masks.data(), free,
+          local.values.data() + local.filled * 8);
+      PushBatch(local, std::move(local.values), kOutputRows);
+      std::fill_n(local.masks.begin(), word, uint64_t{0});
+      local.masks[word] = suffix;
+      local.values = MutableBuffer::Allocate(budget_, kOutputBytes);
+      local.filled = selected - free;
+      AddMaskedInt64(x, y, count, local.masks.data(), local.filled, local.values.data());
+    } else {
+      AddMaskedInt64(x, y, count, local.masks.data(), selected,
+          local.values.data() + local.filled * 8);
+      local.filled += selected;
+      if (local.filled == kOutputRows) {
+        PushBatch(local, std::move(local.values), kOutputRows);
+        local.filled = 0;
+      }
+    }
+  }
+
+  InvokeResult FinishTail(Local& local) {
+    if (local.filled) {
+      if (!local.tail.size()) local.tail = MutableBuffer::Allocate(budget_, local.filled * 8);
+      const auto count = std::min(kRowsPerInvocation, local.filled - local.copied);
+      std::memcpy(local.tail.data() + local.copied * 8,
+          local.values.data() + local.copied * 8, count * 8);
+      local.copied += count;
+      if (local.copied != local.filled) return InvokeResult::Ready;
+      PushBatch(local, std::move(local.tail), local.filled);
+      local.values = MutableBuffer{};
+      local.filled = 0;
+    }
+    return Complete(local);
+  }
+
+  InvokeResult Complete(Local& local) {
+    local.done = true;
+    // The last context acquires all other contexts' completed output here.
+    std::lock_guard lock(finish_mutex_);
+    if (++finished_ == locals_.size()) {
+      std::size_t count = 0;
+      for (const auto& part : locals_) count += part.batches.size();
+      std::pmr::vector<Batch> batches(output_resource_.get());
+      batches.reserve(count);
+      for (auto& part : locals_) {
+        for (auto& batch : part.batches) batches.push_back(std::move(batch));
+        part.batches.clear();
+      }
+      auto table = MakeTable(plan_->schema, output_resource_, std::move(batches));
+      std::lock_guard output_lock(output_->mutex);
+      if (!output_->failed) {
+        output_->table.emplace(std::move(table));
+        QUIXOTE_TRACE(task_trace::MarkQuery(task_trace::Kind::output_publish);)
+        output_->Notify();
+      }
+    }
+    // Collection transfers held storage before releasing admission.
+    return InvokeResult::Waiting;
+  }
+
+  std::shared_ptr<BudgetResource> resource_;
+  std::shared_ptr<QueryBudget> budget_;
+  std::shared_ptr<BudgetResource> output_resource_;
+  std::shared_ptr<const BoundPlan> plan_;
+  std::shared_ptr<OutputState> output_;
+  TableInputLease input_;
+  bool masked_;
+  bool coalesced_ = false;
+  std::pmr::vector<Local> locals_;
+  std::mutex finish_mutex_;
+  std::size_t finished_ = 0;
+};
+}
+
+Invocation MakeFilteredCollect(std::shared_ptr<Input> input,
+    std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
+    std::size_t contexts) {
+  struct Lazy {
+    enum class Phase { Pending, Building, Ready };
+    std::atomic<Phase> phase{Phase::Pending};
+    std::shared_ptr<FilteredCollect> value;
+  };
+  return [input = std::move(input), plan = std::move(plan), output = std::move(output),
+          contexts, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
+    if (lazy->phase.load(std::memory_order_acquire) != Lazy::Phase::Ready) {
+      {
+        QUIXOTE_TRACE(task_trace::InitializationScope initialization(true);)
+        auto pending = Lazy::Phase::Pending;
+        if (!lazy->phase.compare_exchange_strong(pending, Lazy::Phase::Building,
+                std::memory_order_relaxed)) return InvokeResult::Waiting;
+        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_owner);)
+        auto budget = query.budget();
+        auto resource = std::make_shared<BudgetResource>(budget);
+        auto created = std::allocate_shared<FilteredCollect>(ResourceAllocator<FilteredCollect>(resource),
+            resource, std::move(budget), *input, plan, output, contexts);
+        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_constructed);)
+        query.RestrictWorkingMemory(created->WorkingBytes());
+        lazy->value = std::move(created);
+        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_built);)
+        lazy->phase.store(Lazy::Phase::Ready, std::memory_order_release);
+      }
+      query.Wake();
+    }
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    return lazy->value->Invoke(index);
+  };
+}
+}

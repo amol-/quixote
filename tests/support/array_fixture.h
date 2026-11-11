@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cstring>
+#include <optional>
+#include <vector>
+
+#include "batch.h"
+#include "check.h"
+
+using Cell = std::optional<int64_t>;
+
+inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
+    const std::vector<std::vector<Cell>>& columns, std::size_t offset = 0,
+    bool unaligned = false) {
+  using namespace quixote;
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 1024 * 1024);
+  const auto rows = columns.empty() ? 0 : columns[0].size();
+  std::vector<Column> views;
+  for (std::size_t c = 0; c < columns.size(); ++c) {
+    CHECK(columns[c].size() == rows);
+    const auto length = rows + offset;
+    const auto bytes = schema.fields[c].type == Type::Int64 ? length * 8 :
+                       schema.fields[c].type == Type::Date32 ? length * 4 :
+                       schema.fields[c].type.id() == TypeId::Decimal128 ? length * 16 : (length + 7) / 8;
+    auto data = std::make_shared<std::vector<std::byte>>(bytes + unaligned);
+    auto valid = std::make_shared<std::vector<std::byte>>((length + 7) / 8);
+    auto* values = data->data();
+    if (unaligned) ++values;
+    for (std::size_t r = 0; r < rows; ++r) {
+      const auto index = offset + r;
+      if (columns[c][r]) (*valid)[index / 8] |= std::byte(1 << (index % 8));
+      const int64_t value = columns[c][r].value_or(0);
+      if (schema.fields[c].type == Type::Int64) std::memcpy(values + 8 * index, &value, 8);
+      else if (schema.fields[c].type.id() == TypeId::Decimal128) {
+        const __int128_t decimal = value;
+        std::memcpy(values + 16 * index, &decimal, 16);
+      }
+      else if (schema.fields[c].type == Type::Date32) {
+        CHECK(value >= INT32_MIN && value <= INT32_MAX);
+        const auto days = static_cast<int32_t>(value);
+        std::memcpy(values + 4 * index, &days, 4);
+      }
+      else if (value != 0) values[index / 8] |= std::byte(1 << (index % 8));
+    }
+    views.push_back({Buffer::Import(ledger, data, {values, bytes}),
+                     Buffer::Import(ledger, valid, *valid), offset});
+  }
+  return MakeBatch(budget, schema, rows, views);
+}
+
+inline std::vector<Cell> Values(const quixote::Table& table, std::size_t column = 0) {
+  std::vector<Cell> values;
+  for (const auto& batch : table.batches()) {
+    const auto& data = quixote::detail::Columns(batch)[column];
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      const auto index = data.offset + r;
+      if (data.validity.size() &&
+          (std::to_integer<unsigned>(data.validity.data()[index / 8]) & (1U << (index % 8))) == 0) {
+        values.push_back({});
+      } else if (batch.schema().fields[column].type == quixote::Type::Boolean) {
+        values.push_back((std::to_integer<unsigned>(data.values.data()[index / 8]) >> (index % 8)) & 1);
+      } else if (batch.schema().fields[column].type == quixote::Type::Date32) {
+        int32_t days;
+        std::memcpy(&days, data.values.data() + index * 4, 4);
+        values.push_back(days);
+      } else if (batch.schema().fields[column].type.id() == quixote::TypeId::Decimal128) {
+        __int128_t value;
+        std::memcpy(&value, data.values.data() + index * 16, 16);
+        CHECK(value >= INT64_MIN && value <= INT64_MAX);
+        values.push_back(static_cast<int64_t>(value));
+      } else {
+        int64_t value;
+        std::memcpy(&value, data.values.data() + index * 8, 8);
+        values.push_back(value);
+      }
+    }
+  }
+  return values;
+}

@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <memory>
+#include <vector>
+#include "check.h"
+#include "parquet/rle.h"
+#include "parquet/delta.h"
+#include "quixote/error.h"
+
+using namespace quixote;
+using quixote::detail::parquet_scan::RleDecoder;
+
+void DeltaInputs() {
+  using quixote::detail::parquet_scan::DeltaDecoder;
+  // Literal 1,2,3,4,5. Only the first zero-width miniblock is used; unused
+  // width entries may be arbitrary, including larger than the physical width.
+  const uint8_t progression[]{128, 1, 4, 5, 2, 2, 0, 255, 127, 65};
+  DeltaDecoder decoder;
+  decoder.Reset(progression, 64, 5);
+  std::array<int64_t, 3> values{};
+  decoder.Read(std::span(values).first(1)); CHECK(values[0] == 1);
+  decoder.Skip(1);
+  decoder.Read(values); CHECK((values == std::array<int64_t, 3>{3, 4, 5}));
+  CHECK(decoder.remaining() == 0);
+  // Literal 0,3,4: min delta1, packed deltas2,0 at width2. Remaining bits
+  // in the full 32-value miniblock are arbitrary padding and must be ignored.
+  const uint8_t padded[]{128, 1, 4, 3, 0, 2, 2, 255, 255, 255,
+                         0xf2, 255, 255, 255, 255, 255, 255, 255};
+  decoder.Reset(padded, 64, 3); decoder.Read(values);
+  CHECK((values == std::array<int64_t, 3>{0, 3, 4}));
+  auto append_varint = [](std::vector<uint8_t>& bytes, uint64_t value) {
+    while (value > 127) { bytes.push_back((value & 127) | 128); value >>= 7; }
+    bytes.push_back(value);
+  };
+  auto widths = [&]<class Word>() {
+    using Unsigned = std::make_unsigned_t<Word>;
+    constexpr unsigned bits = sizeof(Word) * 8;
+    const Unsigned minimum = Unsigned{1} << (bits - 1);
+    for (unsigned width = 0; width <= bits; ++width) {
+      std::vector<uint8_t> wire{128, 1, 4, 129, 1, 0};  // 128 deltas, first0.
+      append_varint(wire, uint64_t(minimum - 1) * 2 + 1);  // Signed minimum.
+      for (int i = 0; i < 4; ++i) wire.push_back(width);
+      const auto prefix = wire.size(); wire.resize(prefix + 16 * width);
+      const uint64_t mask = width == 64 ? UINT64_MAX : (uint64_t{1} << width) - 1;
+      std::vector<Word> expected{0};
+      Unsigned current = 0;
+      for (std::size_t i = 0; i < 128; ++i) {
+        const auto packed = (i % 4 == 0 ? 0 : i % 4 == 1 ? mask : i * 2654435761ULL) & mask;
+        // Independent bit-at-a-time fixture; the decoder uses bounded word loads.
+        for (unsigned bit = 0; bit < width; ++bit)
+          wire[prefix + (i * width + bit) / 8] |= ((packed >> bit) & 1) << ((i * width + bit) % 8);
+        current += minimum + static_cast<Unsigned>(packed);
+        expected.push_back(std::bit_cast<Word>(current));
+      }
+      for (std::size_t offset = 0; offset < 16; ++offset) {
+        auto bytes = std::make_unique<uint8_t[]>(offset + wire.size());
+        std::memcpy(bytes.get() + offset, wire.data(), wire.size());
+        for (std::size_t chunk : {1, 7, 31, 32, 33, 129}) {
+          decoder.Reset({bytes.get() + offset, wire.size()}, bits, expected.size());
+          std::vector<Word> actual(expected.size());
+          for (std::size_t i = 0; i < actual.size();) {
+            const auto n = std::min(chunk, actual.size() - i);
+            decoder.Read(std::span(actual).subspan(i, n)); i += n;
+          }
+          CHECK(actual == expected && decoder.remaining() == 0);
+        }
+        decoder.Reset({bytes.get() + offset, wire.size()}, bits, expected.size());
+        decoder.Skip(31); std::array<Word, 33> middle; decoder.Read(middle);
+        CHECK(std::equal(middle.begin(), middle.end(), expected.begin() + 31));
+        decoder.Skip(65); CHECK(decoder.remaining() == 0);
+      }
+    }
+  };
+  widths.template operator()<int32_t>(); widths.template operator()<int64_t>();
+  for (auto [block, minis] : {std::pair{128U, 1U}, {128U, 4U}, {256U, 2U}, {256U, 8U}, {1024U, 16U}}) {
+    std::vector<uint8_t> wire;
+    append_varint(wire, block); append_varint(wire, minis); append_varint(wire, 513); append_varint(wire, 0);
+    for (unsigned i = 0; i < 512; i += block) {
+      wire.push_back(2);  // Min delta1, every used width0.
+      for (unsigned m = 0; m < minis; ++m) wire.push_back(m * (block / minis) < 512 - i ? 0 : 255);
+    }
+    decoder.Reset(wire, 64, 513);
+    std::array<int64_t, 513> actual; decoder.Read(actual);
+    for (std::size_t i = 0; i < actual.size(); ++i) CHECK(actual[i] == static_cast<int64_t>(i));
+  }
+  std::vector<std::vector<uint8_t>> bad{
+      {0, 4, 1, 0}, {128, 1, 0, 1, 0}, {64, 4, 1, 0}, {128, 1, 3, 1, 0},
+      {128, 1, 8, 1, 0}, {128, 1, 4, 6, 0, 2, 0, 0, 0, 0},
+      {128, 1, 4, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0},
+      {255, 255, 255, 255, 16}, {128, 128, 128, 128, 128},
+      {128, 1, 4, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2}};
+  // A complete body isolates the illegal width from a truncation rejection.
+  std::vector<uint8_t> too_wide{128, 1, 4, 2, 0, 0, 65, 0, 0, 0};
+  too_wide.resize(270, 0); bad.push_back(too_wide);
+  for (std::size_t size = 0; size < sizeof(progression); ++size)
+    bad.emplace_back(progression, progression + size);
+  for (const auto& wire : bad) {
+    bool rejected = false;
+    try {
+      decoder.Reset(wire, 64, 5); std::array<int64_t, 8> out;
+      decoder.Read(std::span(out).first(std::max(1U, decoder.remaining())));
+    }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+    CHECK(rejected);
+  }
+  for (std::vector<uint8_t> wire : {
+       std::vector<uint8_t>{128, 1, 4, 1, 255, 255, 255, 255, 16},
+       {128, 1, 4, 2, 0, 0, 33, 0, 0, 0}}) {
+    if (wire.size() == 10) wire.resize(142, 0);
+    bool rejected = false;
+    try { decoder.Reset(wire, 32, 2); std::array<int32_t, 2> out; decoder.Read(std::span(out).first(decoder.remaining())); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+    CHECK(rejected);
+  }
+}
+
+int main() {
+  DeltaInputs();
+  // Published Parquet example: 0..7 at width 3, then three repeated fives.
+  const uint8_t wire[] = {3, 0x88, 0xc6, 0xfa, 6, 5};
+  RleDecoder decoder;
+  decoder.Reset(wire, 3);
+  std::array<uint32_t, 11> actual;
+  actual.fill(0xfeedbeef);
+  decoder.Read(std::span(actual).first(3));
+  CHECK(actual[3] == 0xfeedbeef);
+  decoder.Read(std::span(actual).subspan(3));
+  CHECK((actual == std::array<uint32_t, 11>{0, 1, 2, 3, 4, 5, 6, 7, 5, 5, 5}));
+
+  const uint8_t zero[] = {16};
+  decoder.Reset(zero, 0);
+  std::array<int16_t, 8> levels;
+  decoder.Read(levels);
+  CHECK((levels == std::array<int16_t, 8>{}));
+  const uint8_t nullable[] = {3, 0x95};
+  decoder.Reset(nullable, 1);
+  decoder.Read(std::span(levels).first(3));
+  decoder.Read(std::span(levels).subspan(3));
+  CHECK((levels == std::array<int16_t, 8>{1, 0, 1, 0, 1, 0, 0, 1}));
+
+  // A bit-at-a-time fixture packs one literal run, independently of block decoding.
+  for (unsigned width = 0; width <= 32; ++width) {
+    std::vector<uint32_t> expected(1051), values(expected.size());
+    std::vector<uint8_t> encoded(2 + 132 * width);
+    encoded[0] = 0x89; encoded[1] = 2;  // 132 groups, 1056 values.
+    const uint32_t mask = width == 32 ? UINT32_MAX : (uint32_t{1} << width) - 1;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      expected[i] = (i < 170 || i >= 800) ? mask : (i * 2654435761U) & mask;
+      for (unsigned bit = 0; bit < width; ++bit) {
+        const auto offset = i * width + bit;
+        encoded[2 + offset / 8] |= ((expected[i] >> bit) & 1U) << (offset % 8);
+      }
+    }
+    decoder.Reset(encoded, width);
+    decoder.Read(std::span(values).first(1));
+    decoder.Read(std::span(values).subspan(1, 176));
+    decoder.Read(std::span(values).subspan(177, 3));
+    decoder.Read(std::span(values).subspan(180));
+    CHECK(values == expected);
+  }
+
+  // Byte-aligned dictionary widths: exact allocation ends, deliberately offset
+  // input and output, and pulls that split a packed group. An independent
+  // byte writer supplies unsigned extrema; ASan detects any full-vector overread.
+  for (unsigned width : {8U, 16U}) {
+    for (std::size_t count : {8, 24, 32, 40, 1032}) {
+      for (std::size_t offset = 0; offset < 16; ++offset) {
+        const auto groups = count / 8;
+        const std::size_t header_bytes = groups < 64 ? 1 : 2;
+        const auto size = header_bytes + count * (width / 8);
+        auto bytes = std::make_unique<uint8_t[]>(offset + size);
+        auto* encoded = bytes.get() + offset;
+        const auto header = groups * 2 + 1;
+        encoded[0] = header_bytes == 1 ? header : (header & 127) | 128;
+        if (header_bytes == 2) encoded[1] = header >> 7;
+        constexpr std::array<uint32_t, 8> pattern{0, 1, 127, 128, 255, 256, 32768, 65535};
+        const auto mask = width == 8 ? 255U : 65535U;
+        for (std::size_t i = 0; i < count; ++i) {
+          const auto value = pattern[i % pattern.size()] & mask;
+          encoded[header_bytes + i * (width / 8)] = value & 255;
+          if (width == 16) encoded[header_bytes + i * 2 + 1] = value >> 8;
+        }
+        for (std::size_t chunk : {1, 7, 8, 9, 31, 1024}) {
+          auto values = std::make_unique<uint32_t[]>(count + 1);
+          values[0] = 0xfeedbeef;
+          decoder.Reset({encoded, size}, width);
+          for (std::size_t begin = 0; begin < count;) {
+            const auto n = std::min(chunk, count - begin);
+            decoder.Read({values.get() + 1 + begin, n});
+            begin += n;
+          }
+          CHECK(values[0] == 0xfeedbeef);
+          for (std::size_t i = 0; i < count; ++i)
+            CHECK(values[i + 1] == (pattern[i % pattern.size()] & mask));
+        }
+      }
+    }
+  }
+
+  // Zero-length/overflowed headers, incomplete varints, missing run payloads.
+  for (const std::vector<uint8_t> bad : {
+       std::vector<uint8_t>{}, {0}, {1}, {0x80}, {0xff, 0xff, 0xff, 0xff, 0xff},
+       {0x81, 0x80, 0x80, 0x80, 2}, {3}, {2}, {3, 0x88}}) {
+    bool rejected = false;
+    try {
+      decoder.Reset(bad, 3);
+      decoder.Read(std::span(actual).first(1));
+    } catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+    CHECK(rejected);
+  }
+  bool rejected = false;
+  try { decoder.Reset(wire, 33); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+  CHECK(rejected);
+}

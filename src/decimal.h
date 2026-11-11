@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <string>
+#include <string_view>
+#include "quixote/batch.h"
+
+namespace quixote::detail {
+using Int128 = __int128_t;
+using UInt128 = __uint128_t;
+inline constexpr auto decimal_powers = [] {
+  std::array<Int128, 39> powers{};
+  powers[0] = 1;
+  for (int i = 1; i <= 38; ++i) powers[i] = powers[i - 1] * 10;
+  return powers;
+}();
+inline Int128 DecimalPower(int exponent) noexcept { return decimal_powers[exponent]; }
+inline bool FitsDecimal(Int128 value, Type type) noexcept {
+  const auto bound = DecimalPower(type.precision());
+  return value > -bound && value < bound;
+}
+struct DecimalLiteral { Int128 value; Type type; };
+DecimalLiteral ParseDecimal(std::string_view);
+std::string DecimalString(Int128, int scale);
+
+inline int CompareDecimal(Int128 left, int left_scale, Int128 right, int right_scale) noexcept {
+  if (left_scale < right_scale) return -CompareDecimal(right, right_scale, left, left_scale);
+  if (left_scale != right_scale) {
+    const auto divisor = DecimalPower(left_scale - right_scale);
+    const auto quotient = left / divisor;
+    if (quotient != right) return quotient < right ? -1 : 1;
+    const auto remainder = left % divisor;
+    return (remainder > 0) - (remainder < 0);
+  }
+  return (left > right) - (left < right);
+}
+bool AddDecimalScaled(Int128 left, int left_scale, Int128 right, int right_scale,
+                      Type result, Int128& out) noexcept;
+inline bool AddDecimal(Int128 left, int left_scale, Int128 right, int right_scale,
+                       Type result, Int128& out) noexcept {
+  if (left_scale == right_scale)
+    return !__builtin_add_overflow(left, right, &out) && FitsDecimal(out, result);
+  return AddDecimalScaled(left, left_scale, right, right_scale, result, out);
+}
+inline bool SubtractDecimal(Int128 left, int left_scale, Int128 right, int right_scale,
+                            Type result, Int128& out) noexcept {
+  if (left_scale == right_scale)
+    return !__builtin_sub_overflow(left, right, &out) && FitsDecimal(out, result);
+  Int128 negated;
+  return !__builtin_sub_overflow(Int128{0}, right, &negated) &&
+         AddDecimalScaled(left, left_scale, negated, right_scale, result, out);
+}
+inline bool MultiplyDecimal(Int128 left, Int128 right, Type result, Int128& out) noexcept {
+  return !__builtin_mul_overflow(left, right, &out) && FitsDecimal(out, result);
+}
+
+// Independent wide state keeps existing integer group payloads unchanged.
+// A uint64 count of signed128 inputs needs at most192 bits, including partials.
+struct DecimalSum {
+  UInt128 low = 0, high = 0;
+  void AddWords(UInt128 lo, UInt128 hi) noexcept {
+    const auto next = low + lo;
+    high += hi + (next < low);
+    low = next;
+  }
+  void Add(Int128 value) noexcept { AddWords(static_cast<UInt128>(value), value < 0 ? ~UInt128{0} : 0); }
+  void Merge(const DecimalSum& other) noexcept { AddWords(other.low, other.high); }
+  bool Get(Type, Int128&) const noexcept;
+};
+}  // namespace quixote::detail

@@ -1,0 +1,5 @@
+[[build]]
+name = "cached-reader-contract"
+cwd = "$source"
+argv = ["git", "apply", "$repo/benchmarks/experiments/ready_cached/reader-test.patch"]
+environment = { GIT_CEILING_DIRECTORIES = "$work" }

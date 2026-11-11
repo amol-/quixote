@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "runtime.h"
+#include "expression.h"
+#include "batch.h"
+#include <optional>
+
+namespace quixote::detail {
+enum class ScanStatus { Ready, Waiting, Finished, Yield };
+struct ScanWork {
+  static constexpr std::size_t decode_quantum_bytes = 128U << 10;
+  std::size_t read_bytes = 512U << 10;
+  std::size_t decode_bytes = decode_quantum_bytes;
+};
+struct ScanResult {
+  ScanStatus status;
+  std::span<const Column> columns;
+  uint64_t rows, ordinal;
+};
+struct ScanOutput {
+  std::span<const Column> columns;
+  bool compacted;
+};
+// Private execution seam. Next runs on CPU; storage requests use StartIO.
+// Contexts have exclusive state. Ready batches are nonempty; ordinals are source
+// row offsets, so a batch advances source order by its unfiltered row count.
+// Work counters separately charge reads and codec input/output progress across
+// the whole invocation. One codec operation may overshoot its remaining allowance.
+// Yield reschedules CPU work. Nonterminal Waiting requires a wakeup or accepted I/O.
+// max_rows is the positive remainder of the CPU invocation's row budget. A
+// Ready slice must fit it; page boundaries may produce a smaller slice. Column
+// views remain valid until the next Next call on that context. Output buffers
+// are immutable and can escape through Project's owning batch.
+class ScanState {
+ public:
+  virtual ~ScanState() = default;
+  virtual ScanResult Next(QueryState&, std::size_t context, uint64_t max_rows,
+                          ScanWork&) = 0;
+  // Consume all rows and borrow immutable source-positioned output, or miss
+  // without advancing any payload. Call once after Ready, instead of Hydrate.
+  virtual std::optional<std::span<const Column>> BorrowOutput(std::size_t context,
+                                                             uint32_t rows) = 0;
+  // For a filtered scan, Next returns filter columns. Hydrate immediately follows
+  // on the same context. Output is compacted to survivors, or retains source
+  // positions with compacted=false when borrowing avoids materialization.
+  // Both consume every source row, including when selection is empty.
+  virtual ScanOutput Hydrate(std::size_t context, uint32_t rows,
+                             std::span<const uint32_t> selection) = 0;
+  // Additional charged storage after Open, including growth and lease overlap.
+  // cap means no certificate. Consumers must not retain the input batches.
+  virtual uint64_t ReductionWorkingBytes(uint64_t cap) const { return cap; }
+#if defined(__APPLE__)
+  // Called before publication only when the complete reduction bound fits.
+  virtual void EnableAdaptiveIO() {}
+#endif
+};
+class ScanPlan {
+ public:
+  virtual ~ScanPlan() = default;
+  virtual const Schema& schema() const = 0;
+  // Complete charged scan storage, including Open. cap means no certificate.
+  virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
+                                         uint64_t cap) const { return cap; }
+  virtual std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>,
+      const ScanProjection&, std::size_t contexts) const = 0;
+};
+}  // namespace quixote::detail

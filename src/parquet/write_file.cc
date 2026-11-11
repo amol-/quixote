@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "write_file.h"
+#include "quixote/error.h"
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace quixote::detail::parquet_write {
+namespace {
+[[noreturn]] void IOError(const char* action) {
+  const int error = errno;
+  throw EngineError(ErrorCode::IO, std::string(action) + ": " + std::strerror(error));
+}
+class LocalWriteFile final : public WriteFile {
+ public:
+  LocalWriteFile(std::string path, bool overwrite) : path_(std::move(path)), overwrite_(overwrite) {
+    if (path_.empty() || path_.find('\0') != std::string::npos)
+      throw EngineError(ErrorCode::Invalid, "invalid Parquet output path");
+  }
+  ~LocalWriteFile() override {
+    if (fd_ >= 0) ::close(fd_);
+    if (!temporary_.empty()) ::unlink(temporary_.c_str());
+  }
+  void Write(std::span<const std::byte> bytes) override {
+    Open();
+    while (!bytes.empty()) {
+      CheckCancelled();
+      const auto written = ::write(fd_, bytes.data(), bytes.size());
+      if (written < 0) { if (errno == EINTR) continue; IOError("write Parquet file"); }
+      if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+      bytes = bytes.subspan(written);
+    }
+    CheckCancelled();
+  }
+  void Finish() override {
+    Open();
+    finished_ = true;
+    const auto fd = fd_; fd_ = -1;
+    if (::close(fd)) IOError("close Parquet file");
+    CheckCancelled();
+    if (overwrite_) {
+      if (::rename(temporary_.c_str(), path_.c_str())) IOError("publish Parquet file");
+    } else {
+      if (::link(temporary_.c_str(), path_.c_str())) IOError("publish Parquet file");
+      if (::unlink(temporary_.c_str())) IOError("remove Parquet temporary file");
+    }
+    temporary_.clear();
+  }
+  void RequestCancel() noexcept override { cancelled_ = true; }
+ private:
+  void CheckCancelled() {
+    if (cancelled_) throw EngineError(ErrorCode::Cancelled, "Parquet write cancelled");
+  }
+  void Open() {
+    CheckCancelled();
+    if (finished_) throw EngineError(ErrorCode::Internal, "Parquet output is already finished");
+    if (fd_ >= 0) return;
+    temporary_ = path_ + ".quixote-XXXXXX";
+    fd_ = ::mkstemp(temporary_.data());
+    if (fd_ < 0) { temporary_.clear(); IOError("create Parquet temporary file"); }
+    if (::fcntl(fd_, F_SETFD, FD_CLOEXEC) < 0) IOError("configure Parquet output descriptor");
+  }
+  std::string path_, temporary_;
+  bool overwrite_, finished_ = false;
+  int fd_ = -1;
+  std::atomic<bool> cancelled_{false};
+};
+}
+std::shared_ptr<WriteFile> OpenWriteFile(const std::string& path, bool overwrite) {
+  return std::make_shared<LocalWriteFile>(path, overwrite);
+}
+}  // namespace quixote::detail::parquet_write

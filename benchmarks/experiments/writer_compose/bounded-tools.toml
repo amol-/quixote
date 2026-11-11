@@ -1,0 +1,5 @@
+[[check]]
+name = "qualification-tools"
+cwd = "$repo"
+timeout = 300
+argv = ["$uv", "run", "--no-project", "--python", "$python", "python", "-m", "pytest", "tests/tools", "-q", "--junitxml=$output/tools.xml"]

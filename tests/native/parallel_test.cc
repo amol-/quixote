@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <array>
+#include <atomic>
+#include <iostream>
+#include <latch>
+#include "check.h"
+#include "runtime_factory.h"
+#include "runtime.h"
+#include "quixote/error.h"
+#include "array_fixture.h"
+#include "pipeline.h"
+
+using namespace quixote;
+using namespace quixote::detail;
+using namespace std::chrono_literals;
+
+void CpuParallelismWithinQuery() {
+  auto runtime = MakeTestRuntime({2, 1, 1 << 20});
+  Session session(runtime, 1 << 18);
+  std::latch entered(2), release(1);
+  std::atomic<int> active{0}, peak{0}, calls{0};
+  auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    const int running = ++active;
+    auto old = peak.load();
+    while (old < running && !peak.compare_exchange_weak(old, running)) {}
+    if (++calls <= 2) entered.count_down();
+    release.wait();  // The external test caller releases these CPU bodies.
+    --active;
+    return InvokeResult::Finished;
+  }, {}, {}, 4);
+  entered.wait();
+  release.count_down();
+  query->Wait();
+  CHECK(calls == 4 && peak == 2 && active == 0);
+}
+
+void OrderedWindow() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4096);
+  BudgetResource resource(budget);
+  OrderedBatches window(2, &resource);
+  window.Reserve(0, 0, 1); window.Reserve(1, 1, 1);
+  CHECK(window.full() && !window.available(0) && !window.available(1));
+  window.Publish(1, FixtureBatch(schema, {{20}}));
+  CHECK(!window.front_ready() && window.full());
+  window.Publish(0, FixtureBatch(schema, {{10}}));
+  CHECK(window.front_ready());
+  auto head = window.Take();
+  CHECK(Values(Table::FromBatches(schema, {*head})) == (std::vector<Cell>{10}));
+  CHECK(window.available(0)); window.Reserve(0, 2, 1);
+  window.Publish(0, {});  // An entirely filtered morsel still settles.
+  CHECK(window.front_ready());
+  head = window.Take();
+  CHECK(Values(Table::FromBatches(schema, {*head})) == (std::vector<Cell>{20}));
+  CHECK(window.front_ready() && !window.Take() && window.empty());
+}
+
+void ParallelQueries(std::size_t workers, std::size_t contexts) {
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  std::vector<Cell> values;
+  for (int i = 0; i < 49152; ++i) values.insert(values.end(), {1, {}, 600, 3});
+  auto input = Table::FromBatches(schema, {FixtureBatch(schema, {values})});
+  auto runtime = MakeTestRuntime({workers, 1, 32 << 20});
+  Session session(runtime, 16 << 20);
+  auto query = session.FromTable(input).Filter(Col("x").Less(Lit(int64_t{512})))
+      .Select({Col("x").Add(Lit(int64_t{10})).Alias("y")});
+  const ExecutionOptions options{{}, contexts};
+  auto result = query.Collect(options);
+  const auto actual = Values(result);
+  CHECK(actual.size() == 98304);
+  for (std::size_t i = 0; i < actual.size(); i += 2) CHECK(actual[i] == 11 && actual[i+1] == 13);
+  auto reduced = query.Select({Col("y").Sum().Alias("total"), Col("y").Count().Alias("n")}).Collect(options);
+  CHECK(Values(reduced, 0) == (std::vector<Cell>{1179648}));
+  CHECK(Values(reduced, 1) == (std::vector<Cell>{98304}));
+  auto stream = query.Stream(options);
+  std::vector<Batch> batches;
+  while (auto batch = stream.Next()) batches.push_back(*batch);
+  runtime->Close();
+  CHECK(Values(Table::FromBatches(result.schema(), batches)) == actual);
+}
+
+void IndependentReadiness(std::size_t workers) {
+  auto runtime = MakeTestRuntime({workers, 1, 1 << 20});
+  Session session(runtime, 1 << 18);
+  std::array<int, 4> steps{}, values{};
+  std::array<std::atomic<int>, 4> active{};
+  std::latch first_read(1), release(1), all_requested(4);
+  std::atomic<int> reads{0}, peak{0};
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    CHECK(++active[index] == 1);
+    if (steps[index]++ == 0) {
+      state.StartIO(index, [&, index] {
+        int n = ++reads;
+        auto old = peak.load();
+        while (old < n && !peak.compare_exchange_weak(old, n)) {}
+        if (index == 0) { first_read.count_down(); release.wait(); }
+        values[index] = 10 + static_cast<int>(index);
+        --reads;
+      });
+      all_requested.count_down();
+      --active[index];
+      return InvokeResult::Waiting;
+    }
+    CHECK(values[index] == 10 + static_cast<int>(index));
+    --active[index];
+    return InvokeResult::Finished;
+  }, {}, {}, 4);
+  first_read.wait();
+  all_requested.wait();
+  CHECK(runtime->stats().active_reserved_bytes == (1 << 18));
+  query->Wake();  // Must not resume a context before its accepted read settles.
+  auto short_query = RuntimeAccess::Start(session, [](QueryState&, std::size_t) {
+    return InvokeResult::Finished;
+  });
+  const bool short_finished = short_query->WaitFor(2s);
+  const bool premature = query->WaitFor(0ms);
+  release.count_down();
+  query->Wait(); short_query->Wait();
+  CHECK(short_finished && !premature && peak == 1);
+  CHECK((steps == std::array<int, 4>{2, 2, 2, 2}));
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
+void FailureDrainsSiblings() {
+  auto runtime = MakeTestRuntime({2, 2, 1 << 20});
+  Session session(runtime, 1 << 18);
+  std::latch reading(1), release(1), failed(1), waiting(1);
+  std::array<int, 2> steps{};
+  std::atomic<int> settled{0};
+  std::atomic<bool> fail_now{false};
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    if (index == 0) {
+      if (steps[0]++ == 0) {
+        state.StartIO(index, [&] { reading.count_down(); release.wait(); ++settled;
+          throw EngineError(ErrorCode::IO, "later I/O error"); });
+        return InvokeResult::Waiting;
+      }
+      throw std::runtime_error("cancelled context resumed");
+    }
+    if (steps[1]++ == 0) waiting.count_down();
+    if (!fail_now) return InvokeResult::Waiting;
+    state.Fail(std::make_exception_ptr(EngineError(ErrorCode::Type, "first error")));
+    failed.count_down();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  reading.wait(); waiting.wait();
+  fail_now = true;
+  query->Wake();
+  failed.wait();
+  const bool premature = query->WaitFor(0ms);
+  query->Wake(); query->Cancel();
+  release.count_down();
+  bool correct_error = false;
+  try { query->Wait(); }
+  catch (const EngineError& error) { correct_error = error.code() == ErrorCode::Type; }
+  CHECK(!premature && correct_error && settled == 1);
+  CHECK(steps[0] == 1 && steps[1] <= 2);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+void SharedWorkingBudget() {
+  auto runtime = MakeTestRuntime({2, 1, 1 << 20});
+  Session session(runtime, 512 << 10);
+  auto query = RuntimeAccess::Start(session, [owned = Buffer{}](QueryState& state, std::size_t) mutable {
+    owned = MutableBuffer::Allocate(state.budget(), 200 << 10).Freeze();
+    return InvokeResult::Waiting;
+  }, {}, {}, 4);
+  bool exhausted = false;
+  try { query->Wait(); }
+  catch (const EngineError& error) { exhausted = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(exhausted);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+int main() {
+  try {
+    CpuParallelismWithinQuery();
+    OrderedWindow();
+    IndependentReadiness(1);
+    IndependentReadiness(2);
+    FailureDrainsSiblings();
+    SharedWorkingBudget();
+    ParallelQueries(1, 1);
+    ParallelQueries(1, 4);
+    ParallelQueries(3, 4);
+  } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

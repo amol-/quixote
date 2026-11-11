@@ -1,0 +1,201 @@
+# Parquet reads and writes
+
+The optional component turns a local Parquet file into the normal query API:
+
+```python
+query = session.scan_parquet("data.parquet")
+result = query.filter(qe.col("x") < 512).select(
+    (qe.col("x") + qe.col("y")).alias("value")).collect(max_contexts=4)
+```
+
+C++ uses `quixote::ScanParquet(session, path)` from `<quixote/parquet.h>` and
+links `Quixote::parquet`. File planning, storage reads and column cursors are
+private, with no compatibility promise to Arrow's Parquet reader API.
+
+Select a subset at scan construction when the file has other flat types:
+
+```python
+query = session.scan_parquet("lineitem.parquet", columns=["l_shipdate", "l_orderkey"])
+```
+
+C++ passes `std::vector<std::string>{"l_shipdate", "l_orderkey"}` as the third
+argument to `ScanParquet`. The selected names define the input schema and its
+order. Omitted/`None` selects all fields; an empty list selects zero fields while
+preserving rows, so `scan_parquet(path, columns=[]).select(qe.count_rows())`
+can count rows without reading values. Missing or duplicate names fail during
+planning. Referenced columns must be included in the scan's column list.
+
+Supported selected types: flat required/optional signed int64, Date32 and decimal128, PLAIN/dictionary encoding
+including transitions, integer DELTA_BINARY_PACKED, data pages V1/V2,
+uncompressed and ZSTD pages. Delta encoding is supported for INT32/INT64 storage,
+including Date32 and integer-backed decimals. It uses bounded page views and can
+skip unselected values without materializing a decoded page. Block geometry,
+used widths, varints, padded body lengths and value/null counts are validated.
+Signed differences and reconstruction follow the format's modular arithmetic.
+Nested
+schemas remain unsupported. Other flat types may be omitted, including strings
+and booleans; requesting them fails. External column files, encryption,
+unsupported codecs/encodings and invalid ranges fail when their columns are
+opened. Omitted columns' data is not read. There is no statistics-based skipping. Files must remain
+unchanged while a scan or derived query exists. Queries are repeatable against
+the open file.
+
+Planning parses the footer with the private generated Thrift types and retains
+only the selected typed schema/ranges and row-group counts. It checks all schema/column
+paths and physical types, required schema attributes and row counts. Signed int64
+logical/converted annotations and metadata versions 1 and 2 are supported.
+Date32 uses INT32 with a legacy DATE annotation, a logical DATE annotation, or
+both consistently. Untagged INT32 and contradictory annotations are rejected.
+Decimals use INT32, INT64 or FIXED_LEN_BYTE_ARRAY widths 1–16, with validated
+precision/scale and consistent DECIMAL annotations. Variable BYTE_ARRAY decimals
+remain unsupported. Integer decimal scans retain four/eight-byte storage; fixed
+values decode signed big-endian bytes into four/eight/sixteen-byte storage.
+Projection expands private narrow decimal values to Arrow decimal128 before
+publication. A private scan-to-writer path can instead retain sealed narrow
+storage through direct-column projections, including filtered gathers, when
+precision is at most 18. This does not change public collection or streaming.
+See [decimal execution](design/decimals.md) for arithmetic semantics.
+The temporary generated metadata object, statistics and key/value metadata are
+discarded. Execution binds separate predicate and output
+column lists, remaps them once, and reads pages from their union. A count
+without column references uses metadata row counts. Each context owns one row
+group and exclusive cursors. Positional reads use the fixed I/O pool; one CPU
+invocation processes page slices and their kernels until it reaches 32K source
+rows, waits for I/O, or fills its output slot. Slices retain page boundaries;
+each is also capped by the remaining invocation budget. A
+compressed page can require decompression of more rows than the emitted batch.
+The private flat-column cursor uses page framing, level and dictionary decoders;
+it does not use Arrow's general ColumnReader or RecordBatch/builder path.
+There is no nested pool.
+
+Each selected column has a bounded range cursor. It initially reads 16 KiB for
+headers, then fetches the current page body plus up to 16 KiB of lookahead.
+The next read copies any unconsumed prefix into a new allocation before filling
+its remainder on the I/O pool. Every allocation is charged before reading; a
+single large page can still exceed Q. CPU work parses each header once, validates
+column bounds, and decompresses the body. It uses pinned generated Thrift types,
+with unused statistics strings skipped without allocating their contents.
+
+Required uncompressed PLAIN values become immutable buffer views. Slices stop
+at the earliest current page boundary across all selected columns. Page sizes
+need not match across columns. Output-only columns decode values after selection;
+all selected page bodies are fetched and decompressed before that selection.
+Compressed, nullable and dictionary values materialize into owned output buffers.
+Ordered output advances by original source row ranges, including ranges whose
+filter selects no rows. The cursor no longer uses libparquet's PageReader.
+
+Integer/date value loops select their 64/32-bit word width before processing
+rows. Date buffers retain four-byte storage through decoding, selected hydration,
+projection and Arrow interchange.
+
+Each context can hold one pending output morsel, plus the shared consumer slot.
+Output drains in file order, including empty filtered morsels. A context handling
+a large early group can reuse its slot while later groups wait. Reductions merge
+context-owned partials without imposing output order.
+
+Encoded input windows, decoded buffers and context descriptors share Q.
+Footer bytes contribute their
+serialized size to logical metadata accounting. Thrift/decoder object overhead,
+codec-internal allocations and standard-library plan storage are not precisely
+accounted. Delivered output owns its buffers independently of cursors.
+Cancellation drains accepted reads before cleanup; blocking filesystem reads
+cannot be interrupted by this implementation.
+
+A borrowed slice retains and charges its entire sealed input allocation once,
+including header lookahead. Delivering it transfers that allocation from Q to H
+even if the cursor still reads it. Small compressed pages can share a window;
+large pages retain their page plus lookahead. Report those physical allocations,
+not just logical value bytes, when comparing memory.
+
+Predicate-first hydration prepares filter columns, evaluates predicates, then
+prepares surviving rows from output-only columns. Filter-only columns are dropped.
+PLAIN payload values use direct addressing; optional fields decode definition
+levels to map logical rows to packed values. Dictionary fields decode and validate
+indices, fetching dictionary values only for survivors. Empty selections advance
+all cursors and validate consumed bytes/indices without copying payload values.
+Page decompression still occurs even if no row survives.
+
+If all output-only columns can borrow the current required-PLAIN slice, output
+retains those views and the kernels use the selection directly. Otherwise output
+columns are compacted together, including any filter columns needed by outputs.
+All-selected slices reuse decoded filter columns and use ordinary dense reads
+for other columns. These rules avoid copying already borrowable values just to
+compact them; there is no selectivity threshold or new public option.
+
+The two CPU phases exchange context-owned column spans, not owning batches or
+per-slice schema copies. Those descriptor views last until the next slice on that
+context; projected batches independently own their immutable buffers. Selection
+and decoding scratch are budgeted per context. Both phases complete within the
+same CPU invocation; bounded range I/O precedes them. Suspending hydration for
+deferred output-only payload I/O remains future work. Bounded buffering alone
+does not reduce the selected column bytes read.
+
+The local DuckDB reference implements this division in `EvaluateFilters` and
+`DecodeRemainingColumns` (`extension/parquet/parquet_reader.cpp` at pin
+`87ef6e10b6f7b1325e9c66154feb54b06c2445ba`), with selection-aware PLAIN decoding in
+`ColumnReader::DirectSelect`. Arrow's current within-page `Skip` decodes discarded
+values into scratch, so calling it is not sufficient for this goal.
+
+The reader's implementation and installed CMake component no longer depend on
+libarrow/libparquet. The private hybrid RLE decoder consumes definition levels
+and dictionary indices across arbitrary batch boundaries, with bounded loads
+and batch validation of dictionary references even for discarded rows. PLAIN
+dictionary pages remain immutable budgeted leases; their data pointer is resolved
+once per batch. The unpacker uses fixed-width word blocks and, on x86-64, SSE2
+widening for byte-aligned indices. Apple qualification remains separate.
+
+Zstandard 1.5.7 is linked statically. The reader's temporary codec
+workspace remains outside the budget ledger; page outputs stay budgeted. The
+minimal Thrift compact-protocol and memory-transport sources are compiled into
+Quixote's Parquet archive, with private namespaces and no external Thrift or
+Boost dependency. Tests and reference benchmarks still use the official SDK.
+See [build instructions](development.md) for the static codec package and
+standalone native/Python builds. Correctness and packaging checks do not
+establish a throughput improvement.
+
+## Bounded query output
+
+`query.sink_parquet(path, *, compression="zstd", row_group_rows=131072,
+page_rows=8192, overwrite=False, memory_limit=None, max_contexts=None)` executes
+the query and returns None after footer, close and publication complete. Native
+callers use `WriteParquet(query, path, ParquetWriteOptions, ExecutionOptions)`.
+Both entry points use the same scheduled sink. `max_contexts` limits producers
+and, independently, column preparation. Preparation is also capped by the number
+of columns and runtime CPU capacity; `max_contexts=1` is a serial encoding control.
+
+The writer supports flat required/nullable int64, Date32 and decimal128, PLAIN/adaptive-delta V2 pages, Zstandard level
+1 and explicit `compression="uncompressed"`. Row-group and page row counts must
+be positive, with page_rows no larger than row_group_rows. Schema names and
+nullability survive; Date32 output uses INT32 with DATE annotations. Decimal
+output uses INT32 at precision 1–9, INT64 at 10–18, and 16-byte big-endian
+FIXED_LEN_BYTE_ARRAY at 19–38, with both DECIMAL annotations
+and preserves precision/scale. Arrow
+field/schema metadata is omitted. Empty input produces
+a schema/footer with zero row groups. Dictionaries, statistics, nested types,
+encryption and remote output are outside this writer's scope.
+
+Preparation contexts encode separate columns of one row group in parallel,
+one page per invocation. Each owns its reusable page buffers and compression
+context. One additional context submits writes in column order to the runtime's
+existing I/O pool. These contexts add no threads. A slow write permits other CPU
+work to proceed. The sink retains one row group of input slices, at most one
+carry batch, P working or ready column chunks for P preparation contexts, and one
+in-flight chunk. The last column handoff releases that group's input slices;
+the next group can start while its write runs. Page buffers, chunk storage,
+row-group summaries and compression contexts share the query budget. Increasing
+preparation concurrency can require a larger budget. Footer summaries grow with the number
+of row groups; exhausting Q raises ResourceLimitError. The sink consumes batches
+without moving their bytes into caller-held results.
+
+Output uses an exclusive sibling temporary file. Successful close precedes atomic
+publication. The default refuses to replace an existing destination; overwrite=True
+replaces it only with a complete file. Failure or cancellation before publication
+removes temporary output after accepted I/O drains. Cancellation racing after
+publication may report CancelledError with a complete destination already present.
+This is a completion guarantee, not an fsync durability guarantee. Local filesystem
+writes cannot be interrupted while in progress. Python polls signals as collect()
+does and preserves producer exceptions through cancellation/drain.
+
+A scan can write an atomic replacement of its own input path with overwrite=True;
+its open input descriptor continues reading the original file. External mutation
+of the input contents remains unsupported.

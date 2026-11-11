@@ -1,0 +1,112 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "dev",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "QUIXOTE_DEVELOPER_MODE": true,
+        "BUILD_TESTING": true,
+        "QUIXOTE_BUILD_PYTHON": true,
+        "Python_EXECUTABLE": "${sourceDir}/.venv/bin/python"
+      }
+    },
+    {
+      "name": "asan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/asan-gcc",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer",
+        "QUIXOTE_DEVELOPER_MODE": true,
+        "BUILD_TESTING": true,
+        "QUIXOTE_BUILD_PYTHON": false
+      }
+    },
+    {
+      "name": "arrow",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build/arrow",
+      "cacheVariables": {
+        "QUIXOTE_BUILD_ARROW_ADAPTER": true,
+        "QUIXOTE_BUILD_PYTHON": false,
+        "Arrow_DIR": "$env{QUIXOTE_ARROW_PREFIX}/lib/cmake/Arrow"
+      }
+    },
+    {
+      "name": "parquet",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build/parquet",
+      "cacheVariables": {
+        "QUIXOTE_BUILD_PARQUET": true
+      }
+    },
+    {
+      "name": "tbb",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build/tbb",
+      "cacheVariables": {
+        "QUIXOTE_BUILD_TBB": true,
+        "TBB_DIR": "$env{QUIXOTE_TBB_PREFIX}/lib/cmake/TBB"
+      }
+    }
+  ],
+  "buildPresets": [
+    {"name": "parquet", "configurePreset": "parquet"},
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "arrow",
+      "configurePreset": "arrow"
+    },
+    {
+      "name": "tbb",
+      "configurePreset": "tbb"
+    }
+  ],
+  "testPresets": [
+    {"name": "parquet", "configurePreset": "parquet", "output": {"outputOnFailure": true}},
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "arrow",
+      "configurePreset": "arrow",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "tbb",
+      "configurePreset": "tbb",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

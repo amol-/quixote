@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "quixote/interchange.h"
+#include "quixote/error.h"
+#include "array_fixture.h"
+#include "c_producer.h"
+#include "failing_new.h"
+#include <cerrno>
+#include <cstring>
+#include <iostream>
+#include <latch>
+#include <thread>
+
+using namespace quixote;
+
+void ImportAndExport() {
+  auto counts = std::make_shared<CCounts>();
+  ArrowSchema schema{};
+  ArrowArray array{};
+  ProduceSchema(&schema, counts); ProduceArray(&array, counts);
+  const auto* original_values = array.children[0]->buffers[1];
+  {
+    auto batch = ImportArray(&schema, &array);
+    CHECK(!schema.release && !array.release);
+    CHECK(batch.schema().metadata == (Metadata{{"k", "v"}}));
+    CHECK(batch.schema().fields[0].metadata == (Metadata{{"k", "v"}}));
+    auto table = Table::FromBatches(batch.schema(), {batch});
+    CHECK(Values(table, 0) == (std::vector<Cell>{22, {}}));
+    CHECK(Values(table, 1) == (std::vector<Cell>{1, {}}));
+    ArrowSchema out_schema{}; ArrowArray out{};
+    ExportArray(batch, &out_schema, &out);
+    CHECK(out.children[0]->buffers[1] == original_values);
+    CHECK(out.children[0]->offset == 2 && out.children[1]->offset == 7);
+    out_schema.release(&out_schema);
+    out.release(&out);
+    CHECK(counts->arrays == 0);
+  }
+  CHECK(counts->arrays == 1 && counts->schemas == 1);
+}
+
+void DateArrays() {
+  int32_t values[]{17, INT32_MIN, -1, 0, 8766, INT32_MAX};
+  const void* buffers[]{nullptr, values};
+  ArrowSchema schema{"tdD", "day", nullptr, 0, 0, nullptr, nullptr,
+    [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+  ArrowArray array{5, 0, 1, 2, 0, buffers, nullptr, nullptr,
+    [](ArrowArray* a) { a->release = nullptr; }, nullptr};
+  auto input = ImportArray(&schema, &array);
+  CHECK(input.schema().fields[0].type == Type::Date32);
+  CHECK(Values(Table::FromBatches(input.schema(), {input})) ==
+        (std::vector<Cell>{INT32_MIN, -1, 0, 8766, INT32_MAX}));
+  ArrowSchema exported_schema{}; ArrowArray exported{};
+  ExportArray(input, &exported_schema, &exported);
+  CHECK(std::strcmp(exported_schema.children[0]->format, "tdD") == 0);
+  CHECK(exported.children[0]->offset == 1 && exported.children[0]->buffers[1] == values);
+  auto roundtrip = ImportArray(&exported_schema, &exported);
+  CHECK(Values(Table::FromBatches(roundtrip.schema(), {roundtrip})) ==
+        (std::vector<Cell>{INT32_MIN, -1, 0, 8766, INT32_MAX}));
+
+  for (const bool date64 : {false, true}) {
+    ArrowSchema bad_schema{date64 ? "tdm" : "tdD", "day", nullptr, 0, 0, nullptr, nullptr,
+      [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+    ArrowArray bad_array{2, 0, date64 ? 0 : INT64_MAX / 32, 2, 0, buffers, nullptr, nullptr,
+      [](ArrowArray* a) { a->release = nullptr; }, nullptr};
+    bool rejected = false;
+    try { (void)ImportArray(&bad_schema, &bad_array); }
+    catch (const EngineError& e) {
+      rejected = e.code() == (date64 ? ErrorCode::NotImplemented : ErrorCode::Invalid);
+    }
+    CHECK(rejected && bad_schema.release && bad_array.release);
+    bad_schema.release(&bad_schema); bad_array.release(&bad_array);
+  }
+}
+
+void RejectedOwnership() {
+  for (int scenario = 0; scenario < 9; ++scenario) {
+    auto counts = std::make_shared<CCounts>();
+    ArrowSchema schema{}; ArrowArray array{};
+    ProduceSchema(&schema, counts); ProduceArray(&array, counts);
+    switch (scenario) {
+      case 0: array.n_buffers = 3; break;
+      case 1: schema.children[0]->format = "+s"; break;
+      case 2: schema.children[0]->dictionary = schema.children[1]; break;
+      case 3: schema.children[0]->flags = 0; break; // Null at selected row 1.
+      case 4: array.children[0]->offset = INT64_MAX; break;
+      case 5: array.children[0]->buffers = nullptr; break;
+      case 7: array.children[0]->offset = INT64_MAX / 64; break;
+      case 8: array.children[1]->offset = INT64_MAX - 4; break;
+      case 6: schema.children[0]->metadata =
+        "\x01\0\0\0\x14\0\0\0" "ARROW:extension:name" "\x01\0\0\0" "v"; break;
+    }
+    bool rejected = false;
+    try { (void)ImportArray(&schema, &array); }
+    catch (const EngineError&) { rejected = true; }
+    CHECK(rejected);
+    CHECK(schema.release && array.release);
+    CHECK(counts->arrays == 0 && counts->schemas == 0);
+    schema.release(&schema); array.release(&array);
+    CHECK(counts->arrays == 1 && counts->schemas == 1);
+  }
+}
+
+void Streams() {
+  auto counts = std::make_shared<CCounts>();
+  ArrowArrayStream input{}; ProduceStream(&input, counts);
+  auto source = ImportStream(&input);
+  CHECK(!input.release && counts->pulls == 0);
+  auto runtime = Runtime::Make({1, 1, 65536}); Session session(runtime, 32768);
+  auto query = session.FromSource(source).Select({Col("x").Add(Lit(int64_t{1})).Alias("z")});
+  CHECK(counts->pulls == 0);
+  ArrowArrayStream stream{}; ExportStream(query.Stream(), &stream);
+  ArrowSchema schema{}; CHECK(stream.get_schema(&stream, &schema) == 0);
+  CHECK(std::strcmp(schema.children[0]->name, "z") == 0);
+  ArrowArray first{}, second{}, end{};
+  const auto status = stream.get_next(&stream, &first);
+  if (status) std::cerr << stream.get_last_error(&stream) << '\n';
+  CHECK(status == 0 && first.release);
+  CHECK(stream.get_next(&stream, &second) == 0 && second.release);
+  CHECK(stream.get_next(&stream, &end) == 0 && !end.release);
+  CHECK(counts->streams == 1 && counts->pulls == 3);
+  stream.release(&stream); runtime->Close();
+  int64_t value;
+  std::memcpy(&value, first.children[0]->buffers[1], 8); CHECK(value == 23);
+  CHECK((static_cast<const unsigned char*>(first.children[0]->buffers[0])[0] & 2) == 0);
+  schema.release(&schema); first.release(&first); second.release(&second);
+  CHECK(counts->arrays == 2);
+}
+
+void PrimitiveAndEmpty() {
+  for (bool boolean : {false, true}) {
+    for (int rows : {0, 1, 2}) {
+      int schemas = 0, arrays = 0;
+      ArrowSchema schema{boolean ? "b" : "l", "", nullptr, ARROW_FLAG_NULLABLE,
+        0, nullptr, nullptr, [](ArrowSchema* p) {
+          ++*static_cast<int*>(p->private_data); p->release = nullptr;
+        }, &schemas};
+      const int64_t ints[]{91, 18, 27};
+      const unsigned char bits[]{0b00000110};
+      const unsigned char validity[]{0b00000010};
+      const void* buffers[]{rows ? validity : nullptr, rows ? (boolean ? static_cast<const void*>(bits) : ints) : nullptr};
+      ArrowArray array{rows, -1, rows ? 1 : 0, 2, 0, buffers, nullptr, nullptr,
+        [](ArrowArray* p) { ++*static_cast<int*>(p->private_data); p->release = nullptr; }, &arrays};
+      {
+        auto batch = ImportArray(&schema, &array);
+        CHECK(batch.schema().fields[0].name == "value");
+        auto actual = Values(Table::FromBatches(batch.schema(), {batch}));
+        if (rows == 0) CHECK(actual.empty());
+        if (rows == 1) CHECK(actual == (std::vector<Cell>{boolean ? 1 : 18}));
+        if (rows == 2) CHECK(actual == (std::vector<Cell>{boolean ? 1 : 18, {}}));
+      }
+      CHECK(schemas == 1 && arrays == 1);
+    }
+  }
+}
+
+void AliasesAndChildMove() {
+  auto counts = std::make_shared<CCounts>();
+  ArrowSchema schema{}; ArrowArray array{};
+  ProduceSchema(&schema, counts); ProduceArray(&array, counts);
+  schema.children[1]->format = "l";
+  *array.children[1] = *array.children[0];
+  ArrowSchema exported_schema{}; ArrowArray exported{};
+  {
+    auto batch = ImportArray(&schema, &array);
+    auto runtime = Runtime::Make({1, 1, 65536}); Session session(runtime, 32768);
+    auto result = session.FromTable(Table::FromBatches(batch.schema(), {batch})).Collect();
+    CHECK(runtime->stats().imported_logical_bytes == 33); // Selected extent: 32 values + 1 validity, once.
+    ExportArray(result.batches()[0], &exported_schema, &exported);
+    runtime->Close();
+  }
+  CHECK(counts->arrays == 0);
+  // Move a child independently; release the root while keeping the child live.
+  {
+  auto child = ImportArray(exported_schema.children[0], exported.children[0]);
+  exported_schema.release(&exported_schema); exported.release(&exported);
+  CHECK(counts->arrays == 0);
+  CHECK(Values(Table::FromBatches(child.schema(), {child})) == (std::vector<Cell>{22, {}}));
+  }
+  CHECK(counts->arrays == 1);
+}
+
+void MetadataAndNames() {
+  Schema schema{{{"", Type::Int64, false, {{"field", std::string("v\0x", 3)}}}},
+                {{std::string("a\0b", 3), "table"}, {"same", "first"}, {"same", "second"}}};
+  auto batch = FixtureBatch(schema, {{17}});
+  ArrowSchema c_schema{}; ArrowArray array{};
+  ExportArray(batch, &c_schema, &array);
+  auto restored = ImportArray(&c_schema, &array);
+  CHECK(restored.schema() == schema);
+  CHECK(Values(Table::FromBatches(restored.schema(), {restored})) == (std::vector<Cell>{17}));
+}
+
+void FailedStreamImportAndClose() {
+  auto counts = std::make_shared<CCounts>();
+  ArrowArrayStream stream{}; ProduceStream(&stream, counts);
+  const auto original = stream.get_schema;
+  stream.get_schema = [](ArrowArrayStream*, ArrowSchema* out) {
+    static const char* unsupported = "u";
+    *out = {unsupported, "s", nullptr, 0, 0, nullptr, nullptr,
+            [](ArrowSchema* p) { p->release = nullptr; }, nullptr};
+    return 0;
+  };
+  bool rejected = false;
+  try { (void)ImportStream(&stream); }
+  catch (const EngineError& e) { rejected = e.code() == ErrorCode::NotImplemented; }
+  CHECK(rejected && stream.release && counts->streams == 0 && counts->pulls == 0);
+  stream.get_schema = original;
+  auto source = ImportStream(&stream);
+  CHECK(!stream.release);
+  source->RequestCancel();
+  CHECK(counts->streams == 1 && counts->pulls == 0);
+  source.reset();
+  CHECK(counts->streams == 1 && counts->schemas == 1);
+}
+
+void AllocationRollback() {
+  bool success = false;
+  // Fail each allocation in turn, through the final batch descriptor/control block.
+  for (int permitted = 0; permitted < 100 && !success; ++permitted) {
+    auto counts = std::make_shared<CCounts>();
+    ArrowSchema schema{}; ArrowArray array{};
+    ProduceSchema(&schema, counts); ProduceArray(&array, counts);
+    std::optional<Batch> batch;
+    bool failed = false;
+    FailNewAfter(permitted);
+    try { batch = ImportArray(&schema, &array); }
+    catch (const std::bad_alloc&) { failed = true; }
+    FailNewAfter(-1);
+    if (failed) {
+      CHECK(schema.release && array.release);
+      CHECK(counts->arrays == 0 && counts->schemas == 0);
+      schema.release(&schema); array.release(&array);
+    } else {
+      CHECK(!schema.release && !array.release && batch);
+      success = true;
+      batch.reset();
+    }
+    CHECK(counts->arrays == 1 && counts->schemas == 1);
+  }
+  CHECK(success && FailedNewCount() > 0);
+  auto batch = FixtureBatch({{{"x", Type::Int64, false}}}, {{11}});
+  success = false;
+  for (int permitted = 0; permitted < 100 && !success; ++permitted) {
+    ArrowSchema schema{}; ArrowArray array{};
+    bool failed = false;
+    FailNewAfter(permitted);
+    try { ExportArray(batch, &schema, &array); }
+    catch (const std::bad_alloc&) { failed = true; }
+    FailNewAfter(-1);
+    if (failed) CHECK(!schema.release && !array.release);
+    else {
+      CHECK(schema.release && array.release);
+      schema.release(&schema); array.release(&array); success = true;
+    }
+  }
+  CHECK(success);
+}
+
+void ErrorMapping() {
+  class Failure final : public BatchSource {
+   public:
+    explicit Failure(int code) : code(code) {}
+    const Schema& schema() const override { return schema_; }
+    std::optional<Batch> Next() override {
+      if (code == 7) throw std::bad_alloc();
+      if (code == 8) throw 17;
+      throw EngineError(static_cast<ErrorCode>(code), "specific source failure");
+    }
+    void RequestCancel() noexcept override {}
+    Schema schema_{{{"x", Type::Int64, true}}};
+    int code;
+  };
+  auto runtime = Runtime::Make({1, 1, 65536}); Session session(runtime, 32768);
+  const int expected[]{EINVAL, EINVAL, ENOMEM, ECANCELED, EIO, ENOSYS, EIO, ENOMEM, EIO};
+  for (int code = 0; code < 9; ++code) {
+    auto query = session.FromSource(std::make_shared<Failure>(code));
+    ArrowArrayStream stream{}; ExportStream(query.Stream(), &stream);
+    ArrowArray out{};
+    CHECK(stream.get_next(&stream, &out) == expected[code] && !out.release);
+    const std::string first = stream.get_last_error(&stream);
+    CHECK(!first.empty());
+    ArrowSchema schema{};
+    CHECK(stream.get_schema(&stream, &schema) == 0); schema.release(&schema);
+    CHECK(stream.get_next(&stream, &out) == expected[code] && !out.release);
+    CHECK(first == stream.get_last_error(&stream));
+    stream.release(&stream);
+  }
+}
+
+void CancelDuringForeignCall() {
+  struct Producer {
+    std::latch entered{1}, resume{1};
+    std::shared_ptr<CCounts> counts = std::make_shared<CCounts>();
+  } producer;
+  ArrowArrayStream stream{
+    [](ArrowArrayStream* s, ArrowSchema* out) {
+      ProduceSchema(out, static_cast<Producer*>(s->private_data)->counts); return 0;
+    },
+    [](ArrowArrayStream* s, ArrowArray* out) {
+      auto& p = *static_cast<Producer*>(s->private_data);
+      p.entered.count_down(); p.resume.wait();
+      ProduceArray(out, p.counts); return 0;
+    }, nullptr,
+    [](ArrowArrayStream* s) {
+      ++static_cast<Producer*>(s->private_data)->counts->streams; s->release = nullptr;
+    }, &producer};
+  auto source = ImportStream(&stream);
+  bool cancelled = false;
+  std::thread caller([&] {
+    try { (void)source->Next(); }
+    catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+  });
+  producer.entered.wait();
+  source->RequestCancel();
+  const auto releases_during_callback = producer.counts->streams.load();
+  producer.resume.count_down(); caller.join();
+  CHECK(releases_during_callback == 0 && cancelled);
+  CHECK(producer.counts->streams == 1 && producer.counts->arrays == 1);
+  source.reset(); CHECK(producer.counts->streams == 1 && producer.counts->schemas == 1);
+}
+
+void ThrowingReleaseIsContained() {
+  int schemas = 0, arrays = 0;
+  ArrowSchema schema{"l", "x", nullptr, 0, 0, nullptr, nullptr,
+    [](ArrowSchema* s) { ++*static_cast<int*>(s->private_data); throw 31; }, &schemas};
+  int64_t value = 7; const void* buffers[]{nullptr, &value};
+  ArrowArray array{1, 0, 0, 2, 0, buffers, nullptr, nullptr,
+    [](ArrowArray* a) { ++*static_cast<int*>(a->private_data); throw 32; }, &arrays};
+  ArrowSchema exported_schema{}; ArrowArray exported{};
+  {
+    auto batch = ImportArray(&schema, &array);
+    CHECK(!schema.release && !array.release && schemas == 1);
+    ExportArray(batch, &exported_schema, &exported);
+  }
+  CHECK(arrays == 0);
+  exported_schema.release(&exported_schema); exported.release(&exported);
+  CHECK(arrays == 1 && !exported.release);
+}
+
+void PrivateSinkStorageDoesNotExport() {
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  for (uint8_t width : {4, 8}) {
+    Schema schema{{{"amount", Type::Decimal128(9, 2), false, {}}}, {}};
+    auto storage = MutableBuffer::Allocate(budget, 16);
+    std::memset(storage.data(), 0x55, 16);
+    const int64_t value = 7;
+    std::memcpy(storage.data(), &value, width);
+    const Column column{std::move(storage).Freeze(), {}, 0, width};
+    const auto batch = MakeSinkBatch(budget, schema, 1, std::span(&column, 1));
+    ArrowSchema exported_schema{}; ArrowArray exported_array{};
+    bool rejected = false;
+    try { ExportArray(batch, &exported_schema, &exported_array); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Internal; }
+    const bool untouched = !exported_schema.release && !exported_array.release;
+    if (exported_schema.release) exported_schema.release(&exported_schema);
+    if (exported_array.release) exported_array.release(&exported_array);
+    CHECK(rejected && untouched);
+    CHECK(ledger->stats().held_bytes == 0);
+  }
+}
+int main() {
+  try { ImportAndExport(); DateArrays(); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
+        AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
+        CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport(); }
+  catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+}
