@@ -19,10 +19,11 @@ needed. The candidate matrix covers regular CPython 3.11–3.14:
 | Platform | Candidate target | Execution qualification |
 | --- | --- | --- |
 | Linux x86-64 | manylinux 2.28 | Repaired wheels tested in glibc 2.28 |
-| Apple Silicon | macOS 14.0+ arm64 | Repaired wheels tested natively on macOS 26.6.2 |
+| Apple Silicon | macOS 15.0+ arm64 (Sequoia) | Updated target qualification pending |
 
-The Apple floor follows required libc++ runtime symbols; execution on macOS 14
-itself has not been tested. Windows, Linux ARM, Intel Mac, free-threaded Python
+macOS 15 is the minimum supported target. Updated Apple wheels and execution on
+macOS 15 itself remain unqualified; earlier candidates were tested on macOS 26.6.2.
+Windows, Linux ARM, Intel Mac, free-threaded Python
 and Python 3.15 are not qualified. These are development candidates, not a final
 alpha release. Hosted release CI and final artifact qualification remain pending.
 
@@ -34,6 +35,24 @@ uv pip install --python .venv/bin/python pyarrow==26.0.0
 
 Polars 2.0.0 is also tested as a consumer. Neither library supplies execution
 kernels to Quixote.
+
+## Python from source
+
+If you do not have a wheel, use a source checkout or unpacked source
+archive. You need uv and a C/C++20 compiler. Run from the project root:
+
+```sh
+uv venv .venv --python 3.14
+uv pip install --python .venv/bin/python .
+uv pip install --python .venv/bin/python pyarrow==26.0.0
+uv run --no-project --python .venv/bin/python python -I examples/getting_started.py
+uv run --no-project --python .venv/bin/python python -I examples/parquet_roundtrip.py
+```
+
+The build installs CMake, Ninja and Python build tools in an isolated build
+environment as needed. The first example returns total **36** and rows **3**.
+The second writes temporary Parquet files, filters out a null, and returns
+`{"id": [1, 3], "value": [10, 30]}`.
 
 ## C++ SDK
 
@@ -51,7 +70,7 @@ cmake --build build/sdk --parallel 4
 cmake --install build/sdk --prefix "$PWD/prefix" --component Development
 ```
 
-Apple source builds default to macOS 14 and reject lower targets. Parquet carries
+Apple source builds default to macOS 15 and reject lower targets. Parquet carries
 its private static Zstd/Thrift implementation; no external codec prefix is needed.
 Follow the [C++ quickstart](cpp.md) to consume the installed prefix.
 

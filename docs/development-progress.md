@@ -4,6 +4,25 @@ Updated 2026-11-11. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Guide for people and agents.** The six-page guide now has a source-install
+path, a complete temporary-file Parquet round trip, simpler budget/error guidance
+and native Zensical `llms.txt`, per-page Markdown and full-guide exports. A clean
+Linux Python 3.14 source install runs both examples and the grouped query; all
+642 Python/tool checks pass. The source archive includes the new example and
+rebuilds the same 25 site files. Desktop/mobile navigation, search, Markdown copy
+and agent HTTP endpoints pass under a project subpath. Engine code is unchanged;
+new portable-wheel/Apple execution and deployment are separate gates.
+Hosted guide and source jobs pass. The Apple SDK build exposed the runner's
+older default C++ library; the workflow now selects Xcode 26.3 explicitly for
+SDK and wheel builds. Its hosted rerun remains pending.
+
+**Apple support floor.** Current source now requires macOS 15.0 (Sequoia),
+including standalone CMake, Python wheel builds and the release manifest.
+Native Apple tests reject macOS 14 through both cache and environment overrides;
+a default CMake build produces a Mach-O object with minimum OS 15.0.
+Earlier macOS 14 artifact records retain their original qualification scope.
+The updated Apple SDK/wheel cohort still needs hosted qualification.
+
 **Repository baseline and PR policy.** The user requested a single-commit
 `main` baseline from the current tree. The preceding 210-commit history ending
 at `ac84d8f` is retained locally at `refs/archive/pre-baseline-20261111`.

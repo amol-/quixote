@@ -18,6 +18,10 @@ uv run --no-sync zensical build --strict
 uv run --no-sync zensical serve
 ```
 
+The build also provides `llms.txt`, expanded Markdown for each page, and
+`llms-full.txt` for agents. Python and Parquet examples in the guide are runnable
+files under `examples/`.
+
 ```python
 import pyarrow as pa
 import quixote as qe
@@ -67,16 +71,18 @@ with a separate DuckDB tool, then execute through Quixote's installed query API.
 - [Provenance and qualification limits](docs/provenance.md)
 - [Development ledger](docs/development-progress.md)
 
-Development uses the feature branch in [wesm/quixote](https://github.com/wesm/quixote).
+Development uses feature branches and PRs against `main` in
+[wesm/quixote](https://github.com/wesm/quixote).
 Run `uv run --no-sync python scripts/workspace.py check` before building. Reuse
 the CMake preset directories; compilation uses a shared 8 GiB ccache. Completed
 research artifacts live in verified compressed bundles, rather than accumulated
 unpacked build trees. See [workspace upkeep](docs/development.md#workspace-upkeep).
 
 Local candidate wheels are qualified for regular CPython 3.11–3.14 on Linux
-x86-64 and native Apple Silicon. Targets are manylinux 2.28 and macOS 14;
-native Apple execution used macOS 26.6.2. Hosted CI and final alpha qualification
-remain pending. The numeric reader is qualified against an offline corpus from
+x86-64 and native Apple Silicon. Current source targets manylinux 2.28 and
+macOS 15 (Sequoia). Earlier Apple candidates targeted macOS 14 and ran on
+macOS 26.6.2; the new minimum needs fresh wheel qualification. Hosted CI and
+final alpha qualification remain pending. The numeric reader is qualified against an offline corpus from
 multiple writers, and the bounded writer is cross-read by Arrow, DuckDB and
 Polars. Broader throughput, parallel compressed writing and Apple performance
 work remain open. This numeric subset does not yet cover all TPC-H physical plans.
