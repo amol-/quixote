@@ -4,6 +4,35 @@ Updated 2026-11-11. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Installed SDK identity.** PR #2's initial hosted bundle job passed, but review
+identified that native test capsules did not cover the installed SDK
+payload. SDK producers now record the installed file inventory and hashes before
+relocation. Assembly requires that receipt and rejects missing or changed
+libraries/headers before copying, leaving no candidate on failure. Both platform
+fixtures reproduce the original gap and now reject all eight damage cases;
+missing receipts are rejected too. All 660 Python/tool checks pass. The real
+Linux producer passes both native suites and relocated consumers; its receipts
+match all 24 core and 31 Parquet installed files after relocation. Fresh hosted
+SDK inventories and bundle qualification remain required for this revision;
+earlier artifact identities and qualification scopes remain unchanged.
+
+**Hosted delivery and installable handoff.** PR #1 merged as `febc7da`.
+Its reviewed source `5dfa8ec` passed the complete wheel workflow
+([run 43081524918](https://github.com/wesm/quixote/actions/runs/43081524918)):
+eight CPython 3.11–3.14 wheels, both native SDK/relocated-consumer suites and the
+source-bound guide. Apple runs on macOS 15.8.2 with Xcode 26.3; Linux wheels run
+in glibc 2.28. The source SHA256 is `dfdf03d1a1b1805d44a579ddd427a5d8107bb4080c3adb5a7ddc6ca71f0935ee`.
+
+`scripts/release_bundle.py` now assembles these artifacts into one candidate
+with install instructions, source, wheels, relocated Parquet SDKs, examples,
+guide, receipts and file checksums. It reuses wheel validation, verifies native
+capsule hashes and refuses to replace an existing output. Failed assembly leaves
+no candidate directory. A Linux rehearsal installs from the bundle without an
+index, runs both Python examples and exact Q6 **19.0000** outside the checkout,
+and links the C++ example against its SDK (`total=36 rows=3`). The updated
+workflow emits `quixote-alpha-candidate`; that new assembly step still needs
+hosted execution. Existing performance gates and release approval remain open.
+
 **Guide for people and agents.** The six-page guide now has a source-install
 path, a complete temporary-file Parquet round trip, simpler budget/error guidance
 and native Zensical `llms.txt`, per-page Markdown and full-guide exports. A clean
