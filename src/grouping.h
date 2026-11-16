@@ -16,7 +16,6 @@
 // under the License.
 #pragma once
 #include "kernels.h"
-#include "group_index.h"
 #include <algorithm>
 
 namespace quixote::detail {
@@ -39,31 +38,36 @@ struct GroupScratch {
   std::pmr::vector<uint32_t> ids;
 };
 
-// No ownership per group: the fingerprint index maps to dense payload IDs.
+// No ownership per group: slots hold ID+1 (zero is empty); payloads are dense.
 // Only the owning execution context mutates this state until final merging.
 class GroupState {
  public:
   GroupState(std::pmr::memory_resource*, std::size_t keys, std::span<const Field> aggregates);
   uint32_t FindOne(int64_t value, uint8_t valid) {
     const auto hash = HashGroupKey(0, value, valid);
-    const auto found = index_.Find(hash, [&](uint32_t id) {
-      return keys_[id] == value && valid_[id] == valid;
-    });
-    if (found.id != GroupIndex::missing) return found.id;
-    return Insert({&value, 1}, {&valid, 1}, hash, found.slot);
+    if (slots_.empty()) Grow();
+    auto slot = hash & (slots_.size() - 1);
+    while (slots_[slot]) {
+      const auto id = slots_[slot] - 1;
+      if (keys_[id] == value && valid_[id] == valid) return id;
+      slot = (slot + 1) & (slots_.size() - 1);
+    }
+    return Insert({&value, 1}, {&valid, 1}, hash, slot);
   }
   uint32_t FindOrInsert(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash) {
-    const auto found = index_.Find(hash, [&](uint32_t id) {
+    if (slots_.empty()) Grow();
+    auto slot = hash & (slots_.size() - 1);
+    while (slots_[slot]) {
+      const auto id = slots_[slot] - 1;
       if (hashes_[id] == hash) {
         if (key_count_ == 1) {
-          return keys_[id] == key[0] && valid_[id] == valid[0];
+          if (keys_[id] == key[0] && valid_[id] == valid[0]) return id;
         } else if (std::equal(key.begin(), key.end(), Key(id).begin()) &&
-                   std::equal(valid.begin(), valid.end(), Valid(id).begin())) return true;
+                   std::equal(valid.begin(), valid.end(), Valid(id).begin())) return id;
       }
-      return false;
-    });
-    if (found.id != GroupIndex::missing) return found.id;
-    return Insert(key, valid, hash, found.slot);
+      slot = (slot + 1) & (slots_.size() - 1);
+    }
+    return Insert(key, valid, hash, slot);
   }
   void Merge(const GroupState&, std::size_t begin, std::size_t count);
   void Reset();
@@ -82,13 +86,14 @@ class GroupState {
   GroupScratch scratch;
  private:
   uint32_t Insert(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash, std::size_t slot);
+  void Grow();
   std::pmr::memory_resource* resource_;
   std::size_t key_count_, aggregate_count_;
   std::pmr::vector<int64_t> keys_;
   std::pmr::vector<uint8_t> valid_;
   std::pmr::vector<Accumulator> accumulators_;
   std::pmr::vector<uint64_t> hashes_;
-  GroupIndex index_;
+  std::pmr::vector<uint32_t> slots_;
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;
   std::size_t decimal_count_ = 0;
