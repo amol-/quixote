@@ -15,7 +15,7 @@
 namespace quixote {
 class Batch;
 namespace detail {
-enum class InvokeResult { Ready, Waiting, Finished, Cancelled };
+enum class InvokeResult { Ready, Waiting, OutputBlocked, Finished, Cancelled };
 class QueryState;
 struct QueryQueueLink {
   QueryState* previous = nullptr;
@@ -44,6 +44,7 @@ class QueryState {
   void RestrictWorkingMemory(uint64_t additional_bytes);
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
+  bool HasOutstandingIO(std::size_t context) const;
   void Cancel() noexcept;
   void Fail(std::exception_ptr error) noexcept;
   // The complete result was handed off; drain without resuming producers.

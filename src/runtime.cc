@@ -312,6 +312,7 @@ struct RuntimeState : MemoryObserver {
           switch (result) {
             case InvokeResult::Ready: context.phase = ExecutionContext::Phase::Ready; break;
             case InvokeResult::Waiting:
+            case InvokeResult::OutputBlocked:
               context.phase = context.wake_pending ? ExecutionContext::Phase::Ready : ExecutionContext::Phase::Waiting;
               break;
             case InvokeResult::Finished:
@@ -548,6 +549,12 @@ void QueryState::StartIO(std::size_t index, std::function<void()> body) {
     QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::context_ready, this, 0, index << 1);)
   }
   runtime_->Pump();
+}
+
+bool QueryState::HasOutstandingIO(std::size_t index) const {
+  std::lock_guard lock(runtime_->mutex);
+  const auto& context = (*contexts_)[index];
+  return context.io_pending || context.io_running;
 }
 
 void QueryState::Cancel() noexcept {

@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <future>
+#include <latch>
+#include <semaphore>
+#include <utility>
+#include "array_fixture.h"
+#include "join.h"
+#include "quixote/error.h"
+#include "runtime_factory.h"
+#include "quixote/query.h"
+
+using namespace quixote;
+
+namespace {
+using namespace quixote::detail;
+using namespace std::chrono_literals;
+
+class BlockingBuild final : public BatchSource {
+ public:
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    entered.set_value();
+    release.wait();
+    throw EngineError(ErrorCode::IO, "build read stopped");
+  }
+  void RequestCancel() noexcept override { if (!stopped.exchange(true)) release.count_down(); }
+  std::promise<void> entered;
+  std::latch release{1};
+  std::atomic<bool> stopped{false};
+ private:
+  const Schema schema_{{{"k", Type::Int64, false, {}}}, {}};
+};
+
+void CancelDuringBuild() {
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto source = std::make_shared<BlockingBuild>();
+  auto left = session.FromTable(Table::FromBatches(source->schema(),
+      {FixtureBatch(source->schema(), {{2}})}));
+  auto stream = left.Join(session.FromSource(source), {"k"}, {"k"}).Stream();
+  CHECK(source->entered.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  session.Cancel();
+  bool cancelled = false;
+  try { (void)stream.Next(); }
+  catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+  CHECK(cancelled && source->stopped);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Context zero builds from one row. Context one has already submitted the
+// next read and pauses in Next until the join starts probing the left stream.
+struct SlowTailScan final : ScanPlan {
+  Batch batch;
+  mutable std::binary_semaphore reading{0}, left_consumed{0};
+  mutable std::mutex tail_invocation;
+  std::once_flag resume_tail;
+  explicit SlowTailScan(Batch value) : batch(std::move(value)) {}
+  const Schema& schema() const override { return batch.schema(); }
+  struct State : ScanState {
+    const SlowTailScan& plan;
+    bool emitted = false;
+    explicit State(const SlowTailScan& plan) : plan(plan) {}
+    ScanResult Next(QueryState& query, std::size_t index, uint64_t, ScanWork& work) override {
+      if (index == 1) {
+        query.StartIO(index, [this] {
+          plan.reading.release();
+          std::lock_guard wait(plan.tail_invocation);
+        });
+        CHECK(plan.left_consumed.try_acquire_for(3s));
+        return {ScanStatus::Waiting, {}, 0};
+      }
+      if (emitted) return {ScanStatus::Finished, {}, 0};
+      CHECK(plan.reading.try_acquire_for(3s));
+      emitted = true;
+      work.read_bytes = 0;
+      return {ScanStatus::Ready, Columns(plan.batch), 1, 0};
+    }
+    std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override {
+      return {};
+    }
+    ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override {
+      throw std::logic_error("unexpected filter on build input");
+    }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>,
+      const ScanProjection&, std::size_t) const override {
+    return std::make_unique<State>(*this);
+  }
+};
+
+void LimitedBuildWithOutstandingIO() {
+  struct LeftSource final : BatchSource {
+    explicit LeftSource(Batch value) : batch(std::move(value)) {}
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override {
+      if (++calls == 1) return batch;
+      return {};
+    }
+    void RequestCancel() noexcept override {}
+    Batch batch;
+    std::atomic<int> calls{0};
+  };
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto left = std::make_shared<LeftSource>(FixtureBatch(schema, {{1, 2, 1}}));
+  auto right = std::make_shared<SlowTailScan>(FixtureBatch(schema, {{1}}));
+  auto input = std::make_shared<BoundPlan>(BindInput(schema));
+  auto join = BindJoin({std::make_shared<Input>(left), input},
+      {std::make_shared<Input>(right), std::make_shared<BoundPlan>(BindLimit(*input, 1))},
+      {"k"}, {"k"}, JoinType::Inner, {}, "_right");
+  auto output = std::make_shared<OutputState>();
+  auto runtime = MakeTestRuntime({2, 2, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto state = [&] {
+    auto pipeline = MakePipeline(std::make_shared<Input>(join->schema, join),
+        std::make_shared<BoundPlan>(BindInput(join->schema)), output, true, 2, 4 << 20);
+    return RuntimeAccess::Start(session, [left, right, body = std::move(pipeline.invoke)](
+        QueryState& query, std::size_t index) {
+      // Keep the tail I/O outstanding through its submitting CPU invocation,
+      // even if that invocation throws. Let only it try the next left read.
+      if (index == 1) {
+        std::lock_guard lock(right->tail_invocation);
+        return body(query, index);
+      }
+      const auto result = body(query, index);
+      if (result == InvokeResult::Ready && left->calls) {
+        std::call_once(right->resume_tail, [&] {
+          right->left_consumed.release();
+          std::lock_guard wait(right->tail_invocation);
+        });
+      }
+      return result;
+    }, {}, [output] { output->Fail(); }, 2);
+  }();
+  {
+    std::unique_lock lock(output->mutex);
+    CHECK(output->changed.wait_for(lock, 5s, [&] { return output->table || output->failed; }));
+    if (output->table) state->TransferOutput(*output->table);
+  }
+  state->FinishOutput();
+  state->Wait();
+  CHECK(Values(*output->table) == (std::vector<Cell>{1, 1}));
+  CHECK(left->calls == 2 && runtime->stats().working_live_bytes == 0);
+}
+
+void DuplicateChainBeforeLeftEOF(std::size_t workers, std::size_t contexts,
+                                 std::size_t left_rows, std::size_t duplicates) {
+  struct LeftSource final : BatchSource {
+    explicit LeftSource(Batch value) : batch(std::move(value)) {}
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override {
+      if (!std::exchange(sent, true)) return batch;
+      reading_eof.set_value();
+      release.wait();
+      return {};
+    }
+    void AllowEOF() noexcept { std::call_once(once, [&] { release.count_down(); }); }
+    void RequestCancel() noexcept override { AllowEOF(); }
+    Batch batch;
+    bool sent = false;
+    std::promise<void> reading_eof;
+    std::latch release{1};
+    std::once_flag once;
+  };
+  static thread_local Executor* created_cpu;
+  auto runtime = RuntimeAccess::Make({workers, 1, 32 << 20}, [](std::size_t threads) {
+    auto pool = MakeTestExecutor(threads);
+    created_cpu = pool.get();
+    return pool;
+  });
+  auto* cpu = std::exchange(created_cpu, nullptr);
+  Session session(runtime, 16 << 20);
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const Schema left_schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> ids(left_rows);
+  for (std::size_t i = 0; i < left_rows; ++i) ids[i] = i;
+  auto left = std::make_shared<LeftSource>(FixtureBatch(left_schema, {std::vector<Cell>(left_rows, 1), ids}));
+  auto right = session.FromTable(Table::FromBatches(schema,
+      {FixtureBatch(schema, {std::vector<Cell>(duplicates, 1)})}));
+  auto stream = session.FromSource(left).Join(right, {"k"}, {"k"}).Stream({.max_contexts = contexts});
+  CHECK(stream.WaitFor(3s));
+  // Leave the first public slot full until the producer runs out of CPU work.
+  cpu->Drain();
+  uint64_t rows = 0;
+  while (rows < left_rows * duplicates) {
+    CHECK(stream.WaitFor(3s));
+    auto batch = stream.Next();
+    CHECK(batch && batch->num_rows() > 0);
+    for (auto id : Values(Table::FromBatches(batch->schema(), {*batch}), 1)) {
+      CHECK(id == static_cast<int64_t>(rows / duplicates));
+      ++rows;
+    }
+  }
+  CHECK(rows == left_rows * duplicates);
+  CHECK(left->reading_eof.get_future().wait_for(3s) == std::future_status::ready);
+  left->AllowEOF();
+  CHECK(stream.WaitFor(3s) && !stream.Next());
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+void DuplicateChainAcrossBatches() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({4, 1, 32 << 20});
+  Session session(runtime, 8 << 20);
+  std::vector<Cell> keys(12000, 1);
+  std::vector<Cell> ids(keys.size());
+  for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = i;
+  const auto batch = FixtureBatch(schema, {keys, ids});
+  auto right = session.FromTable(Table::FromBatches(schema, {batch, batch, batch}));
+  auto left = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, {}}, {1, 2}})}));
+  auto query = left.Join(right, {"k"}, {"k"}, JoinType::Left);
+  {
+    auto stream = query.Stream();
+    uint32_t pairs = 0;
+    while (auto part = stream.Next()) {
+      CHECK(part->num_rows() <= 32768);
+      auto values = Values(Table::FromBatches(part->schema(), {*part}), 3);
+      for (auto value : values) {
+        if (pairs == 36000) CHECK(!value);
+        else CHECK(value == pairs % 12000);
+        ++pairs;
+      }
+    }
+    CHECK(pairs == 36001);
+  }
+  bool limited = false;
+  try { query.Collect({.memory_limit = 256 << 10}); }
+  catch (const EngineError& e) { limited = e.code() == ErrorCode::ResourceLimit; }
+  CHECK(limited && runtime->stats().working_live_bytes == 0);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  auto empty = right.Limit(0);
+  CHECK(left.Join(empty, {"k"}, {"k"}, JoinType::LeftAnti).Collect().num_rows() == 2);
+  CHECK(left.Join(empty, {}, {}, JoinType::Cross).Collect().num_rows() == 0);
+}
+}  // namespace
+
+int main() {
+  CancelDuringBuild();
+  LimitedBuildWithOutstandingIO();
+  DuplicateChainBeforeLeftEOF(1, 1, 2, 12000);
+  // Two contexts take turns on the worker. The later range must wait while
+  // the earlier range emits several batches of matches.
+  DuplicateChainBeforeLeftEOF(1, 2, 65536, 8);
+  DuplicateChainBeforeLeftEOF(2, 2, 65536, 8);
+  DuplicateChainAcrossBatches();
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+  for (std::size_t workers : {1, 4}) {
+    auto runtime = MakeTestRuntime({workers, 1, 32 << 20});
+    Session session(runtime, 16 << 20);
+    auto left = session.FromTable(Table::FromBatches(schema,
+        {FixtureBatch(schema, {{1, 2, {}, 1}, {10, 20, 30, 40}}, 3, true)}));
+    auto right = session.FromTable(Table::FromBatches(schema,
+        {FixtureBatch(schema, {{1, {}, 1}, {10, 12, 11}})}));
+    auto join = [&](JoinType type) { return left.Join(right, {"k"}, {"k"}, type); };
+    auto inner = join(JoinType::Inner).Sort({{"v"}, {"v_right"}}).Collect();
+    CHECK(Values(inner, 3) == (std::vector<Cell>{10, 11, 10, 11}));
+    CHECK(Values(inner, 1) == (std::vector<Cell>{10, 10, 40, 40}));
+    auto outer = join(JoinType::Left).Sort({{"v"}, {"v_right"}}).Collect();
+    CHECK(outer.schema().fields[3].nullable);
+    CHECK(Values(outer, 3) == (std::vector<Cell>{10, 11, {}, {}, 10, 11}));
+    CHECK(join(JoinType::LeftSemi).schema() == schema);
+    CHECK(Values(join(JoinType::LeftAnti).Sort({{"v"}}).Collect(), 1) ==
+          (std::vector<Cell>{20, 30}));
+    CHECK(left.Join(right, {}, {}, JoinType::Cross).Collect().num_rows() == 12);
+    CHECK(left.Join(right, {"k"}, {"k"}, JoinType::LeftSemi,
+                    Col("v").Less(Col("v_right"))).Collect().num_rows() == 1);
+  }
+}
