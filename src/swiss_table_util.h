@@ -23,6 +23,7 @@
 #include <memory_resource>
 #include <new>
 #include <type_traits>
+#include <utility>
 
 namespace quixote::detail::swiss_util {
 
@@ -37,25 +38,51 @@ template <typename T> void SafeStore(void* p, T value) {
 }
 inline bool GetBit(const uint8_t* bits, int i) { return bits[i / 8] & (1u << (i % 8)); }
 inline void ClearBit(uint8_t* bits, int i) { bits[i / 8] &= ~(1u << (i % 8)); }
-inline int CountSetBits(const uint8_t* bits, int offset, int count) {
-  assert(offset == 0);
+namespace bit_util {
+// Arrow util.cc scans whole words and skips unset bits. Mask the last word
+// without reading beyond the bitmap, including when selecting zero bits.
+template <typename Function>
+inline void VisitWords(int count, const uint8_t* bits, Function visit) {
+  int row = 0;
+  for (; count - row >= 64; row += 64)
+    visit(row, SafeLoadAs<uint64_t>(bits + row / 8), UINT64_MAX);
+  if (const int tail = count - row) {
+    uint64_t word = 0;
+    std::memcpy(&word, bits + row / 8, (tail + 7) / 8);
+    visit(row, word, UINT64_MAX >> (64 - tail));
+  }
+}
+
+inline int CountSetBits(const uint8_t* bits, int count) {
   int result = 0;
-  for (int i = 0; i < count / 8; ++i) result += std::popcount(bits[i]);
-  if (count % 8) result += std::popcount(unsigned(bits[count / 8] & ((1u << (count % 8)) - 1)));
+  VisitWords(count, bits, [&](int, uint64_t word, uint64_t mask) {
+    result += std::popcount(word & mask);
+  });
   return result;
 }
-namespace bit_util {
+
+template <typename Function>
+inline void VisitIndexes(int value, int count, const uint8_t* bits, Function visit) {
+  VisitWords(count, bits, [&](int row, uint64_t word, uint64_t mask) {
+    word = (value ? word : ~word) & mask;
+    while (word) {
+      visit(row + std::countr_zero(word));
+      word &= word - 1;
+    }
+  });
+}
+
 inline void bits_to_indexes(int value, int count, const uint8_t* bits,
                             int* num_indexes, uint16_t* indexes) {
   int n = 0;
-  for (int i = 0; i < count; ++i) if (GetBit(bits, i) == value) indexes[n++] = i;
+  VisitIndexes(value, count, bits, [&](int row) { indexes[n++] = row; });
   *num_indexes = n;
 }
 inline void bits_filter_indexes(int value, int count, const uint8_t* bits,
                                 const uint16_t* input, int* num_indexes,
                                 uint16_t* indexes) {
   int n = 0;
-  for (int i = 0; i < count; ++i) if (GetBit(bits, i) == value) indexes[n++] = input[i];
+  VisitIndexes(value, count, bits, [&](int row) { indexes[n++] = input[row]; });
   *num_indexes = n;
 }
 }  // namespace bit_util
@@ -69,9 +96,16 @@ class TempVectorStack {
       : resource_(resource), buffer_size_(EstimatedAllocationSize(bytes)),
         buffer_(::new (resource_->allocate(buffer_size_, alignof(uint64_t)))
                     uint8_t[buffer_size_]) {}
-  ~TempVectorStack() { resource_->deallocate(buffer_, buffer_size_, alignof(uint64_t)); }
+  ~TempVectorStack() {
+    if (buffer_) resource_->deallocate(buffer_, buffer_size_, alignof(uint64_t));
+  }
   TempVectorStack(const TempVectorStack&) = delete;
   TempVectorStack& operator=(const TempVectorStack&) = delete;
+  TempVectorStack(TempVectorStack&& other) noexcept
+      : resource_(other.resource_), buffer_size_(other.buffer_size_),
+        buffer_(std::exchange(other.buffer_, nullptr)) {
+    assert(other.top_ == 0);
+  }
   std::size_t AllocatedSize() const { return top_; }
  private:
   static std::size_t EstimatedAllocationSize(std::size_t bytes) {

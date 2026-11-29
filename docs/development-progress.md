@@ -1,6 +1,6 @@
 # Development status
 
-Updated 2026-11-16. Development uses feature branches and PRs against `main`.
+Updated 2026-11-19. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
@@ -8,12 +8,23 @@ Frozen source/binary manifests identify tested revisions. The
 and #8 are merged through `abe4d4c`, preserving the fingerprint/SSE2/NEON experiment,
 public-API benchmark and measured results. The final layer restores the original
 production lookup and compiles the experimental index only into its test.
-Quixote inherited Arrow's integer hashing, not Acero's batched SwissTable.
-The portable Acero batch lookup is now ported from the clean Arrow pin with
-context-owned PMR storage and existing exception contracts. It remains test-only
-until batch integration, x86/NEON kernels and whole-query measurements qualify it.
-The [design](design/group-index.md#acero-batch-lookup) records the source,
-minibatch integration, x86/NEON work and acceptance checks.
+PR #9 merged the portable Acero batch lookup as a standalone test.
+PR #10 connects it to ingestion and context merging and adds a NEON
+starting-block filter. The M4 three-way comparison puts NEON at 75–80% of
+the original throughput on low-cardinality single-key grouping and 119% on
+non-null tuples. Linux portable also regresses common single-key cases.
+See the [paired results](design/group-index.md#acero-integration-screen).
+The original lookup remains in `main` pending performance qualification.
+
+The follow-up on PR #10 bounds single-key staging to 1,024 rows and adds
+Acero's AVX2 starting-block filter. A 224 KiB GroupBy query now succeeds on
+both hosts. The revised candidate is 22–27% faster on non-null tuples on Linux
+and 39–40% faster on M4. Linux low-cardinality single keys still lose 17–24%
+and M4 skew loses 6–9%. See the
+[regression investigation](design/group-index.md#regression-investigation).
+Production SDK and wheel builds use the original lookup for ingestion and
+merging. Benchmark builds select SwissTable with
+`-DQUIXOTE_EXPERIMENTAL_ACERO_GROUPING=ON`.
 
 The experimental builds passed native Linux and M4 checks, including relocated SDK consumers and both
 installed host wheels: 685 Python/tool tests on Linux, 678 on M4 with seven
