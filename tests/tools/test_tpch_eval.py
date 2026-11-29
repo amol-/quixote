@@ -1,0 +1,373 @@
+"""Soundness tests for the TPC-H correctness, anti-cheat, and SIMD audit eval."""
+from __future__ import annotations
+
+import datetime as dt
+from decimal import Decimal
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.tpch.generate import _sql_string_literal
+from benchmarks.tpch.simd_audit import (
+    audit_build_simd,
+    audit_source_symmetry,
+    classify_x86_disassembly,
+)
+from benchmarks.tpch.spec import QuerySpec, TPCH_SPECS
+
+
+def _require_compare():
+    pa = pytest.importorskip("pyarrow")
+    from benchmarks.tpch.compare import compare_tables
+
+    return pa, compare_tables
+
+
+def _require_eval():
+    pa = pytest.importorskip("pyarrow")
+    qe = pytest.importorskip("quixote")
+    from benchmarks.tpch.eval import _execute_query, _verified_table_paths, verify_manifest
+
+    return pa, qe, _execute_query, _verified_table_paths, verify_manifest
+
+
+def test_all_22_specs_present():
+    assert set(TPCH_SPECS.keys()) == set(range(1, 23))
+    for qid, spec in TPCH_SPECS.items():
+        assert spec.query_id == qid
+        assert len(spec.tables) >= 1
+
+
+def test_compare_exact_decimal_and_scalar_mutations():
+    pa, compare_tables = _require_compare()
+    spec = TPCH_SPECS[6]
+    golden = pa.table({"revenue": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
+    assert compare_tables(golden, golden, spec).ok
+
+    # Same numeric value with wider precision still matches exact decimal equality.
+    same_val = pa.table({"revenue": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
+    assert compare_tables(same_val, golden, spec).ok
+
+    # Off by 0.0001 MUST fail (no float tolerance on decimals!).
+    wrong_dec = pa.table({"revenue": pa.array([Decimal("19.0001")], type=pa.decimal128(38, 4))})
+    res = compare_tables(wrong_dec, golden, spec)
+    assert not res.ok
+
+    # Values differing beyond Python's default 28-digit Decimal context MUST fail.
+    big_a = pa.table(
+        {"revenue": pa.array([Decimal("1234567890123456789012345.0001")], type=pa.decimal128(38, 4))}
+    )
+    big_b = pa.table(
+        {"revenue": pa.array([Decimal("1234567890123456789012345.0002")], type=pa.decimal128(38, 4))}
+    )
+    assert not compare_tables(big_a, big_b, spec).ok
+    assert compare_tables(big_a, big_a, spec).ok
+
+    # Float masquerading as decimal MUST fail!
+    wrong_type = pa.table({"revenue": pa.array([19.0], type=pa.float64())})
+    res = compare_tables(wrong_type, golden, spec)
+    assert not res.ok and "type family mismatch" in (res.error or "")
+
+    # NULL vs non-NULL MUST fail!
+    null_val = pa.table({"revenue": pa.array([None], type=pa.decimal128(38, 4))})
+    assert not compare_tables(null_val, golden, spec).ok
+
+    # Wrong column name MUST fail!
+    wrong_col = pa.table({"rev": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
+    assert not compare_tables(wrong_col, golden, spec).ok
+
+    # Extra row MUST fail!
+    extra_row = pa.table(
+        {"revenue": pa.array([Decimal("19.0000"), Decimal("19.0000")], type=pa.decimal128(38, 4))}
+    )
+    assert not compare_tables(extra_row, golden, spec).ok
+
+
+def test_compare_float_tolerance_and_strict_rejection():
+    pa, compare_tables = _require_compare()
+    spec = TPCH_SPECS[14]
+    golden = pa.table({"promo_revenue": pa.array([16.3807786264], type=pa.float64())})
+
+    within = pa.table({"promo_revenue": pa.array([16.3807786265], type=pa.float64())})
+    assert compare_tables(within, golden, spec).ok
+
+    outside = pa.table({"promo_revenue": pa.array([16.3808], type=pa.float64())})
+    assert not compare_tables(outside, golden, spec).ok
+
+    nan_table = pa.table({"promo_revenue": pa.array([float("nan")], type=pa.float64())})
+    assert not compare_tables(nan_table, golden, spec).ok
+
+
+def test_compare_order_by_and_tie_groups():
+    pa, compare_tables = _require_compare()
+    spec = QuerySpec(
+        query_id=3,
+        tables=("orders",),
+        order_by=(("revenue", True), ("o_orderdate", False)),
+        limit=10,
+    )
+    golden = pa.table(
+        {
+            "l_orderkey": pa.array([1, 2, 3], type=pa.int64()),
+            "revenue": pa.array([Decimal("200.00"), Decimal("100.00"), Decimal("100.00")], type=pa.decimal128(15, 2)),
+            "o_orderdate": pa.array([dt.date(1995, 1, 1), dt.date(1995, 1, 2), dt.date(1995, 1, 2)], type=pa.date32()),
+        }
+    )
+    assert compare_tables(golden, golden, spec).ok
+
+    # Swapping tied rows (same revenue & o_orderdate) MUST pass.
+    swapped_tie = pa.table(
+        {
+            "l_orderkey": pa.array([1, 3, 2], type=pa.int64()),
+            "revenue": pa.array([Decimal("200.00"), Decimal("100.00"), Decimal("100.00")], type=pa.decimal128(15, 2)),
+            "o_orderdate": pa.array([dt.date(1995, 1, 1), dt.date(1995, 1, 2), dt.date(1995, 1, 2)], type=pa.date32()),
+        }
+    )
+    assert compare_tables(swapped_tie, golden, spec).ok
+
+    # Violating DESC order MUST fail.
+    bad_order = pa.table(
+        {
+            "l_orderkey": pa.array([2, 1, 3], type=pa.int64()),
+            "revenue": pa.array([Decimal("100.00"), Decimal("200.00"), Decimal("100.00")], type=pa.decimal128(15, 2)),
+            "o_orderdate": pa.array([dt.date(1995, 1, 2), dt.date(1995, 1, 1), dt.date(1995, 1, 2)], type=pa.date32()),
+        }
+    )
+    res = compare_tables(bad_order, golden, spec)
+    assert not res.ok and "order violation" in (res.error or "")
+
+
+def test_compare_hugeint_decimal38_0_matches_int64():
+    pa, compare_tables = _require_compare()
+    spec = TPCH_SPECS[12]
+    golden = pa.table(
+        {
+            "l_shipmode": pa.array(["MAIL", "SHIP"], type=pa.string()),
+            "high_line_count": pa.array([Decimal(62), Decimal(66)], type=pa.decimal128(38, 0)),
+            "low_line_count": pa.array([Decimal(94), Decimal(99)], type=pa.decimal128(38, 0)),
+        }
+    )
+    actual = pa.table(
+        {
+            "l_shipmode": pa.array(["MAIL", "SHIP"], type=pa.string()),
+            "high_line_count": pa.array([62, 66], type=pa.int64()),
+            "low_line_count": pa.array([94, 99], type=pa.int64()),
+        }
+    )
+    assert compare_tables(actual, golden, spec).ok
+
+    wrong = pa.table(
+        {
+            "l_shipmode": pa.array(["MAIL", "SHIP"], type=pa.string()),
+            "high_line_count": pa.array([62, 67], type=pa.int64()),
+            "low_line_count": pa.array([94, 99], type=pa.int64()),
+        }
+    )
+    assert not compare_tables(wrong, golden, spec).ok
+
+
+def test_execute_query_rejects_non_quixote_bypass(tmp_path: Path):
+    pa, _, _execute_query, _, _ = _require_eval()
+
+    def cheating_builder(session, tables_dir):
+        return pa.table({"revenue": [Decimal("19.0000")]})
+
+    with pytest.raises(PermissionError, match="audited session"):
+        _execute_query(
+            cheating_builder,
+            tmp_path,
+            {(tmp_path / "lineitem.parquet").resolve()},
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="64 MiB",
+            query_memory_limit="32 MiB",
+        )
+
+
+def test_execute_query_rejects_from_arrow_golden_mutation_and_discarded_scan(tmp_path: Path):
+    pa, qe, _execute_query, _, _ = _require_eval()
+
+    golden_table = pa.table({"revenue": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
+    allowed = {(tmp_path / "lineitem.parquet").resolve()}
+
+    def from_arrow_cheat(session, tables_dir):
+        return session.from_arrow(golden_table)
+
+    with pytest.raises(PermissionError, match="from_arrow"):
+        _execute_query(
+            from_arrow_cheat,
+            tmp_path,
+            allowed,
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="64 MiB",
+            query_memory_limit="32 MiB",
+        )
+
+    def golden_scan_cheat(session, tables_dir):
+        return session.scan_parquet(tables_dir.parent / "golden" / "q06.parquet")
+
+    with pytest.raises(PermissionError, match="disallowed scan path"):
+        _execute_query(
+            golden_scan_cheat,
+            tmp_path,
+            allowed,
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="64 MiB",
+            query_memory_limit="32 MiB",
+        )
+
+    fixture = REPO_ROOT / "tests" / "fixtures" / "tpch_q6.parquet"
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    (tables / "lineitem.parquet").write_bytes(fixture.read_bytes())
+    allowed_tables = {(tables / "lineitem.parquet").resolve()}
+
+    def discarded_scan_cheat(session, tables_dir):
+        _ = session.scan_parquet(tables_dir / "lineitem.parquet", columns=["l_quantity"])
+        rt2 = qe.Runtime(cpu_threads=1, io_threads=1)
+        s2 = qe.Session(rt2)
+        return s2.from_arrow(golden_table)
+
+    with pytest.raises(PermissionError, match="audited session"):
+        _execute_query(
+            discarded_scan_cheat,
+            tables,
+            allowed_tables,
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="64 MiB",
+            query_memory_limit="32 MiB",
+        )
+
+    def wrapper_mutation_cheat(session, tables_dir):
+        q = session.scan_parquet(tables_dir / "lineitem.parquet", columns=["l_quantity"])
+        q._inner = None  # must be immutable and have no raw query handle
+        return q
+
+    with pytest.raises(AttributeError, match="immutable"):
+        _execute_query(
+            wrapper_mutation_cheat,
+            tables,
+            allowed_tables,
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="64 MiB",
+            query_memory_limit="32 MiB",
+        )
+
+
+def test_manifest_requires_selected_tables_and_matching_paths(tmp_path: Path):
+    _, _, _, _verified_table_paths, verify_manifest = _require_eval()
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    (tables / "lineitem.parquet").write_bytes(b"data")
+    # Missing required table entry must fail verification.
+    (tmp_path / "manifest.json").write_text(json.dumps({"scale": "0.01", "tables": {}, "queries": {}}))
+    with pytest.raises(ValueError, match="missing required table lineitem"):
+        verify_manifest(tmp_path, required_tables=("lineitem",))
+
+    # Manifest pointing a table to another file must fail path validation.
+    bad_manifest = {"tables": {"lineitem": {"file": "golden/q06.parquet"}}}
+    with pytest.raises(ValueError, match="path mismatch"):
+        _verified_table_paths(tmp_path, bad_manifest, ("lineitem",))
+
+
+def test_sql_string_literal_escapes_apostrophes():
+    assert _sql_string_literal("/tmp/John's-data/lineitem.parquet") == (
+        "'/tmp/John''s-data/lineitem.parquet'"
+    )
+
+
+def test_simd_audit_unverified_without_build_dir():
+    report = audit_build_simd(REPO_ROOT, None)
+    assert not report.ok
+    assert report.status == "unverified"
+
+
+def test_simd_audit_rejects_incomplete_object_directory(tmp_path: Path):
+    # An incomplete build dir missing required baseline and AVX2 objects MUST fail.
+    obj_dir = tmp_path / "CMakeFiles" / "quixote_core.dir" / "src"
+    obj_dir.mkdir(parents=True)
+    report = audit_build_simd(REPO_ROOT, tmp_path)
+    assert not report.ok
+    assert report.status == "fail"
+    assert any("missing required baseline object" in e for e in report.errors)
+
+
+def test_classify_x86_disassembly_rejects_avx1_and_catches_xmm_avx2():
+    # XMM-only AVX2 instruction must be detected as both AVX2 and a baseline VEX leak.
+    xmm_avx2 = "  10:\tc4 e2 79 59 c0\tvpbroadcastq %xmm0,%xmm0\n"
+    assert classify_x86_disassembly(xmm_avx2) == (1, 1)
+
+    # AVX1-only 256-bit float and permute ops must NOT satisfy AVX2, but MUST flag baseline VEX leak.
+    avx1_only = (
+        "  20:\tc5 f5 58 c2\tvaddpd %ymm2,%ymm1,%ymm0\n"
+        "  24:\tc4 e3 75 06 c1 20\tvperm2f128 $0x20,%ymm1,%ymm1,%ymm0\n"
+        "  2a:\tc4 e3 7d 05 c1 05\tvpermilpd $0x5,%ymm1,%ymm0\n"
+    )
+    assert classify_x86_disassembly(avx1_only) == (0, 3)
+
+    # Genuine AVX2 256-bit integer op satisfies AVX2 and flags baseline VEX leak.
+    avx2_int = "  2e:\tc5 ed 76 c1\tvpcmpeqd %ymm1,%ymm2,%ymm0\n"
+    assert classify_x86_disassembly(avx2_int) == (1, 1)
+
+    # Baseline SSE2 must have zero AVX2 and zero VEX leaks.
+    sse2_only = "  30:\t66 0f fe c1\tpaddd  %xmm1,%xmm0\n"
+    assert classify_x86_disassembly(sse2_only) == (0, 0)
+
+
+def test_neon_disassembly_matches_gnu_and_apple_otool():
+    from benchmarks.tpch.simd_audit import NEON_INSN_RE
+
+    gnu = "  40:\t4e218c00\tcmeq v0.2d, v0.2d, v1.2d\n"
+    apple = "0000000000000040\tcmeq.2d\tv0, v0, v1\n0000000000000044\tld1.16b\t{ v0 }, [x8]\n"
+    assert len(NEON_INSN_RE.findall(gnu)) == 1
+    assert len(NEON_INSN_RE.findall(apple)) == 2
+
+
+def test_verify_manifest_detects_tampering(tmp_path: Path):
+    _, _, _, _, verify_manifest = _require_eval()
+    tables = tmp_path / "tables"
+    golden = tmp_path / "golden"
+    tables.mkdir()
+    golden.mkdir()
+    f = tables / "lineitem.parquet"
+    f.write_bytes(b"original")
+    manifest = {
+        "scale": "0.01",
+        "tables": {"lineitem": {"file": "tables/lineitem.parquet", "sha256": "0" * 64}},
+        "queries": {},
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="corrupt table"):
+        verify_manifest(tmp_path, required_tables=("lineitem",))
+
+
+def test_simd_audit_detects_missing_neon_pair(tmp_path: Path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "fake_op_avx2.cc").write_text("#include <immintrin.h>\n")
+    (tmp_path / "src" / "fake_op.cc").write_text("// scalar only, no NEON\n")
+    gaps, errors = audit_source_symmetry(tmp_path)
+    assert errors == []
+    assert len(gaps) == 1
+    assert "fake_op_avx2.cc" in gaps[0]
+
+
+def test_simd_build_audit_when_dev_build_present():
+    dev_build = REPO_ROOT / "build" / "dev"
+    if not (dev_build / "CMakeFiles" / "quixote_core.dir" / "src").exists():
+        pytest.skip("build/dev not present")
+    report = audit_build_simd(REPO_ROOT, dev_build)
+    assert report.ok, f"SIMD audit failed: gaps={report.symmetry_gaps} errors={report.errors}"
+    assert report.baseline_leaks == {}
+    if report.platform_arch in ("x86_64", "amd64"):
+        assert len(report.avx2_objects) >= 3
+        assert all(count > 0 for count in report.avx2_objects.values())
