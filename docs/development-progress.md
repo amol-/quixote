@@ -4,6 +4,20 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Window functions.** C++ and Python queries can rank rows, read adjacent
+values and compute whole-partition or cumulative aggregates. Ordered aggregates
+include every peer of the current row. Windows retain their input within the
+query budget and emit at most 4,096 rows per batch. Frame reductions scan at
+most 4,096 input rows per scheduler turn. On a single worker, another query
+can run while a partition or peer group is still being reduced.
+
+On Linux x86-64 the staged `-O2` engine passed 44 CTests and 1,095 pytest
+cases. All 22 SF 0.1 goldens generated with DuckDB 2.0.1 matched at one and
+eight threads. The SIMD audit found zero x86 baseline leaks and zero NEON
+symmetry gaps. On `392c088`, the string-group release check passed in ten fresh
+processes, along with the installed SDK consumer, guide examples, typing check
+and strict docs build.
+
 **Grouped decimal sums and filtered date comparisons.** At TPC-H SF 1.0
 with eight CPU workers, Q01 fell from 32.39 to 30.42 ms on Linux x86-64
 and from 31.88 to 27.30 ms on Apple Silicon M4. Both candidates beat the

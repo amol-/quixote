@@ -4,6 +4,7 @@
 #include "runtime_factory.h"
 #include "pipeline.h"
 #include "sort.h"
+#include "window.h"
 #include <atomic>
 #include <future>
 #include <latch>
@@ -309,7 +310,75 @@ void MergeWorkspaceUsesQueryBudget() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+void WindowPeersAcrossBatches() {
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
+  auto query = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{2, 1}}), FixtureBatch(schema, {{1, {}, 2}})}));
+  auto result = query.Window({}, {{"k"}}, {Rank().Alias("r"), DenseRank().Alias("d"),
+      RowNumber().Alias("n"), CountRows().Alias("count"), Col("k").Lag().Alias("prev")}).Collect();
+  CHECK(Values(result, 1) == (std::vector<Cell>{1, 1, 3, 3, 5}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, 1, 2, 2, 3}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{1, 2, 3, 4, 5}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{2, 2, 4, 4, 5}));
+  CHECK(Values(result, 5) == (std::vector<Cell>{{}, 1, 1, 2, 2}));
+}
+
+void ShortQueryRunsDuringWindowReduction(bool ordered) {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session large(runtime, 8 << 20), small(runtime, 1 << 20);
+  constexpr size_t rows = 32768;
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> values(rows, 2);
+  values.front() = 1;
+  auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  channel->batch = FixtureBatch(schema, {values});
+  channel->finished = true;
+  std::vector<SortKey> order;
+  if (ordered) order.push_back({"x"});
+  // Supply the same sorted input that the upstream sort would publish.
+  auto plan = BindWindow(BindInput(schema), {}, order, {Col("x").Sum().Alias("s")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, channel), plan, output);
+  std::shared_ptr<QueryState> short_query;
+  size_t reduction_steps = 0, first_batch_step = 0, delivered = 0;
+  bool ran_before_first_batch = false;
+  auto query = RuntimeAccess::Start(large, [&](QueryState& state, size_t index) {
+    const bool reducing = !channel->batch;
+    if (reducing) ++reduction_steps;
+    auto result = invoke(state, index);
+    if (output->batch) {
+      if (!delivered) first_batch_step = reduction_steps;
+      const auto& batch = *output->batch;
+      const auto sums = Values(Table::FromBatches(batch.schema(), {batch}), 1);
+      for (auto sum : sums) {
+        CHECK(sum == (ordered && delivered == 0 ? 1 : 2 * rows - 1));
+        ++delivered;
+      }
+      output->batch.reset();
+    }
+    // Admit work after two post-EOF steps, with a frame needing eight quanta.
+    if (reduction_steps == 2) {
+      short_query = RuntimeAccess::Start(small, [&](QueryState&, size_t) {
+        ran_before_first_batch = delivered == 0;
+        return InvokeResult::Finished;
+      });
+    }
+    return result;
+  });
+  query->Wait();
+  CHECK(short_query);
+  short_query->Wait();
+  CHECK(ran_before_first_batch);
+  CHECK(first_batch_step >= rows / 4096);
+  CHECK(delivered == rows);
+}
+
 int main() {
+  ShortQueryRunsDuringWindowReduction(false);
+  ShortQueryRunsDuringWindowReduction(true);
+  WindowPeersAcrossBatches();
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
   TopKSpansOutputBatches();
