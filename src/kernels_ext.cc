@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels_ext.h"
+#include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
 #include <limits>
 
@@ -16,6 +17,39 @@ double Number(Int128 v, Type t) {
   return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
 }
 }  // namespace
+
+void GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends) {
+  ends[0] = 0;
+  for (size_t i = 0; i < selection.size(); ++i) {
+    int32_t pair[2];
+    std::memcpy(pair, offsets + 4 * size_t(selection[i]), 8);
+    const auto length = pair[1] - pair[0];
+    if (length > std::numeric_limits<int32_t>::max() - ends[i])
+      throw EngineError(ErrorCode::ResourceLimit, "UTF-8 data exceeds 32-bit offsets");
+    ends[i + 1] = ends[i] + length;
+  }
+}
+
+Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& column,
+                     std::span<const uint32_t> selection) {
+  if (selection.empty() || column.validity.size())
+    return MakeStrings(budget, selection.size(), [&](size_t i) { return StringAt(column, selection[i]); });
+  const auto* src = column.values.data();
+  const auto* offsets = column.offsets.data() + 4 * column.offset;
+  auto out_offsets = MutableBuffer::Allocate(budget, CheckedSize(selection.size() + 1, 4));
+  auto* ends = reinterpret_cast<int32_t*>(out_offsets.data());
+  GatherStringOffsets(offsets, selection, ends);
+  auto values = MutableBuffer::Allocate(budget, ends[selection.size()]);
+  auto* dest = values.data();
+  for (size_t i = 0; i < selection.size(); ++i) {
+    int32_t start;
+    std::memcpy(&start, offsets + 4 * size_t(selection[i]), 4);
+    auto length = ends[i + 1] - ends[i];
+    if (length == 1) dest[ends[i]] = src[start];
+    else if (length) std::memcpy(dest + ends[i], src + start, length);
+  }
+  return {std::move(values).Freeze(), {}, 0, 0, std::move(out_offsets).Freeze()};
+}
 
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
   if (to == Type::Float64) {
