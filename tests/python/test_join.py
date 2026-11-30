@@ -314,3 +314,84 @@ def test_compact_integer_build_with_holes_and_duplicates(workers):
         assert result["v"].to_pylist() == [None, None, 3, 32768, None, 65535]
         assert runtime.stats()["working_live_bytes"] == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
+
+
+def test_shared_projection_keeps_unused_expressions_lazy():
+    from decimal import Decimal
+
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        rows = session.from_arrow(pa.record_batch({"k": [1, 2]}))
+        overflow = qe.lit(Decimal("99999999999999999999999999999999999999")) + Decimal("1")
+        projected = rows.select("k", overflow.alias("unused"))
+        left = projected.select("unused", "k").select("k")
+        right = projected.select("k")
+        result = pa.table(left.join(right, "k", how="semi").collect())
+    assert result["k"].to_pylist() == [1, 2]
+
+
+def test_shared_one_shot_filter_below_pruned_projection():
+    from decimal import Decimal
+
+    batch = pa.record_batch({"k": [0, 1, 2]})
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        filtered = session.from_arrow(reader).filter(qe.col("k") > 0)
+        overflow = qe.lit(Decimal("9" * 38)) + Decimal("1")
+        projected = filtered.select("k", overflow.alias("unused"))
+        left = projected.select("k")
+        right = projected.select("k")
+        result = pa.table(left.join(right, "k", how="semi").collect())
+    assert result.to_pydict() == {"k": [1, 2]}
+
+
+def test_shared_projection_preserves_validity_only_count():
+    from decimal import Decimal
+
+    values = pa.array([Decimal("9" * 38), None, Decimal("0")], pa.decimal128(38, 0))
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        rows = session.from_arrow(pa.record_batch({"v": values}))
+        projected = rows.select((qe.col("v") + Decimal("1")).alias("v"))
+        left = projected.select(qe.col("v").count().alias("a"))
+        right = projected.select(qe.col("v").count().alias("b"))
+        assert pa.table(left.collect()).to_pydict() == {"a": [2]}
+        result = pa.table(left.join(right, how="cross").collect())
+    assert result.to_pydict() == {"a": [2], "b": [2]}
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_nested_shared_stream_retains_arrow_results(workers):
+    batches = [pa.record_batch({"k": [i, None], "v": [f"row-{i}", None]}) for i in range(64)]
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        source = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+        shared = session.from_arrow(source).filter(qe.col("k").is_not_null())
+        joined = shared.join(shared, "k", how="semi")
+        result = pa.table(joined.join(joined, "k", how="semi").stream())
+        assert runtime.stats()["working_live_bytes"] == 0
+    assert result.to_pydict() == {"k": list(range(64)), "v": [f"row-{i}" for i in range(64)]}
+
+
+@pytest.mark.parametrize("stage", ["group", "sort"])
+def test_self_join_after_projecting_a_one_shot_stage(stage):
+    batches = [pa.record_batch({"k": keys}) for keys in ([3, 1], [2, 3])]
+    reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        source = session.from_arrow(reader)
+        staged = source.group_by("k").agg() if stage == "group" else source.sort("k")
+        projected = staged.select("k")
+        result = pa.table(projected.join(projected, "k", how="semi").collect())["k"].to_pylist()
+    if stage == "group":
+        assert sorted(result) == [1, 2, 3]
+    else:
+        assert result == [1, 2, 3, 3]
+
+
+def test_shared_projection_charges_retained_arrow_buffers():
+    batch = pa.record_batch({"v": ["x" * 8192] * 4})
+    source = pa.RecordBatchReader.from_batches(batch.schema, [batch] * 128)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        projected = session.from_arrow(source).select("v", qe.lit(1).alias("one"))
+        count = projected.select(qe.col("v").count().alias("n"))
+        total = projected.select(qe.col("one").sum().alias("s"))
+        with pytest.raises(qe.ResourceLimitError):
+            total.join(count, how="cross").collect(memory_limit="1 MiB")
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
