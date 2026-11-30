@@ -4,6 +4,9 @@
 #include "column.h"
 #include "utf8.h"
 #include "kernels.h"
+#if defined(QUIXOTE_HAS_RLE_AVX2)
+#include "rle_avx2.h"
+#endif
 #include "../task_trace.h"
 #include "decimal.h"
 #include "vendor/parquet/parquet_types.h"
@@ -260,7 +263,13 @@ void ColumnReader::ReadValues(Word* out, int count) {
       while (count) {
         const auto n = std::min<int>(count, indices.size());
         ReadIndices(std::span(indices).first(n));
-        for (int i = 0; i < n; ++i) out[i] = decode(dictionary + std::size_t(indices[i]) * encoding_.bytes);
+#if defined(QUIXOTE_HAS_RLE_AVX2)
+        if (!encoding_.big_endian && sizeof(Word) == encoding_.bytes &&
+            (sizeof(Word) == 4 || sizeof(Word) == 8) && __builtin_cpu_supports("avx2"))
+          GatherAvx2(dictionary, indices.data(), reinterpret_cast<std::byte*>(out), n, sizeof(Word));
+        else
+#endif
+          for (int i = 0; i < n; ++i) out[i] = decode(dictionary + std::size_t(indices[i]) * encoding_.bytes);
         out += n; count -= n;
       }
     });
@@ -277,6 +286,8 @@ void ColumnReader::ReadIndices(std::span<uint32_t> out) {
 
 int ColumnReader::ReadLevels(int count, std::pmr::vector<int16_t>& levels) {
   if (!nullable_) return count;
+  // Callers inspect individual levels only when at least one value is null.
+  if (!legacy_levels_ && definitions_.ConsumeRepeated(1, count)) return count;
   levels.resize(count);
   if (legacy_levels_) {
     for (auto& level : levels) {
@@ -289,17 +300,29 @@ int ColumnReader::ReadLevels(int count, std::pmr::vector<int16_t>& levels) {
   return present;
 }
 
-Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels) {
+ColumnReader::ReadBuffers ColumnReader::ReserveRead(uint32_t count) const {
+  ReadBuffers buffers;
+  if (CanBorrow(count)) return buffers;
+  buffers.values = MutableBuffer::Allocate(budget_, std::size_t(count) * StorageWidth());
+  if (nullable_) {
+    auto definitions = definitions_;
+    if (legacy_levels_ || !definitions.ConsumeRepeated(1, count))
+      buffers.validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
+  }
+  return buffers;
+}
+
+Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers) {
   if (type_ == Type::Utf8) return ReadStrings(count, levels);
   switch (StorageWidth()) {
-    case 4: return ReadTyped<int32_t>(count, levels);
-    case 8: return ReadTyped<int64_t>(count, levels);
-    default: return ReadTyped<Int128>(count, levels);
+    case 4: return ReadTyped<int32_t>(count, levels, buffers);
+    case 8: return ReadTyped<int64_t>(count, levels, buffers);
+    default: return ReadTyped<Int128>(count, levels, buffers);
   }
 }
 
 template <class Word>
-Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels) {
+Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers& buffers) {
   if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet read count");
   if (borrowed_ && count <= static_cast<uint32_t>(page_left_)) {
     const auto bytes = std::size_t(count) * sizeof(Word);
@@ -311,14 +334,16 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
     rows_left_ -= count;
     return {std::move(values), {}, 0, PrivateWidth()};
   }
-  auto values = MutableBuffer::Allocate(budget_, std::size_t(count) * sizeof(Word));
+  auto values = buffers.values.size() ? std::move(buffers.values) :
+      MutableBuffer::Allocate(budget_, std::size_t(count) * sizeof(Word));
   auto* decoded = reinterpret_cast<Word*>(values.data());
   int present = ReadLevels(count, levels);
   const bool has_nulls = present != static_cast<int>(count);
   MutableBuffer validity;
   std::byte* valid = nullptr;
   if (has_nulls) {
-    validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
+    validity = buffers.validity.size() ? std::move(buffers.validity) :
+        MutableBuffer::Allocate(budget_, (count + 7) / 8);
     valid = validity.data();
     std::memset(valid, 0, validity.size());
   }
@@ -483,7 +508,8 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
 
 Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels) {
   if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet string row count");
-  auto present = ReadLevels(count, levels);
+  const auto present = ReadLevels(count, levels);
+  const bool has_nulls = static_cast<uint32_t>(present) != count;
   BudgetResource scratch(budget_);
   std::pmr::vector<uint32_t> indices(&scratch);
   if (dictionary_indices_) {
@@ -496,7 +522,7 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
   uint32_t next = 0;
   std::pmr::vector<StringValue> values(count, &scratch);
   for (size_t i = 0; i < count; ++i) {
-    if (nullable_ && !levels[i]) continue;
+    if (has_nulls && !levels[i]) continue;
     values[i] = dictionary_indices_ ? StringAt(string_dictionary_, indices[next++])
                                     : StringAt(strings_, string_index_++);
   }

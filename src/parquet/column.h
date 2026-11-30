@@ -27,22 +27,30 @@ class ZstdDecoder {
 // the prepared page, so hydration never performs I/O or crosses a page boundary.
 class ColumnReader {
  public:
+  struct ReadBuffers {
+    MutableBuffer values, validity;
+  };
   ColumnReader(std::shared_ptr<QueryBudget>, ZstdDecoder&,
       Type type, bool nullable, int64_t rows,
       Codec, ValueEncoding);
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes);
   bool decoding() const { return decoding_; }
-  Column Read(uint32_t count, std::pmr::vector<int16_t>& levels);
+  // Reserve decoded payloads without advancing the page. A validity buffer
+  // means Read may also need count entries of shared definition-level scratch.
+  ReadBuffers ReserveRead(uint32_t count) const;
+  Column Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers = {});
   Column ReadSelected(uint32_t count, std::span<const uint32_t> selection,
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   uint32_t BatchSize() const { return std::min<int32_t>(32768, page_left_); }
   bool CanBorrow(uint32_t count) const { return borrowed_ && count <= page_left_; }
+  uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
  private:
   void LoadPage(Page);
   void FinishPage(Page);
   template <class Word> void ReadValues(Word* out, int count);
-  template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels);
+  template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels,
+                                         ReadBuffers& buffers);
   template <class Word> Column ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,
       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels);
@@ -53,7 +61,6 @@ class ColumnReader {
   void ReadIndices(std::span<uint32_t> out);
   int ReadLevels(int count, std::pmr::vector<int16_t>& levels);
   uint8_t StorageWidth() const { return encoding_.bytes <= 4 ? 4 : encoding_.bytes <= 8 ? 8 : 16; }
-  uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
   std::shared_ptr<QueryBudget> budget_;
   ZstdDecoder& decoder_;
   Page encoded_;
