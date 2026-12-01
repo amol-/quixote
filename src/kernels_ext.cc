@@ -2,6 +2,7 @@
 #include "kernels_ext.h"
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
+#include <cmath>
 #include <limits>
 
 namespace quixote::detail {
@@ -9,6 +10,25 @@ namespace {
 double Number(Int128 v, Type t) {
   if (t.is_floating()) return FloatValue(v, t);
   return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
+}
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr Moments kUndefinedMoments{kNaN, kNaN};
+
+bool FiniteMoments(const Moments& m) {
+  return std::isfinite(m.mean) && std::isfinite(m.m2);
+}
+
+// Chan's merge for two nonempty partials. A singleton infinity has zero m2
+// until a second observation makes both moments undefined.
+Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count) {
+  if (!FiniteMoments(left) || !FiniteMoments(right)) return kUndefinedMoments;
+  const double delta = right.mean - left.mean;
+  if (!std::isfinite(delta)) return kUndefinedMoments;
+  const double weight = double(right_count) / (left_count + right_count);
+  left.mean += delta * weight;
+  left.m2 += right.m2 + delta * (delta * weight) * left_count;
+  return FiniteMoments(left) ? left : kUndefinedMoments;
 }
 
 bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
@@ -128,13 +148,14 @@ void Store(const BoundExpr& e, Int128 v, Accumulator& a, DecimalSum* d) {
     a.sum = static_cast<uint64_t>(v);
 }
 void UpdateStringExtremum(Op op, std::string_view candidate, Accumulator& state,
-                          StringExtrema& extrema) {
+                          AggregateStorage& aggregate_storage) {
   if (!state.count) {
-    state.sum = extrema.size();
-    extrema.emplace_back(candidate);
+    state.sum = aggregate_storage.strings.size();
+    aggregate_storage.strings.emplace_back(candidate);
     return;
   }
-  auto& winner = extrema[state.sum];
+  if (op == Op::AnyValue) return;
+  auto& winner = aggregate_storage.strings[state.sum];
   if (op == Op::Min ? candidate < winner : candidate > winner) winner.assign(candidate);
 }
 void AddDouble(Accumulator& a, double value) {
@@ -142,7 +163,7 @@ void AddDouble(Accumulator& a, double value) {
 }
 }  // namespace
 bool ExtendedOp(const BoundExpr& e) {
-  return e.op == Op::Cast || e.op == Op::Divide || e.op == Op::Negate ||
+  return e.op == Op::Cast || e.op == Op::Modulo || e.op == Op::Divide || e.op == Op::Negate ||
          (e.right &&
           (e.left->type.has_byte_offsets() || e.left->type.is_floating() || (e.left->type.integer_bits() && e.left->type != Type::Int64)));
 }
@@ -163,6 +184,13 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
     bool ok = true;
     if (e.op == Op::Cast) {
       ok = ConvertNumeric(a, type, e.type, v);
+    } else if (e.op == Op::Modulo) {
+      if (type == Type::Float32)
+        v = std::bit_cast<int32_t>(std::fmod(Float32Value(a), Float32Value(b)));
+      else if (type == Type::Float64)
+        v = std::bit_cast<int64_t>(std::fmod(FloatValue(a, type), FloatValue(b, type)));
+      else if (b == 0) ok = false;
+      else if (b != -1) v = a % b;
     } else if (type == Type::Float32) {
       float x = Float32Value(a), y = Float32Value(b);
       if (e.type == Type::Boolean)
@@ -210,13 +238,27 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
   }
 }
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
-                        DecimalSum* wide, StringExtrema& extrema) {
+                        DecimalSum* wide, AggregateStorage& aggregate_storage) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
   if (e.type.has_byte_offsets()) {
-    UpdateStringExtremum(e.op, *ReadString(v, row), a, extrema);
+    UpdateStringExtremum(e.op, *ReadString(v, row), a, aggregate_storage);
   } else {
     auto value = ReadLane(v, row);
-    if (e.op == Op::Min || e.op == Op::Max) {
+    if (IsVariance(e.op)) {
+      const auto x = Number(value, e.left->type);
+      if (!a.count) {
+        a.sum = aggregate_storage.moments.size();
+        aggregate_storage.moments.push_back({x, 0.});
+      } else {
+        auto& m = aggregate_storage.moments[a.sum];
+        const auto delta = x - m.mean;
+        m.mean += delta / (a.count + 1);
+        m.m2 += delta * (x - m.mean);
+        if (!FiniteMoments(m)) m = kUndefinedMoments;
+      }
+    } else if (e.op == Op::AnyValue) {
+      if (!a.count) Store(e, value, a, wide);
+    } else if (e.op == Op::Min || e.op == Op::Max) {
       if (!a.count || Extreme(e, value, Stored(e, a, wide))) Store(e, value, a, wide);
     } else if (e.left->type.is_floating())
       AddDouble(a, Number(value, e.left->type));
@@ -225,11 +267,22 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
   }
   ++a.count;
 }
-void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, StringExtrema& extrema,
-                   const Accumulator& b, const DecimalSum* other, const StringExtrema& source) {
+void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, AggregateStorage& aggregate_storage,
+                   const Accumulator& b, const DecimalSum* other, const AggregateStorage& source) {
   if (!b.count) return;
   if (e.type.has_byte_offsets()) {
-    UpdateStringExtremum(e.op, source[b.sum], a, extrema);
+    UpdateStringExtremum(e.op, source.strings[b.sum], a, aggregate_storage);
+  } else if (IsVariance(e.op)) {
+    const auto& from = source.moments[b.sum];
+    if (!a.count) {
+      a.sum = aggregate_storage.moments.size();
+      aggregate_storage.moments.push_back(from);
+    } else {
+      auto& m = aggregate_storage.moments[a.sum];
+      m = MergeMoments(m, a.count, from, b.count);
+    }
+  } else if (e.op == Op::AnyValue) {
+    if (!a.count) Store(e, Stored(e, b, other), a, wide);
   } else if (e.op == Op::Min || e.op == Op::Max) {
     auto value = Stored(e, b, other);
     if (!a.count || Extreme(e, value, Stored(e, a, wide))) Store(e, value, a, wide);
@@ -239,8 +292,19 @@ void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, StringE
     wide->Merge(*other);
   a.count += b.count;
 }
-Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum* wide) {
-  if (!a.count) return 0;
+Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum* wide,
+                      std::span<const Moments> moments) {
+  if (!AggregateValid(e.op, a)) return 0;
+  if (IsVariance(e.op)) {
+    const auto m2 = moments[a.sum].m2;
+    const bool sample = e.op == Op::VarSamp || e.op == Op::StddevSamp;
+    double variance = m2 / (a.count - sample);
+    if (e.op == Op::StddevSamp || e.op == Op::StddevPop) {
+      if (variance < 0 && std::isfinite(variance)) variance = 0.;
+      variance = std::sqrt(variance);
+    }
+    return std::bit_cast<int64_t>(variance);
+  }
   if (e.op != Op::Avg) return Stored(e, a, wide);
   double sum = std::bit_cast<double>(a.sum);
   if (!e.left->type.is_floating()) {
