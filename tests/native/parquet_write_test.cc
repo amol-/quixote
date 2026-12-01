@@ -8,6 +8,7 @@
 #include "parquet/write_metadata.h"
 #include "parquet/write_delta.h"
 #include "runtime.h"
+#include "utf8.h"
 #include <arrow/api.h>
 #include <arrow/io/file.h>
 #include <parquet/arrow/reader.h>
@@ -20,6 +21,7 @@
 #include <bit>
 #include <array>
 #include <filesystem>
+#include <fstream>
 #include <latch>
 #include <thread>
 #include <unistd.h>
@@ -398,6 +400,95 @@ void SlowAndFailedWrites(const std::filesystem::path& dir, std::size_t workers) 
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
     CHECK(std::filesystem::is_empty(dir));
   }
+}
+// An invalid value in group two must be found before ordered I/O completes
+// group one. A Table is a finite producer with known projection storage.
+void EncodeAcrossBlockedWrite(const std::filesystem::path& dir) {
+  const Schema schema{{{"amount", Type::Decimal128(9, 0), false, {}},
+                       {"x", Type::Int64, false, {}}}, {}};
+  WriteObservation observed;
+  auto input = Table::FromBatches(schema, {FixtureBatch(schema, {{3, 4}, {1, 2}}),
+                                           FixtureBatch(schema, {{7, 1000000000}, {5, 6}})});
+  auto runtime = RuntimeAccess::Make({4, 2, 128 << 20}, ObserveCpu);
+  Session session(runtime, 64 << 20);
+  const auto path = dir / "overlap.parquet";
+  std::ofstream(path) << "original";
+  auto operation = StartWrite(session.FromTable(input),
+      std::make_shared<ControlledFile>(OpenWriteFile(path.string(), true), observed),
+      {.row_group_rows=2, .page_rows=2}, {.max_contexts=4});
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (!observed.cancels && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  const bool encoded_while_blocked = observed.cancels.load() != 0;
+  observed.release.count_down();
+  bool rejected = false;
+  try { operation.Finish(); }
+  catch (const EngineError& error) {
+    rejected = error.code() == ErrorCode::Invalid;
+  }
+  CHECK(rejected && encoded_while_blocked && observed.finishes == 0);
+  std::string contents;
+  std::ifstream(path) >> contents;
+  CHECK(contents == "original" && std::filesystem::remove(path) && std::filesystem::is_empty(dir));
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+void FilteredSourceBackpressure(const std::filesystem::path& dir) {
+  WriteObservation observed;
+  class Source final : public BatchSource {
+   public:
+    explicit Source(WriteObservation& writes) : writes_(writes) {
+      auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+      auto batch = [&](size_t rows, size_t probe, size_t width) {
+        std::string predicate(probe, 'A'), value(width, 'a');
+        std::array<Column, 2> columns{
+            MakeStrings(budget, rows, [&](size_t) { return StringValue(predicate); }),
+            MakeStrings(budget, rows, [&](size_t) { return StringValue(value); })};
+        return MakeBatch(budget, schema_, rows, columns);
+      };
+      batches_.push_back(batch(256, 2, 3000));
+      auto small = batch(16, 2, 1);
+      batches_.insert(batches_.end(), 24, small);
+      batches_[10] = batch(16, 1 << 20, 1);
+    }
+    const Schema& schema() const override { return schema_; }
+    std::optional<Batch> Next() override {
+      if (pulls == 1) writes_.entered.wait();
+      const auto i = pulls++;
+      if (i == batches_.size()) return {};
+      return batches_[i];
+    }
+    void RequestCancel() noexcept override {}
+    std::atomic<size_t> pulls{0};
+   private:
+    WriteObservation& writes_;
+    Schema schema_{{{"predicate", Type::Utf8}, {"value", Type::Utf8}}};
+    std::vector<Batch> batches_;
+  };
+  auto source = std::make_shared<Source>(observed);
+  auto runtime = RuntimeAccess::Make({4, 2, 64 << 20}, ObserveCpu);
+  Session session(runtime, 17 << 20);
+  // The later filter needs 16 MiB of scratch. Its input never appears in the
+  // projected batch, whose two short strings give no bound on the next pull.
+  auto query = session.FromSource(source)
+      .Filter(Col("predicate").Lower().ByteLength().Greater(Lit(int64_t(0))))
+      .Select({Col("value").Upper().Alias("a"), Col("value").Upper().Alias("b")});
+  const auto path = dir / "filtered-budget.parquet";
+  auto operation = StartWrite(query,
+      std::make_shared<ControlledFile>(OpenWriteFile(path.string(), false), observed),
+      {.compression=ParquetCompression::Uncompressed, .row_group_rows=256, .page_rows=32}, {});
+  observed.entered.wait();
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (source->pulls < 5 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  const auto quiet = std::chrono::steady_clock::now() + 100ms;
+  while (source->pulls == 5 && std::chrono::steady_clock::now() < quiet)
+    std::this_thread::sleep_for(1ms);
+  const auto pulls = source->pulls.load();
+  observed.release.count_down();
+  operation.Finish();
+  CHECK(pulls <= 5 && source->pulls == 26 && runtime->stats().peak_working_bytes <= (17 << 20));
+  CHECK(parquet::ParquetFileReader::OpenFile(path.string())->metadata()->num_rows() == 640);
+  std::filesystem::remove(path);
 }
 void WideColumns(const std::filesystem::path& dir) {
   Schema schema;
@@ -778,6 +869,8 @@ int main() {
   char pattern[] = "quixote-parquet-write-XXXXXX"; CHECK(mkdtemp(pattern));
   const std::filesystem::path dir(pattern);
   struct Cleanup { std::filesystem::path p; ~Cleanup() { std::filesystem::remove_all(p); } } cleanup{dir};
+  FilteredSourceBackpressure(dir);
+  EncodeAcrossBlockedWrite(dir);
   CompactDecimalTranscode(dir);
   SelectedDecimalTranscode(dir);
   AdaptiveEncoding(dir);
