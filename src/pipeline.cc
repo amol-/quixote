@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "shared_subplan.h"
+#include "set_ops.h"
 #include "window.h"
 #include "sort.h"
 #include "runtime_filter.h"
@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 #include <numeric>
 #include <ranges>
@@ -22,6 +23,44 @@
 #include "quixote/error.h"
 
 namespace quixote::detail {
+size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target) {
+  if (count <= 1) return count;
+  struct ByteKey { size_t column, bytes; };
+  std::pmr::vector<ByteKey> keys(groups.scratch.ids.get_allocator().resource());
+  uint64_t row_bytes = 0;
+  const auto& fields = groups.plan.schema.fields;
+  for (size_t c = 0; c < fields.size(); ++c) {
+    const auto type = fields[c].type;
+    if (type.has_byte_offsets()) {
+      keys.push_back({c, 0});
+      row_bytes += sizeof(int32_t);
+    } else {
+      row_bytes += (ValueBitWidth(type) + 7) / 8;
+    }
+    ++row_bytes;  // Conservative allowance for validity, including the two count columns.
+  }
+  // Each offsets buffer also has a final entry. Even when a single group
+  // exceeds the target, its independently valid columns can form one batch.
+  const auto end_offsets = keys.size() * sizeof(int32_t);
+  uint64_t remaining = byte_target - std::min<uint64_t>(byte_target, end_offsets);
+  count = std::min<uint64_t>(count, std::max<uint64_t>(1, remaining / row_bytes));
+  if (keys.empty() || count == 1) return count;
+  for (size_t r = 0; r < count; ++r) {
+    if (row_bytes > remaining) return r;
+    remaining -= row_bytes;
+    const auto id = begin + r;
+    for (auto& [c, bytes] : keys) {
+      if (!groups.Valid(id)[c]) continue;
+      const auto length = groups.strings.Get(groups.Key(id)[c]).size();
+      if (length > remaining || length > std::numeric_limits<int32_t>::max() - bytes)
+        return std::max<size_t>(1, r);
+      remaining -= length;
+      bytes += length;
+    }
+  }
+  return count;
+}
+
 void OutputState::Fail() noexcept {
   std::optional<Batch> discard_batch;
   std::optional<Table> discard_table;
@@ -1217,6 +1256,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
+  size_t GroupBatchRows(const GroupState& groups, size_t begin, size_t end, size_t max_rows = 32768) const {
+    const auto count = std::min(max_rows, end - begin);
+    if (!output_->set_counts) return count;
+    const auto publishers = parallel_output_ ? locals_.size() : 1;
+    return SetCountBatchRows(groups, begin, count, SetBatchByteTarget(budget_->state()->limit / publishers));
+  }
+
   // Claim disjoint ranges of the finalized groups. OrderedBatches bounds
   // speculative output to one batch per context and retains slice order.
   InvokeResult PublishGroupSlice(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
@@ -1237,7 +1283,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& slice = group_slices_.back();
     auto& source = slice.source == groups_.size() ? *boundary_groups_ : groups_[slice.source];
     const auto begin = slice.begin;
-    const auto count = std::min<size_t>(32768, slice.end - begin);
+    const auto count = GroupBatchRows(*source.state, begin, slice.end);
     slice.begin += count;
     if (slice.begin == slice.end) {
       source.last_slice_claimed = slice.last;
@@ -1447,7 +1493,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     } else {
       std::lock_guard lock(output_->mutex);
       if (output_->batch) return InvokeResult::OutputBlocked;
-      const auto n = std::min<size_t>(1024, target.size() - position);
+      const auto n = GroupBatchRows(target, position, target.size(), 1024);
       auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, position, n) :
           std::optional(ReduceGroups(budget_, resource_.get(), plan, target, position, n));
       position += n;
@@ -1514,7 +1560,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     } else
 #endif
     if (group_output_ < end) {
-      const auto count = std::min<size_t>(32768, end - group_output_);
+      const auto count = GroupBatchRows(target, group_output_, end);
       auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, group_output_, count) :
           std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, group_output_, count));
       group_output_ += count;
@@ -1854,9 +1900,9 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
 // Flatten adjacent unions before creating channels. Unary plans between two
 // unions stay in place (a filter, limit or sort belongs to that branch).
 void UnionLeaves(const JoinChild& child, std::vector<JoinChild>& leaves) {
-  if (child.input->union_all && IsIdentityProjection(*child.plan, child.input->schema)) {
-    UnionLeaves(child.input->union_all->left, leaves);
-    UnionLeaves(child.input->union_all->right, leaves);
+  if (child.input->set_op && child.input->set_op->kind == SetKind::UnionAll && IsIdentityProjection(*child.plan, child.input->schema)) {
+    UnionLeaves(child.input->set_op->left, leaves);
+    UnionLeaves(child.input->set_op->right, leaves);
   } else {
     leaves.push_back(child);
   }
@@ -1920,10 +1966,17 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   const auto begin = stages.size();
-  if (input->union_all) {
+  if (input->set_op && input->set_op->kind != SetKind::UnionAll) {
+    auto counts = CountSetInputs(*input->set_op, input->schema);
+    auto groups = Channel(), rows = Channel();
+    groups->set_counts = true;
+    AppendStages(stages, counts.input, counts.plan, groups, false, contexts, limit);
+    stages.push_back({EmitSetRows(input->set_op->kind, input->schema, groups, rows), rows, begin});
+    input = std::make_shared<Input>(input->schema, rows);
+  } else if (input->set_op) {
     std::vector<JoinChild> leaves;
-    UnionLeaves(input->union_all->left, leaves);
-    UnionLeaves(input->union_all->right, leaves);
+    UnionLeaves(input->set_op->left, leaves);
+    UnionLeaves(input->set_op->right, leaves);
     // Count rows after a fused filter/project and before opening the next
     // branch. Other workers may still be delivering the prefix to Limit.
     std::optional<uint64_t> quota;
@@ -2058,7 +2111,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     std::span<const SharedProducer> producers) {
-  if (producers.empty() && !plan->upstream && !input->join && !input->union_all) {
+  if (producers.empty() && !plan->upstream && !input->join && !input->set_op) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
     if (input->source) pipeline.cancel_sources = [source = input->source, output] {
       if (output->source_claimed) source->RequestCancel();

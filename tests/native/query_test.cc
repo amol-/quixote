@@ -9,15 +9,18 @@
 #include <limits>
 #include <future>
 #include <thread>
+#include <unistd.h>
 
 #include "array_fixture.h"
 #include "decimal.h"
+#include "grouping.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "query.h"
 #include "runtime.h"
 #include "kernels.h"
 #include "pipeline.h"
+#include "set_ops.h"
 #include "string_ops.h"
 #include "utf8.h"
 
@@ -1450,8 +1453,172 @@ void NonfiniteStatisticalPartials() {
   }
 }
 
+void SetOperations() {
+  const Schema schema{{{"x", Type::Int64, true}}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  auto input = [&](std::vector<Cell> values) {
+    return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})}));
+  };
+  auto l = input({{}, {}, 7, 7, 7, 9, 9});
+  auto r = input({{}, 7, 7, 10});
+  auto sorted = [](const Query& q) {
+    auto values = Values(q.Collect());
+    std::ranges::sort(values);
+    return values;
+  };
+  CHECK(sorted(l.Intersect(r)) == (std::vector<Cell>{{}, 7}));
+  CHECK(sorted(l.Intersect(r, true)) == (std::vector<Cell>{{}, 7, 7}));
+  CHECK(sorted(l.Except(r)) == (std::vector<Cell>{9}));
+  CHECK(sorted(l.Except(r, true)) == (std::vector<Cell>{{}, 7, 9, 9}));
+}
+
+void SetCountGroupOffsetLimits() {
+  using namespace quixote::detail;
+  const Schema schema{{{"text", Type::Utf8}, {"bytes", Type::Binary()}, {"id", Type::Int64}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("text"), Col("bytes"), Col("id")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  BudgetResource resource(budget);
+  GroupState groups(&resource, plan, &resource);
+  KernelScratch scratch(&resource);
+  const std::string large(1 << 20, 'x');
+  constexpr size_t chunk = 8;
+  const auto data = MakeStrings(budget, chunk, [&](size_t) -> StringValue { return large; });
+  const auto nulls = MakeStrings(budget, chunk, [](size_t) -> StringValue { return {}; });
+  std::vector<Cell> ids(4096);
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = i;
+  const auto ordinals = FixtureBatch(Schema{{schema.fields.back()}}, {ids});
+  for (size_t start = 0; start < ids.size(); start += chunk) {
+    const bool text = start < 2048;
+    std::array columns{text ? data : nulls, text ? nulls : data, Columns(ordinals)[0]};
+    columns.back().offset = start;
+    AccumulateGroups(scratch, plan, columns, 0, chunk, {}, groups);
+  }
+  CHECK(groups.size() == 4096);
+  // Each half contains 2 GiB in one column. The middle slice fits one
+  // remaining text group and 2047 binary groups in independent offset buffers.
+  size_t start = 0;
+  for (size_t expected : {2047, 2048, 1}) {
+    const auto rows = SetCountBatchRows(groups, start, groups.size() - start, uint64_t{4} << 30);
+    CHECK(rows == expected);
+    start += rows;
+  }
+  CHECK(start == groups.size());
+  // These rows have their payloads in different columns but share one budget.
+  CHECK(SetCountBatchRows(groups, 2047, 3, 2 << 20) == 1);
+  CHECK(SetCountBatchRows(groups, 2047, 3, (2 << 20) + 1024) == 2);
+  const auto tail = ReduceGroups(budget, &resource, plan, groups, start - 1, 1);
+  CHECK(!StringAt(Columns(tail)[0], 0) && StringAt(Columns(tail)[1], 0) == large);
+}
+
+void SetOperationOffsetLimits() {
+  using namespace quixote::detail;
+  const Schema schema{{{"text", Type::Utf8}, {"bytes", Type::Binary()},
+                       {"left", Type::Int64}, {"total", Type::Int64}}};
+  const Schema count_schema{{schema.fields[2], schema.fields[3]}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
+  const std::string large(1 << 20, 'x');
+  const auto text = MakeStrings(budget, 2, [&](size_t row) -> StringValue {
+    return row == 0 ? std::string_view(large) : "short";
+  });
+  const auto binary = MakeStrings(budget, 2, [&](size_t row) -> StringValue {
+    return row == 1 ? std::string_view(large) : std::string_view("\0", 1);
+  });
+  for (auto kind : {SetKind::ExceptAll, SetKind::IntersectAll}) {
+    const auto counts = FixtureBatch(count_schema, {{4096, 4098}, kind == SetKind::ExceptAll
+        ? std::vector<Cell>{4096, 4100} : std::vector<Cell>{8192, 8194}});
+    const std::array columns{text, binary, Columns(counts)[0], Columns(counts)[1]};
+    const auto groups = MakeBatch(budget, schema, 2, columns);
+    // Inspect the actual gather selections without materializing 8 GiB of output.
+    SetRowCursor cursor;
+    std::array<size_t, 2> copies{};
+    std::pmr::vector<uint32_t> rows;
+    bool finished;
+    do {
+      finished = cursor.Select(groups, kind, uint64_t{64} << 30, rows);
+      CHECK(!rows.empty());
+      std::array<uint64_t, 2> payload{};
+      for (auto row : rows) {
+        CHECK(row < copies.size());
+        ++copies[row];
+        CHECK(copies[row] <= 4096);
+        for (size_t c = 0; c < payload.size(); ++c)
+          payload[c] += StringAt(columns[c], row)->size();
+      }
+      for (auto bytes : payload) CHECK(bytes <= INT32_MAX);
+    } while (!finished);
+    CHECK(copies[0] == 4096 && copies[1] == 4096);
+  }
+
+  // The row spans 2 GiB across 2048 columns, each backed by the same 1 MiB value.
+  Schema wide;
+  std::vector<Column> columns(2048, text);
+  for (size_t i = 0; i < columns.size(); ++i)
+    wide.fields.push_back({std::to_string(i), Type::Utf8});
+  auto wide_plan = BindInput(wide);
+  wide_plan.keys.swap(wide_plan.values);
+  wide_plan.aggregate = true;
+  BudgetResource resource(budget);
+  GroupState wide_groups(&resource, wide_plan, &resource);
+  KernelScratch scratch(&resource);
+  AccumulateGroups(scratch, wide_plan, columns, 0, 2, {}, wide_groups);
+  CHECK(wide_groups.size() == 2 && SetCountBatchRows(wide_groups, 0, 2, uint64_t{4} << 30) == 2);
+  CHECK(SetCountBatchRows(wide_groups, 0, 2, 4 << 20) == 1);
+  const auto counts = FixtureBatch(count_schema, {{2}, {2}});
+  wide.fields.insert(wide.fields.end(), count_schema.fields.begin(), count_schema.fields.end());
+  columns.insert(columns.end(), Columns(counts).begin(), Columns(counts).end());
+  const auto groups = MakeBatch(budget, wide, 1, columns);
+  SetRowCursor cursor;
+  std::pmr::vector<uint32_t> rows;
+  CHECK(!cursor.Select(groups, SetKind::ExceptAll, uint64_t{64} << 30, rows));
+  CHECK(rows.size() == 1 && rows[0] == 0);
+  CHECK(cursor.Select(groups, SetKind::ExceptAll, uint64_t{64} << 30, rows));
+  CHECK(rows.size() == 1 && rows[0] == 0);
+}
+
+void SetOperationSpill() {
+  const Schema schema{{{"x", Type::Int64, false}}};
+  auto directory = (std::filesystem::temp_directory_path() / "quixote-set-test-XXXXXX").string();
+  CHECK(mkdtemp(directory.data()));
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20, std::filesystem::canonical(directory)});
+  Session session(runtime, 4 << 20);
+  std::vector<Cell> values(100000);
+  for (size_t i = 0; i < values.size(); ++i) values[i] = i;
+  auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})}));
+  auto right = rows.Filter(Col("x").Less(Lit(int64_t{100})));
+  for (bool all : {false, true}) {
+    for (bool intersect : {false, true}) {
+      auto stream = (intersect ? right.Intersect(rows, all) : rows.Except(right, all)).Stream();
+      size_t count = 0;
+      while (auto b = stream.Next()) count += b->num_rows();
+      CHECK(count == (intersect ? 100 : 99900));
+      CHECK(runtime->stats().spilled_bytes == 0);
+    }
+  }
+  CHECK(runtime->stats().total_spilled_bytes > 0);
+  {
+    auto paused = std::make_shared<Source>(FixtureBatch(schema, {{1}}), true);
+    auto stream = rows.Intersect(session.FromSource(paused), true).Stream();
+    paused->entered.wait();
+    const auto live = runtime->stats().spilled_bytes;
+    session.Cancel();
+    bool cancelled = false;
+    try { (void)stream.Next(); }
+    catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+    stream.Close();
+    CHECK(live > 0 && cancelled);
+  }
+  CHECK(runtime->stats().spilled_bytes == 0);
+  CHECK(std::filesystem::is_empty(directory));
+  CHECK(std::filesystem::remove(directory));
+}
+
 int main() {
   try {
+    SetOperations();
+    SetCountGroupOffsetLimits();
+    SetOperationOffsetLimits();
+    SetOperationSpill();
     NonfiniteStatisticalPartials();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();

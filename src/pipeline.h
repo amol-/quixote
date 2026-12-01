@@ -11,10 +11,11 @@
 
 namespace quixote::detail {
 struct JoinPlan;
-struct UnionPlan;
+struct SetPlan;
 struct SourceReplay;
 struct OutputState;
 struct SharedResult;
+size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target);
 struct Input {
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
@@ -25,8 +26,8 @@ struct Input {
       : schema(std::move(value)), join(std::move(plan)) {}
   Input(Schema value, std::shared_ptr<SharedResult> replay)
       : schema(std::move(value)), shared(std::move(replay)) {}
-  Input(Schema value, std::shared_ptr<const UnionPlan> plan)
-      : schema(std::move(value)), union_all(std::move(plan)) {}
+  Input(Schema value, std::shared_ptr<const SetPlan> plan)
+      : schema(std::move(value)), set_op(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
   std::shared_ptr<const JoinPlan> join;
   bool ClaimSource() { return !source->used_.exchange(true); }
@@ -35,7 +36,7 @@ struct Input {
   std::shared_ptr<BatchSource> source;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
-  std::shared_ptr<const UnionPlan> union_all;
+  std::shared_ptr<const SetPlan> set_op;
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };
@@ -48,6 +49,8 @@ struct OutputState {
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
+  // Internal set counts materialize one group per distinct input row.
+  bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
   std::optional<SinkProducerBound> producer_bound;
