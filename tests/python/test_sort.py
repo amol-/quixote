@@ -346,3 +346,41 @@ def test_external_sort_mixed_keys_across_runs(tmp_path, workers, with_price):
         assert rt.stats()["total_spilled_bytes"] > rt.stats()["peak_spilled_bytes"] > 0
         assert rt.stats()["spilled_bytes"] == 0
         assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("rows,offset", [(100, 500), (32, 2016), (32, 2017),
+                                          (100, 8192), ((1 << 64) - 1, 8188)])
+def test_stable_sort_with_offset(rows, offset):
+    keys = [None if i % 8 == 0 else i % 5 for i in range(8193)]
+    table = pa.table({"k": keys, "id": range(len(keys))})
+    expected = sorted(range(len(keys)), key=lambda i: (keys[i] is not None, -(keys[i] or 0)))
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
+        ordered = session.from_arrow(table.to_reader(max_chunksize=221)).sort(
+            "k", descending=True, nulls_first=True)
+        assert pa.table(ordered.limit(rows, offset).stream())["id"].to_pylist() == expected[offset:offset+rows]
+
+
+def test_offset_heap_fits_budget_that_cannot_hold_full_index():
+    data = pa.record_batch({"k": range(131072)})
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        ordered = session.from_arrow(data).sort("k", descending=True)
+        result = pa.table(ordered.limit(100, 500).collect(memory_limit="1 MiB"))
+        assert result["k"].to_pylist() == list(range(130571, 130471, -1))
+        with pytest.raises(qe.ResourceLimitError):
+            ordered.collect(memory_limit="1 MiB")
+
+
+@pytest.mark.parametrize("rows,offset", [(1300, 32), (128, 1900)])
+def test_offset_applies_after_merging_spilled_topk_runs(tmp_path, rows, offset):
+    # A 128 KiB grant admits at most 1024 indexed rows per run. Feed small
+    # batches so a run ends before the larger offset. Ties cross run boundaries.
+    n = 32768
+    keys = [(i * 19) % 31 for i in range(n)]
+    table = pa.table({"key": keys, "id": range(n)})
+    expected = sorted(range(n), key=keys.__getitem__)[offset:offset + rows]
+    with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as session:
+        query = session.from_arrow(table.to_reader(max_chunksize=128)).sort("key").limit(rows, offset)
+        actual = pa.table(query.stream(memory_limit="128 KiB"))
+        assert actual["id"].to_pylist() == expected
+        assert rt.stats()["total_spilled_bytes"] > rt.stats()["peak_spilled_bytes"] > 0
+        assert rt.stats()["spilled_bytes"] == 0
