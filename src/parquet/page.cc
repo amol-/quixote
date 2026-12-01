@@ -86,6 +86,30 @@ void PageInput::AdvanceRead(std::size_t bytes) {
 }
 
 bool PageInput::Prepare(uint64_t skip_rows) {
+  if (locations_.empty()) return PreparePage(skip_rows);
+  const auto& loc = locations_.front();
+  const bool data = offset_ == loc.offset;
+  // Bound every read (including lookahead) to the current indexed page.
+  remaining_ = data ? loc.size : loc.offset - offset_;
+  if (remaining_ <= 0) Invalid("Parquet page index disagrees with data offset");
+  if (data && skip_rows >= uint64_t(loc.rows)) {
+    page_ = {};
+    page_.skipped = true;
+    page_.num_values = loc.rows;
+    page_bytes_ = loc.size;
+    return true;
+  }
+  if (data && !window_.size()) { Request(loc.size); return false; }
+  if (!PreparePage(skip_rows)) return false;
+  if (page_bytes_ != remaining_ ||
+      (data ? page_.num_values != loc.rows || (page_.type != parquet_format::PageType::DATA_PAGE &&
+                                              page_.type != parquet_format::PageType::DATA_PAGE_V2)
+            : page_.type != parquet_format::PageType::DICTIONARY_PAGE))
+    Invalid("Parquet page disagrees with offset index");
+  return true;
+}
+
+bool PageInput::PreparePage(uint64_t skip_rows) {
   if (pending()) throw EngineError(ErrorCode::Internal, "page input resumed before read completion");
   if (!header_bytes_) {
     if (!window_.size()) { Request(kLookahead); return false; }
@@ -166,6 +190,7 @@ Page PageInput::Take() {
     page_.backing_bytes = backing_bytes_;
   }
   window_ = window_.size() > page_bytes_ ? window_.Slice(page_bytes_, window_.size() - page_bytes_) : Buffer{};
+  if (!locations_.empty() && locations_.front().offset == offset_) locations_ = locations_.subspan(1);
   offset_ += page_bytes_;
   remaining_ -= page_bytes_;
   header_bytes_ = page_bytes_ = 0;

@@ -3,6 +3,7 @@
 #include "integer.h"
 #include "file.h"
 #include "scan_predicate.h"
+#include "runtime_filter.h"
 #include "quixote/error.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
@@ -157,13 +158,14 @@ const BoundExpr* LiteralBound(const BoundExpr* e) {
 
 // nullopt also fences expressions which might raise an evaluation error.
 // Conjuncts after that fence cannot be used to suppress evaluation.
+template<class StatsAt>
 std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
-                            const RowGroup& group, std::span<const size_t> filters) {
+                            int64_t rows, std::span<const size_t> columns, const StatsAt& stats_at) {
   const bool negated = expr.op == Op::Not;
   const auto& term = negated ? *expr.left : expr;
   if (term.op == Op::Column && term.type == Type::Boolean) {
-    const auto& stats = group.columns[filters[term.column]];
-    if (stats.null_count == group.rows) return false;
+    const auto& stats = stats_at(term.column);
+    if (stats.null_count == rows) return false;
     const auto& bound = negated ? stats.lower : stats.upper;
     return !bound || bound->front() != (negated ? 1 : 0);
   }
@@ -171,12 +173,12 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     // A negated string predicate still rejects nulls. Keep later bounds
     // available even when the footer cannot decide which strings match.
     if (auto term = StringPredicate::Bind(expr))
-      return group.columns[filters[term->column]].null_count != group.rows;
+      return stats_at(term->column).null_count != rows;
     return {};
   }
   if (expr.op == Op::And || expr.op == Op::Or) {
-    auto a = Matches(*expr.left, file, group, filters);
-    auto b = Matches(*expr.right, file, group, filters);
+    auto a = Matches(*expr.left, file, rows, columns, stats_at);
+    auto b = Matches(*expr.right, file, rows, columns, stats_at);
     if (!a || !b) return {};
     return expr.op == Op::And ? *a && *b : *a || *b;
   }
@@ -195,21 +197,21 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   bool reversed = physical(expr.left.get())->op != Op::Column;
   const auto* column = physical(reversed ? expr.right.get() : expr.left.get());
   if (!column || column->op != Op::Column) return {};
-  size_t c = filters[column->column];
-  const auto& stats = group.columns[c];
+  const auto& stats = stats_at(column->column);
   if (expr.op == Op::IsNull) return stats.null_count != 0;
-  if (expr.op == Op::IsNotNull) return stats.null_count != group.rows;
+  if (expr.op == Op::IsNotNull) return stats.null_count != rows;
   const bool comparison = expr.op == Op::Less || expr.op == Op::LessEqual ||
                           expr.op == Op::Equal || expr.op == Op::NotEqual;
-  if (expr.op == Op::StartsWith || expr.op == Op::EndsWith || expr.op == Op::Contains || expr.op == Op::Like)
-    return stats.null_count != group.rows;
-  if (!comparison && expr.op != Op::IsIn) return {};
+  const bool starts_with = expr.op == Op::StartsWith && column->type.has_byte_offsets();
+  if (expr.op == Op::EndsWith || expr.op == Op::Contains || expr.op == Op::Like)
+    return stats.null_count != rows;
+  if (!comparison && expr.op != Op::IsIn && !starts_with) return {};
   const auto* operand = reversed ? expr.left.get() : expr.right.get();
   if (comparison && operand->op == Op::Column)
-    return stats.null_count != group.rows && group.columns[filters[operand->column]].null_count != group.rows;
+    return stats.null_count != rows && stats_at(operand->column).null_count != rows;
   operand = LiteralBound(operand);
   if (comparison && !operand) return {};
-  if (stats.null_count == group.rows) return false;
+  if (stats.null_count == rows) return false;
   const auto type = column->type;
   if (type.is_floating() && comparison) {
     const double literal = operand->type == Type::Float32
@@ -221,10 +223,10 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
         expr.op == Op::NotEqual ? !nan_literal :
         nan_literal ? expr.op == Op::LessEqual : reversed;
     if (nan_matches && stats.nan_count != 0) return true;
-    if (stats.null_count >= 0 && stats.nan_count == group.rows - stats.null_count) return false;
+    if (stats.null_count >= 0 && stats.nan_count == rows - stats.null_count) return false;
     if (nan_literal) return expr.op == Op::NotEqual ||
         (!reversed && (expr.op == Op::Less || expr.op == Op::LessEqual));
-    auto bound = [type](const std::optional<std::string>& bytes, double fallback) {
+    auto bound = [type](const auto& bytes, double fallback) {
       if (!bytes || bytes->size() != (type == Type::Float32 ? 4 : 8)) return fallback;
       const auto bits = DecodeBound(*bytes, false);
       const double x = type == Type::Float32 ? std::bit_cast<float>(static_cast<uint32_t>(bits))
@@ -240,14 +242,14 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     return reversed ? literal <= hi : lo <= literal;
   }
   if (type.is_floating()) return true;
-  const auto encoding = file.encodings[c];
-  auto numeric_bound = [&](const std::string& bytes) -> Int128 {
+  const auto encoding = file.encodings[columns[column->column]];
+  auto numeric_bound = [&](std::string_view bytes) -> Int128 {
     const auto value = DecodeBound(bytes, encoding.big_endian);
     if (type == Type::UInt64) return static_cast<uint64_t>(value);
     if (type == Type::UInt32) return static_cast<uint32_t>(value);
     return value;
   };
-  auto compare = [&](const std::string& bytes, Int128 number, int scale, std::string_view text) {
+  auto compare = [&](std::string_view bytes, Int128 number, int scale, std::string_view text) {
     if (type.has_byte_offsets()) return std::string_view(bytes).compare(text);
     return CompareDecimal(numeric_bound(bytes),
         type.id() == TypeId::Decimal128 ? type.scale() : 0, number, scale);
@@ -258,6 +260,11 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   if (stats.lower && stats.upper && (type.has_byte_offsets() ? *stats.lower > *stats.upper :
       numeric_bound(*stats.lower) > numeric_bound(*stats.upper)))
     return true;
+  if (starts_with) {
+    const std::string_view prefix = expr.text;
+    return (!stats.upper || *stats.upper >= prefix) &&
+        (!stats.lower || std::string_view(*stats.lower).substr(0, prefix.size()) <= prefix);
+  }
   auto allows = [&](Int128 value, int scale, std::string_view text) {
     int lo = stats.lower ? compare(*stats.lower, value, scale, text) : -1;
     int hi = stats.upper ? compare(*stats.upper, value, scale, text) : 1;
@@ -283,6 +290,256 @@ std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stat
   const int64_t hi = DecodeBound(*stats.upper, encoding.big_endian);
   if (lo > hi) return {};
   return std::pair{lo, hi};
+}
+
+namespace {
+using Transport = thrift::transport::TMemoryBuffer;
+using namespace thrift::protocol;
+using Locations = std::pmr::vector<PageLocation>;
+using WireBytes = std::pmr::vector<uint8_t>;
+
+struct PageStats {
+  std::optional<std::string_view> lower, upper;
+  int64_t null_count = -1, nan_count = -1;
+  bool all_null = false;
+};
+
+class IndexProtocol : public TCompactProtocolT<Transport> {
+ public:
+  explicit IndexProtocol(WireBytes& bytes)
+      : TCompactProtocolT(std::make_shared<Transport>(bytes.data(), bytes.size(), Transport::OBSERVE),
+                          bytes.size(), bytes.size()) {}
+  bool finished() const { return !trans_->available_read(); }
+  std::string_view Bound() {
+    int32_t length;
+    readVarint32(length);
+    if (length < 0 || uint32_t(length) > trans_->available_read())
+      throw TProtocolException(TProtocolException::INVALID_DATA);
+    uint8_t* data;
+    uint32_t remaining;
+    trans_->getBuffer(&data, &remaining);
+    trans_->consume(length);
+    return {reinterpret_cast<const char*>(data), size_t(length)};
+  }
+};
+
+// An unusable optional block leaves the ordinary column reader in charge.
+template<class Parse>
+bool ReadIndex(const File& file, IndexBlock block, int64_t end, WireBytes& bytes, Parse parse) {
+  if (!block.valid(end) || block.length > (16 << 20)) return false;
+  bytes.resize(block.length);
+  file.Read(block.offset, std::as_writable_bytes(std::span(bytes)));
+  try {
+    IndexProtocol p(bytes);
+    std::string name;
+    p.readStructBegin(name);
+    for (;;) {
+      TType type;
+      int16_t id;
+      p.readFieldBegin(name, type, id);
+      if (type == T_STOP) break;
+      if (!parse(p, id, type)) return false;
+      p.readFieldEnd();
+    }
+    p.readStructEnd();
+    return p.finished();
+  } catch (const thrift::TException&) {
+    return false;
+  }
+}
+
+bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndexes& indexes,
+                   int64_t end, int64_t rows, Locations& pages) {
+  WireBytes bytes(pages.get_allocator().resource());
+  const auto finish = chunk.offset + chunk.length; // validated at group open
+  int64_t pos = indexes.data_offset;
+  if (pos < chunk.offset || pos >= finish) return false;
+  std::optional<uint32_t> byte_count_pages;
+  const bool valid = ReadIndex(file, indexes.offsets, end, bytes, [&](IndexProtocol& p, int id, TType type) {
+    if (type != T_LIST) return false;
+    TType item;
+    uint32_t n;
+    p.readListBegin(item, n);
+    if (id == 1 && item == T_STRUCT && pages.empty() && n && n <= rows && n <= bytes.size() / 4) {
+      pages.reserve(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        format::PageLocation loc;
+        loc.read(&p);
+        if (loc.offset != pos || loc.compressed_page_size <= 0 || loc.compressed_page_size > finish - pos ||
+            loc.first_row_index < 0 || loc.first_row_index >= rows) return false;
+        if (i) {
+          const auto count = loc.first_row_index - pages.back().first_row;
+          if (count <= 0 || count > INT32_MAX) return false;
+          pages.back().rows = static_cast<int32_t>(count);
+        } else if (loc.first_row_index != 0) return false;
+        pages.push_back({pos, loc.first_row_index, loc.compressed_page_size, 0});
+        pos += loc.compressed_page_size;
+      }
+    } else if (id == 2 && item == T_I64 && !byte_count_pages && n <= rows) {
+      byte_count_pages = n;
+      for (uint32_t i = 0; i < n; ++i) {
+        int64_t count;
+        p.readI64(count);
+        if (count < 0) return false;
+      }
+    } else return false;
+    p.readListEnd();
+    return true;
+  });
+  if (!valid || pages.empty() || pos != finish || rows - pages.back().first_row > INT32_MAX ||
+      (byte_count_pages && *byte_count_pages != pages.size())) {
+    pages.clear();
+    return false;
+  }
+  pages.back().rows = static_cast<int32_t>(rows - pages.back().first_row);
+  return true;
+}
+
+struct FilterIndex {
+  explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), stats(resource) {}
+  WireBytes bytes; // owns the strings referenced by stats
+  std::pmr::vector<PageStats> stats;
+  size_t page = 0;
+  PageStats segment; // Bounds and null counts for the current row interval.
+};
+
+bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, int64_t end, Type type,
+                ValueEncoding encoding, std::span<const PageLocation> pages, FilterIndex& dest) {
+  unsigned fields = 0;
+  dest.stats.resize(pages.size());
+  bool valid = ReadIndex(file, bounds, end, dest.bytes, [&](IndexProtocol& p, int id, TType wire) {
+    if (id < 1 || id > 8 || (fields & (1U << id))) return false;
+    fields |= 1U << id;
+    if (id == 4) {
+      if (wire != T_I32) return false;
+      int32_t order;
+      p.readI32(order);
+      return order >= 0 && order <= 2;
+    }
+    if (wire != T_LIST) return false;
+    TType item;
+    uint32_t n;
+    p.readListBegin(item, n);
+    if ((id <= 5 || id == 8) && n != pages.size()) return false;
+    if (item != (id == 1 ? T_BOOL : id <= 3 ? T_STRING : T_I64)) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (id == 1) {
+        int8_t b;
+        p.readByte(b);
+        if (b != 1 && b != 2) return false;
+        dest.stats[i].all_null = b == 1;
+      } else if (id <= 3) {
+        (id == 2 ? dest.stats[i].lower : dest.stats[i].upper) = p.Bound();
+      } else {
+        int64_t count;
+        p.readI64(count);
+        if (count < 0) return false;
+        if (id == 5) dest.stats[i].null_count = count;
+      }
+    }
+    p.readListEnd();
+    return true;
+  });
+  if (!valid || (fields & 30) != 30) return false;
+  for (size_t i = 0; i < pages.size(); ++i) {
+    auto& s = dest.stats[i];
+    if (s.null_count > pages[i].rows ||
+        (s.null_count >= 0 && s.all_null != (s.null_count == pages[i].rows))) return false;
+    if (s.all_null) {
+      if (!s.lower->empty() || !s.upper->empty()) return false;
+      s.lower.reset();
+      s.upper.reset();
+    } else if (type.has_byte_offsets()) {
+      if (*s.lower > *s.upper) return false;
+    } else {
+      if (s.lower->size() != encoding.bytes || s.upper->size() != encoding.bytes) return false;
+      if (type == Type::Boolean && (uint8_t(s.lower->front()) > 1 || uint8_t(s.upper->front()) > 1 ||
+                                    *s.lower > *s.upper)) return false;
+    }
+    // A chunk count of zero applies to every subdivision. A positive count
+    // cannot be assigned to any particular page or subrange.
+    s.nan_count = chunk.nan_count == 0 ? 0 : -1;
+  }
+  return true;
+}
+}
+
+void SelectPages(const File& file, const FileLayout& layout, const RowGroup& group,
+                 std::span<const size_t> selected, size_t eager,
+                 std::span<const std::shared_ptr<const BoundExpr>> predicates,
+                 std::span<const ScanKeyFilter> keys, PageSelection& out) {
+  auto* resource = out.ranges.get_allocator().resource();
+  std::pmr::vector<FilterIndex> filters(resource);
+  filters.reserve(eager);
+  out.locations.resize(selected.size());
+  bool indexed = false;
+  for (size_t i = 0; i < eager; ++i) {
+    const auto c = selected[i];
+    const auto& chunk = group.columns[c];
+    auto& f = filters.emplace_back(resource);
+    const auto& indexes = group.indexes[c];
+    if (indexes.bounds.valid(layout.footer_start) &&
+        ReadLocations(file, chunk, indexes, layout.footer_start, group.rows, out.locations[i]) &&
+        ReadBounds(file, chunk, indexes.bounds, layout.footer_start, layout.schema.fields[c].type,
+                   layout.encodings[c], out.locations[i], f)) indexed = true;
+    else f.stats.clear();
+  }
+  if (!indexed) { out.locations.clear(); return; }
+
+  // Evaluate the same expression on intervals delimited by every indexed
+  // filter column. A null count is exact on a subinterval only for all/none.
+  const auto stats_at = [&](size_t slot) -> const PageStats& { return filters[slot].segment; };
+  for (int64_t start = 0; start < group.rows;) {
+    int64_t end = group.rows;
+    for (size_t i = 0; i < eager; ++i) {
+      auto& f = filters[i];
+      if (f.stats.empty()) continue;
+      const auto& pages = out.locations[i];
+      if (f.page + 1 < pages.size() && pages[f.page + 1].first_row == start) ++f.page;
+      const auto& page = pages[f.page];
+      end = std::min(end, page.first_row + page.rows);
+    }
+    const auto rows = end - start;
+    for (size_t i = 0; i < eager; ++i) {
+      auto& f = filters[i];
+      auto& stats = f.segment;
+      if (!f.stats.empty()) stats = f.stats[f.page];
+      else {
+        const auto& s = group.columns[selected[i]];
+        stats = {s.lower, s.upper, s.null_count, s.nan_count == 0 ? 0 : -1, s.null_count == group.rows};
+      }
+      stats.null_count = stats.all_null ? rows : stats.null_count == 0 ? 0 : -1;
+    }
+    bool match = true;
+    for (const auto& expr : predicates) {
+      auto result = Matches(*expr, layout, rows, selected, stats_at);
+      if (!result) break;
+      if (!*result) { match = false; break; }
+    }
+    for (const auto& key : keys) {
+      const auto c = selected[key.column];
+      const auto& s = stats_at(key.column);
+      if (s.all_null) match = false;
+      if (!s.lower || !s.upper || s.lower->size() != layout.encodings[c].bytes ||
+          s.upper->size() != layout.encodings[c].bytes) continue;
+      const auto low = DecodeBound(*s.lower, false), high = DecodeBound(*s.upper, false);
+      if (low <= high && (low > key.filter->high || high < key.filter->low)) match = false;
+    }
+    if (match) {
+      if (!out.ranges.empty() && out.ranges.back().second == start) out.ranges.back().second = end;
+      else out.ranges.emplace_back(start, end);
+    }
+    start = end;
+  }
+  if (out.ranges.size() == 1 && out.ranges.front() == std::pair<int64_t,int64_t>{0, group.rows}) {
+    out.ranges.clear();
+    out.locations.clear();
+    return;
+  }
+  if (out.ranges.empty()) return;
+  for (size_t i = 0; i < selected.size(); ++i)
+    if (out.locations[i].empty())
+      ReadLocations(file, group.columns[selected[i]], group.indexes[selected[i]], layout.footer_start, group.rows, out.locations[i]);
 }
 
 bool ContradictoryRanges(const ScanProjection& projection) {
@@ -324,8 +581,9 @@ bool ContradictoryRanges(const ScanProjection& projection) {
 
 bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
               std::span<const std::shared_ptr<const BoundExpr>> predicates) {
+  const auto stats_at = [&](size_t slot) -> const ColumnRange& { return group.columns[filters[slot]]; };
   for (const auto& expr : predicates) {
-    auto possible = Matches(*expr, file, group, filters);
+    auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     if (!possible) break;
     if (!*possible) return false;
   }
@@ -460,6 +718,18 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       out.columns.push_back({offset, column.total_compressed_size, column.num_values, codec,
           !chunk.file_path.empty(), encrypted, supported});
       auto& range = out.columns.back();
+      const bool type_order = parsed.column_orders.size() == positions.size() &&
+          parsed.column_orders[index].__isset.TYPE_ORDER &&
+          !parsed.column_orders[index].__isset.IEEE_754_TOTAL_ORDER &&
+          !parsed.column_orders[index].__isset.INT96_TIMESTAMP_ORDER;
+      if (chunk.__isset.offset_index_offset && chunk.__isset.offset_index_length) {
+        if (out.indexes.empty()) out.indexes.resize(selected.size());
+        auto& indexes = out.indexes[out.columns.size() - 1];
+        indexes.data_offset = column.data_page_offset;
+        indexes.offsets = {chunk.offset_index_offset, chunk.offset_index_length};
+        if (type_order && chunk.__isset.column_index_offset && chunk.__isset.column_index_length)
+          indexes.bounds = {chunk.column_index_offset, chunk.column_index_length};
+      }
       range.uncompressed_bytes = column.total_uncompressed_size;
       if (column.__isset.size_statistics && column.size_statistics.__isset.unencoded_byte_array_data_bytes) {
         range.logical_string_bytes = column.size_statistics.unencoded_byte_array_data_bytes;
@@ -476,10 +746,6 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       const auto& stats = column.statistics;
       if (stats.__isset.null_count && stats.null_count >= 0 && stats.null_count <= group.num_rows)
         range.null_count = stats.null_count;
-      const bool ordered = parsed.column_orders.size() == positions.size() &&
-          parsed.column_orders[index].__isset.TYPE_ORDER &&
-          !parsed.column_orders[index].__isset.IEEE_754_TOTAL_ORDER &&
-          !parsed.column_orders[index].__isset.INT96_TIMESTAMP_ORDER;
       // Legacy signed order agrees with Boolean (0/1) and signed integer storage.
       const auto type = result.schema.fields[out.columns.size() - 1].type;
       const bool legacy = !type.is_unsigned_integer() &&
@@ -487,7 +753,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       if (type.is_floating() && stats.__isset.nan_count &&
           stats.nan_count >= 0 && stats.nan_count <= group.num_rows - std::max<int64_t>(range.null_count, 0))
         range.nan_count = stats.nan_count;
-      if (ordered && (stats.__isset.min_value || stats.__isset.max_value)) {
+      if (type_order && (stats.__isset.min_value || stats.__isset.max_value)) {
         if (stats.__isset.min_value) range.lower = stats.min_value;
         if (stats.__isset.max_value) range.upper = stats.max_value;
         range.exact_bounds = stats.__isset.min_value && stats.__isset.max_value &&
