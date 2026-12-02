@@ -9,22 +9,22 @@
 
 namespace quixote::detail {
 RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_bytes,
-    std::pmr::memory_resource* resource, bool ordered_probe)
-    : RuntimeFilter(lo, hi, rows, max_bytes, resource, ordered_probe, {}) {}
+    std::pmr::memory_resource* resource, bool prefer_exact)
+    : RuntimeFilter(lo, hi, rows, max_bytes, resource, prefer_exact, {}) {}
 
 RuntimeFilter::RuntimeFilter(std::span<const int64_t> sample, size_t rows, size_t max_bytes,
     std::pmr::memory_resource* resource)
     : RuntimeFilter(INT64_MIN, INT64_MAX, rows, max_bytes, resource, false, sample) {}
 
 RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_bytes,
-    std::pmr::memory_resource* resource, bool ordered_probe, std::span<const int64_t> sample)
-    : low(lo), high(hi), words_(resource) {
+    std::pmr::memory_resource* resource, bool prefer_exact, std::span<const int64_t> sample)
+    : low(lo), high(hi), words_(resource), pruning_keys_(resource) {
   const auto cap = std::bit_floor(max_bytes / sizeof(uint64_t));
   if (empty() || !cap) return;
   const uint64_t distance = uint64_t(high) - uint64_t(low);
   const uint64_t required = distance / 64 + 1;
   // Small exact maps fit in L1. Avoid a large sparse map for a few keys.
-  dense_ = required <= cap && (ordered_probe || required <= 4096 || required <= rows / 2 + 1);
+  dense_ = required <= cap && (prefer_exact || required <= 4096 || required <= rows / 2 + 1);
   // Fold up to four segments of the estimated range onto one map. A scan
   // over ordered keys can walk a larger map with sequential word accesses.
   const auto span = sample.empty() ? distance : uint64_t(sample.back()) - uint64_t(sample.front());
@@ -68,6 +68,23 @@ bool RuntimeFilter::Contains(int64_t key) const {
   if (words_.empty()) return true;
   const auto [word, bits] = Locate(*this, key);
   return (words_[word] & bits) == bits;
+}
+
+void RuntimeFilter::SetPruningKeys(std::span<const int64_t> complete_keys) {
+  // For small builds, file and page bounds can also prune gaps inside [low, high].
+  // Bound the extra index to 512 bytes. Contiguous domains only need the endpoints.
+  if (complete_keys.size() < 2 || complete_keys.size() > 64 ||
+      uint64_t(high) - uint64_t(low) <= 1) return;
+  pruning_keys_.assign(complete_keys.begin(), complete_keys.end());
+  std::ranges::sort(pruning_keys_);
+  pruning_keys_.erase(std::unique(pruning_keys_.begin(), pruning_keys_.end()), pruning_keys_.end());
+}
+
+bool RuntimeFilter::MayMatchRange(int64_t first, int64_t last) const {
+  if (last < low || first > high) return false;
+  if (pruning_keys_.empty()) return true;
+  const auto key = std::ranges::lower_bound(pruning_keys_, first);
+  return key != pruning_keys_.end() && *key <= last;
 }
 
 bool RuntimeFilter::covers(int64_t first, int64_t last) const {

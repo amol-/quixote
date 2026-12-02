@@ -830,21 +830,28 @@ class BuildStore {
                     std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16)));
   }
 
-  // A single exact membership test settles a semi join. Require the file
-  // reader to apply it: a scan that omits a covering bitmap may retain nulls.
+  // A single exact membership test settles a semi join, or a projected inner
+  // join with unique build keys. A covering filter may omit null rejection.
   bool TryScanMembership(JoinFilters* filters, const std::shared_ptr<BudgetResource>& resource,
                          QueryState& query) {
-    if (!filters || !plan_.left.input->scan || plan_.type != JoinType::LeftSemi || plan_.filter ||
+    if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
         !integer_.enabled || plan_.right_keys.size() != 1) return false;
+    const bool inner = plan_.type == JoinType::Inner;
+    if (inner) {
+      if (plan_.output_columns.empty() ||
+          plan_.output_columns.back() >= plan_.left.plan->schema.fields.size()) return false;
+    } else if (plan_.type != JoinType::LeftSemi) return false;
     const auto range = integer_.range();
     const auto values = integer_.Values(0);
     if (values.empty()) return false;
     const auto cap = FilterCapacity(values.size(), query);
-    if ((uint64_t(range.high) - uint64_t(range.low)) / 64 >= std::bit_floor(cap / 8)) return false;
+    const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
+    if (words > std::bit_floor(cap / 8)) return false;
     std::shared_ptr<RuntimeFilter> bitmap;
     try {
+      // The exact bitmap can replace both the lookup index and the gather.
       bitmap = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, values.size(), cap, resource.get());
+          range.low, range.high, values.size(), cap, resource.get(), inner && words <= (1 << 19));
     } catch (const EngineError& error) {
       if (error.code() == ErrorCode::ResourceLimit) return false;
       throw;
@@ -854,7 +861,9 @@ class BuildStore {
       if (query.IsTerminal()) return false;
       for (auto key : values.subspan(start, std::min<size_t>(32768, values.size() - start))) bitmap->Insert(key);
     }
+    if (inner && bitmap->distinct_keys() != values.size()) return false;
     auto& binding = filters->keys.front();
+    bitmap->SetPruningKeys(values);
     if (!filters->scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
     binding.filter = std::move(bitmap);
     return true;
@@ -900,6 +909,7 @@ class BuildStore {
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
           range.low, range.high, count, range_only ? 0 : cap, resource.get(), integer_.ordered());
       if (!filter->words().empty()) visit([&](int64_t v) { filter->Insert(v); });
+      if (integer_.enabled && !range_only) filter->SetPruningKeys(integer_.Values(key));
       // A sparse first key already avoids hydrating most rows. Keep a
       // nearly complete secondary key in the payload until those rows survive.
       if (&binding != &filters.keys.front() && filters.keys.front().filter->sparse_exact())
@@ -1032,6 +1042,35 @@ class BuildStore {
       if (!width) std::memset(data, 0, bitmap);
       MutableBuffer validity;
       auto copy = [&]<size_t Width>() {
+        auto mark_null = [&](size_t i) {
+          if constexpr (Width) std::memset(data + i * Width, 0, Width);
+          if (!field.nullable) return;
+          if (!validity.size()) {
+            validity = MutableBuffer::Allocate(budget, bitmap);
+            std::memset(validity.data(), 0xff, bitmap);
+          }
+          swiss_util::ClearBit(reinterpret_cast<uint8_t*>(validity.data()), i);
+        };
+        if constexpr (Width == 4 || Width == 8) {
+          if (rows_.size() >= kPrefetchRows) {
+            std::array<const std::byte*, 32> addresses;
+            for (size_t start = 0; start < pairs.size(); start += addresses.size()) {
+              const auto n = std::min(addresses.size(), pairs.size() - start);
+              for (size_t j = 0; j < n; ++j) {
+                addresses[j] = nullptr;
+                visit(start + j, [&](const PayloadView& col, uint64_t row) {
+                  addresses[j] = col.data + row * Width;
+                  __builtin_prefetch(addresses[j], 0, 1);
+                });
+              }
+              for (size_t j = 0; j < n; ++j) {
+                if (addresses[j]) std::memcpy(data + (start + j) * Width, addresses[j], Width);
+                else mark_null(start + j);
+              }
+            }
+            return;
+          }
+        }
         for (size_t i = 0; i < pairs.size(); ++i) {
           const bool present = visit(i, [&](const PayloadView& col, uint64_t row) {
             if constexpr (Width == 0) {
@@ -1049,16 +1088,7 @@ class BuildStore {
               std::memcpy(data + i * Width, col.data + row * Width, Width);
             }
           });
-          if (!present) {
-            if constexpr (Width) std::memset(data + i * Width, 0, Width);
-            if (field.nullable) {
-              if (!validity.size()) {
-                validity = MutableBuffer::Allocate(budget, bitmap);
-                std::memset(validity.data(), 0xff, bitmap);
-              }
-              swiss_util::ClearBit(reinterpret_cast<uint8_t*>(validity.data()), i);
-            }
-          }
+          if (!present) mark_null(i);
         }
       };
       VisitPayloadWidth(width, copy);
@@ -1840,7 +1870,16 @@ class JoinState {
       if (output.batch) return InvokeResult::OutputBlocked;
       if (left.batch) {
         ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
-        output.batch.swap(left.batch);
+        if (plan_.output_columns.empty()) {
+          output.batch.swap(left.batch);
+        } else {
+          const auto probe = Columns(*left.batch);
+          std::pmr::vector<Column> projected(resource_.get());
+          projected.reserve(plan_.output_columns.size());
+          for (auto col : plan_.output_columns) projected.push_back(probe[col]);
+          output.batch = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
+          left.batch.reset();
+        }
         output.CountOutput(output.batch->num_rows());
         if (output.op) {
           phase.rows = output.batch->num_rows();
