@@ -95,21 +95,34 @@ class FilteredCollect {
     const auto& batch = batches[local.batch];
     const auto count = std::min({kRowsPerInvocation, local.remaining,
                                  batch.num_rows() - local.begin});
+    if (output_->scan_op) {
+      ProfileScope scan(output_->scan_op);
+      output_->scan_op->Input(count);
+      output_->scan_op->Output(count);
+      output_->filter_op->Input(count);
+    }
     const auto columns = Columns(batch);
     if (coalesced_) {
       ProjectCoalesced(local, columns, count);
     } else {
       std::optional<Batch> result;
       if (masked_) {
-        result = ProjectMasked(budget_, *plan_, columns, local.begin, count, local.masks);
+        result = ProjectMasked(budget_, *plan_, columns, local.begin, count, local.masks, output_->filter_op);
       } else {
-        const auto selection = SelectRows(local.scratch, *plan_, columns,
-            local.begin, count, local.selection);
+        const auto selection = SelectRows(local.scratch, *plan_, columns, local.begin, count,
+                                          local.selection, output_->filter_op);
         if (!selection.empty())
           result = Project(budget_, resource_.get(), local.scratch,
               *plan_, columns, local.begin, count, Selection{selection});
       }
-      if (result) local.batches.push_back(std::move(*result));
+      if (result) {
+        if (output_->op) {
+          output_->filter_op->Output(result->num_rows());
+          output_->op->Input(result->num_rows());
+          output_->op->Output(result->num_rows());
+        }
+        local.batches.push_back(std::move(*result));
+      }
     }
     local.begin += count;
     local.remaining -= count;
@@ -132,20 +145,18 @@ class FilteredCollect {
   };
 
   void PushBatch(Local& local, MutableBuffer values, uint64_t rows) {
+    output_->CountOutput(rows);
     const std::array<Column, 1> columns{{{std::move(values).Freeze(), {}, 0}}};
     local.batches.push_back(MakeBatch(budget_, plan_->schema, rows, columns));
   }
 
   void ProjectCoalesced(Local& local, std::span<const Column> input, uint64_t count) {
-    const auto words = (count + 63) / 64;
-    if (local.masks.capacity() < words) { local.masks.clear(); local.masks.reserve(words); }
-    local.masks.resize(words);
-    const auto& predicate = *plan_->predicates[0];
-    const auto& column = input[predicate.left->column];
-    const auto selected = SelectInt64Masks(
-        column.values.data() + (column.offset + local.begin) * 8,
-        count, predicate.right->value, predicate.op == Op::Less, local.masks.data());
+    const auto selected = SelectProjectionMasks(*plan_, input, local.begin, count, local.masks, output_->filter_op);
     if (!selected) return;
+    if (output_->op) {
+      output_->filter_op->Output(selected);
+      output_->op->Input(selected);
+    }
     if (!local.values.size()) local.values = MutableBuffer::Allocate(budget_, kOutputBytes);
     const auto& expr = *plan_->values[0];
     const auto& left = input[expr.left->column];

@@ -113,6 +113,74 @@ struct CountingFile : VectoredFile {
   }
 };
 
+void DictionaryPayloadFilterProfile(const std::filesystem::path& path) {
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 2 << 20);
+  auto input = ScanParquet(session, path.string());
+  auto result = input.Filter(Col("p").Less(Lit(int64_t{2})))
+      .Select({Col("a").Add(Col("b")).Sum()}).Collect({.profile = true});
+  CHECK(Values(result) == (std::vector<Cell>{40}));
+  const auto profile = result.profile();
+  auto filter = std::ranges::find(profile->operators, "Filter", &OperatorProfile::name);
+  CHECK(filter != profile->operators.end() && filter->rows_in == 4 && filter->rows_out == 2);
+  CHECK(filter->wall_ns > 0 && filter->cpu_ns > 0);
+  // Decoding the dictionary payload requires a selection vector for the survivors.
+  CHECK(filter->peak_working_bytes > 0);
+  CHECK(filter->parent_id);
+  const auto& sum = profile->operators.at(*filter->parent_id);
+  CHECK(sum.name == "GroupBy" && sum.rows_in == 2 && sum.rows_out == 1);
+
+  // The predicate column has no statistics. Finding no match scans its values
+  // without decoding either payload or materializing a selection vector.
+  auto empty = input.Filter(Col("p").Less(Lit(int64_t{0})))
+      .Select({Col("a").Add(Col("b")).Sum()}).Collect({.profile = true});
+  CHECK(Values(empty) == (std::vector<Cell>{std::nullopt}));
+  auto miss = empty.profile();
+  auto skipped = std::ranges::find(miss->operators, "Filter", &OperatorProfile::name);
+  CHECK(skipped != miss->operators.end() && skipped->rows_in == 4 && skipped->rows_out == 0);
+  CHECK(skipped->wall_ns > 0 && skipped->cpu_ns > 0);
+}
+
+void FusedDecimalProfile() {
+  char dir[] = "quixote-fused-decimal-XXXXXX";
+  CHECK(mkdtemp(dir));
+  struct Cleanup { const char* dir; ~Cleanup() { std::filesystem::remove_all(dir); } } cleanup{dir};
+  const auto path = (std::filesystem::path(dir) / "input.parquet").string();
+  const Schema schema{{{"day", Type::Date32, false, {}}, {"p", Type::Int64, false, {}},
+                       {"d", Type::Decimal128(12, 2), false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 16 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema,
+      {FixtureBatch(schema, {{2, 0, 1}, {0, 3, 1}, {5, 7, 11}})})), path);
+  auto input = ScanParquet(session, path);
+  auto result = input.Filter(Col("day").Less(Lit(std::chrono::sys_days{std::chrono::days{2}})))
+      .Select({Col("d").Multiply(Col("d")).Sum()}).Collect({.profile = true});
+  CHECK(Values(result) == (std::vector<Cell>{170}));
+  auto profile = result.profile();
+  auto fused = std::ranges::find(profile->operators, "FilterAggregate", &OperatorProfile::name);
+  CHECK(fused != profile->operators.end() && fused->rows_in == 3 && fused->rows_out == 2);
+  CHECK(fused->cpu_ns && fused->wall_ns && fused->parent_id);
+  CHECK(profile->operators.at(*fused->parent_id).rows_out == 1);
+  CHECK(std::ranges::any_of(profile->spans, [&](const TraceSpan& span) {
+    return span.operator_id == fused->id && span.name == "FilterAggregate.PartialSum" && span.rows == 2;
+  }));
+
+  // The first row passes the scan's probe. Int64 predicates require a separate
+  // selection vector before the same plain decimal payload can be aggregated.
+  auto fallback = input.Filter(Col("p").Less(Lit(int64_t{2})))
+      .Select({Col("d").Multiply(Col("d")).Sum()}).Collect({.profile = true});
+  CHECK(Values(fallback) == (std::vector<Cell>{146}));
+  auto fallback_profile = fallback.profile();
+  CHECK(fallback_profile);
+  auto filter = std::ranges::find(fallback_profile->operators, "Filter", &OperatorProfile::name);
+  CHECK(filter != fallback_profile->operators.end() && filter->rows_in == 3 && filter->rows_out == 2);
+  CHECK(filter->wall_ns && filter->cpu_ns && filter->parent_id);
+  CHECK(filter->peak_working_bytes >= 3 * sizeof(uint32_t));
+  const auto& aggregate = fallback_profile->operators.at(*filter->parent_id);
+  CHECK(aggregate.name == "GroupBy" && aggregate.rows_in == 2 && aggregate.rows_out == 1);
+  CHECK(aggregate.wall_ns && aggregate.cpu_ns);
+}
+
 void IndexedPageReads() {
   namespace format = parquet_format;
   namespace thrift = quixote_thrift::thrift;
@@ -682,6 +750,8 @@ int main(int argc, char** argv) {
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
+  DictionaryPayloadFilterProfile(root / "arrow-required-dictionary-payload.parquet");
+  FusedDecimalProfile();
   IndexedPageReads();
   FilteredReadPairs();
   SplitPageLengths();

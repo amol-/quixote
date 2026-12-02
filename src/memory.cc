@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory.h"
+#include "profile.h"
 
 #include <algorithm>
 #include <cstring>
@@ -27,22 +28,6 @@ void CheckAlignment(std::size_t alignment) {
 std::shared_ptr<BudgetState> State(const std::shared_ptr<QueryBudget>& budget) {
   if (!budget) throw EngineError(ErrorCode::Invalid, "missing query budget");
   return budget->state();
-}
-
-// All accounting helpers run under the ledger lock. Foreign allocators never do.
-void ReserveLocked(BudgetState& state, uint64_t bytes) {
-  if (!state.active) throw EngineError(ErrorCode::Invalid, "query budget is closed");
-  if (bytes > state.limit - state.used) {
-    throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded");
-  }
-  if (bytes > state.reservation - state.used) {
-    throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
-  }
-  auto& counters = state.ledger->counters;
-  auto total = Add(counters.working_live_bytes, bytes);
-  state.used += bytes;
-  counters.working_live_bytes = total;
-  counters.peak_working_bytes = std::max(counters.peak_working_bytes, total);
 }
 
 void ReleaseLocked(BudgetState& state, uint64_t bytes, bool exported) noexcept {
@@ -79,17 +64,23 @@ void MemoryLedger::ReserveSpill(uint64_t bytes) {
   reserved_spill_bytes = pending;
 }
 
-void MemoryLedger::FinishWrite(uint64_t reserved, uint64_t written) noexcept {
+void MemoryLedger::FinishWrite(uint64_t reserved, uint64_t written, ProfileSlot* op) noexcept {
   std::lock_guard lock(mutex);
   reserved_spill_bytes -= reserved;
   counters.total_spilled_bytes += written;
   counters.spilled_bytes += written;
+  if (op) {
+    op->op.spill_bytes_written += written;
+    op->owner.live_spill += written;
+    op->owner.peak_spill = std::max(op->owner.peak_spill, op->owner.live_spill);
+  }
   counters.peak_spilled_bytes = std::max(counters.peak_spilled_bytes, counters.spilled_bytes);
 }
 
-void MemoryLedger::ReleaseSpill(uint64_t bytes) noexcept {
+void MemoryLedger::ReleaseSpill(uint64_t bytes, ProfileSlot* op) noexcept {
   std::lock_guard lock(mutex);
   counters.spilled_bytes -= bytes;
+  if (op) op->owner.live_spill -= bytes;
 }
 
 void MemoryLedger::NotifyRelease() noexcept {
@@ -108,17 +99,123 @@ MetadataCharge::~MetadataCharge() {
   ledger_->counters.metadata_logical_bytes -= bytes_;
 }
 
+void MetadataCharge::Resize(uint64_t bytes) {
+  std::lock_guard lock(ledger_->mutex);
+  auto& total = ledger_->counters.metadata_logical_bytes;
+  total = Add(total - bytes_, bytes);
+  bytes_ = bytes;
+}
+
+ProfileLease::~ProfileLease() {
+  if (!ledger_ || !bytes_) return;
+  {
+    std::lock_guard lock(ledger_->mutex);
+    if (working_) ReleaseLocked(*working_, bytes_, false);
+    else ledger_->counters.held_bytes -= bytes_;
+  }
+  if (!working_) ledger_->NotifyRelease();
+}
+
+ProfileLease::ProfileLease(const ProfileLease& other) : ledger_(other.ledger_), bytes_(other.bytes_) {
+  if (ledger_) {
+    std::lock_guard lock(ledger_->mutex);
+    auto& stats = ledger_->counters;
+    stats.held_bytes = Add(stats.held_bytes, bytes_);
+    stats.peak_held_bytes = std::max(stats.peak_held_bytes, stats.held_bytes);
+  }
+}
+
+ProfileLease& ProfileLease::operator=(ProfileLease&& other) noexcept {
+  ProfileLease old(std::move(*this));
+  ledger_ = std::move(other.ledger_);
+  working_ = std::move(other.working_);
+  bytes_ = std::exchange(other.bytes_, 0);
+  return *this;
+}
+
+bool ProfileLease::Reserve(uint64_t bytes) {
+  std::lock_guard lock(ledger_->mutex);
+  if (bytes > working_->reservation - working_->used) return false;
+  working_->ReserveLocked(bytes);
+  bytes_ += bytes;
+  return true;
+}
+
+void ProfileLease::ReleaseWorking(uint64_t bytes) {
+  std::lock_guard lock(ledger_->mutex);
+  ReleaseLocked(*working_, bytes, false);
+  bytes_ -= bytes;
+}
+
+uint64_t ProfileLease::Available() const {
+  std::lock_guard lock(ledger_->mutex);
+  return working_->reservation - working_->used;
+}
+
+void ProfileLease::Export(uint64_t retained) {
+  {
+    std::lock_guard lock(ledger_->mutex);
+    if (working_) {
+      if (retained > bytes_) throw EngineError(ErrorCode::Internal, "profile exceeded snapshot reservation");
+      ExportLocked(*working_, retained);
+      ReleaseLocked(*working_, bytes_ - retained, false);
+    } else {
+      // A queued cancellation publishes its prepared plan and query root.
+      auto& stats = ledger_->counters;
+      stats.held_bytes = Add(stats.held_bytes - bytes_, retained);
+      stats.peak_held_bytes = std::max(stats.peak_held_bytes, stats.held_bytes);
+    }
+    bytes_ = retained;
+  }
+  working_.reset();
+}
+
+// All accounting helpers run under the ledger lock. Foreign allocators never do.
+void BudgetState::ReserveLocked(uint64_t bytes) {
+  if (!active) throw EngineError(ErrorCode::Invalid, "query budget is closed");
+  if (bytes > limit - used) {
+    throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded");
+  }
+  if (bytes > reservation - used) {
+    throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
+  }
+  auto& counters = ledger->counters;
+  auto total = Add(counters.working_live_bytes, bytes);
+  used += bytes;
+  counters.working_live_bytes = total;
+  counters.peak_working_bytes = std::max(counters.peak_working_bytes, total);
+}
+
+namespace {
+// Select the accounting implementation once, at admission. The ordinary
+// allocation path contains no profiler lookup, clock read or atomic update.
+struct ProfiledBudgetState final : BudgetState {
+  ProfiledBudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t grant, QueryProfiler& profile)
+      : BudgetState(std::move(ledger), limit, grant), profile(profile) {}
+  void ReserveLocked(uint64_t bytes) override {
+    BudgetState::ReserveLocked(bytes);
+    profile.peak_working = std::max(profile.peak_working, used);
+    if (auto* op = ProfileScope::Current(); op && &op->owner == &profile)
+      op->op.peak_working_bytes = std::max(op->op.peak_working_bytes, used);
+  }
+  QueryProfiler& profile;
+};
+}  // namespace
+
 BudgetState::BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation)
     : ledger(std::move(ledger)), limit(limit), reservation(reservation),
       metadata(this->ledger, sizeof(BudgetState)) {}
 
 QueryBudget::QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
-    std::optional<uint64_t> reservation) {
+    std::optional<uint64_t> reservation, QueryProfiler* profiler) {
   const auto grant = reservation.value_or(limit);
   if (!ledger || limit == 0 || grant == 0 || grant > limit) {
     throw EngineError(ErrorCode::Invalid, "query budget and ledger must be valid");
   }
-  state_ = std::make_shared<BudgetState>(std::move(ledger), limit, grant);
+  if (profiler) {
+    state_ = std::make_shared<ProfiledBudgetState>(std::move(ledger), limit, grant, *profiler);
+    profiler->peak_reserved = grant;
+  } else state_ = std::make_shared<BudgetState>(std::move(ledger), limit, grant);
   std::lock_guard lock(state_->ledger->mutex);
   auto& counters = state_->ledger->counters;
   counters.active_reserved_bytes = Add(counters.active_reserved_bytes, grant);
@@ -170,7 +267,7 @@ void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
   {
     std::lock_guard lock(state_->ledger->mutex);
     if (exported_) throw EngineError(ErrorCode::Invalid, "cannot allocate through an exported resource");
-    ReserveLocked(*state_, bytes);
+    state_->ReserveLocked(bytes);
     live_bytes_ += bytes;
     ++allocating_;
   }
@@ -222,7 +319,7 @@ class Allocation {
     if (!upstream_) throw EngineError(ErrorCode::Invalid, "missing upstream allocator");
     {
       std::lock_guard lock(ledger_->mutex);
-      ReserveLocked(*state_, size);
+      state_->ReserveLocked(size);
     }
     try {
       if (size != 0) data = static_cast<std::byte*>(upstream_->allocate(size, alignment));
