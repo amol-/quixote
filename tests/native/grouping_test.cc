@@ -103,6 +103,52 @@ void FilteredMinibatchTail() {
   CHECK(SortedRows(result) == (Rows{{{}, 2}, {7, 2048}, {8, 1}, {int64_t{7} << 32, 2}}));
 }
 
+void LargeIntegerGroupsWithNulls() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int groups = 65536;
+  std::vector<Cell> keys, values;
+  Rows expected{{{}, 7}, {std::numeric_limits<int64_t>::min(), 9}};
+  for (int round = 0; round < 3; ++round) {
+    for (int i = 0; i < groups; ++i) {
+      keys.push_back((i * 1031) % groups - groups / 2);
+      values.push_back(round + 1);
+    }
+    if (round == 1) {
+      keys.insert(keys.end(), {{}, std::numeric_limits<int64_t>::min()});
+      values.insert(values.end(), {7, 9});
+    }
+  }
+  for (int key = -groups / 2; key < groups / 2; ++key) expected.push_back({key, 6});
+  auto runtime = MakeTestRuntime({2, 1, 96 << 20});
+  Session session(runtime, 64 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, values})}));
+  CHECK(SortedRows(input.GroupBy({Col("k")}, {Col("v").Sum()}).Collect()) == expected);
+}
+
+void GroupJoinedLabelsAndDecimalPartials() {
+  const Schema facts{{{"key", Type::Int64, false, {}}, {"origin", Type::Boolean, true, {}},
+                      {"amount", Type::Decimal128(12, 2), false, {}}}, {}};
+  const Schema dimension{{{"id", Type::Int64, false, {}}, {"destination", Type::Boolean, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  auto movements = session.FromTable(Table::FromBatches(facts, {FixtureBatch(facts,
+      {{7, 9, 8, 7, 8, 99}, {0, 0, 1, 1, {}, 1}, {125, -25, 75, 50, -5, 999}}, 7, true)}));
+  auto places = session.FromTable(Table::FromBatches(dimension, {
+      FixtureBatch(dimension, {{7, 8}, {1, 0}}, 3), FixtureBatch(dimension, {{9}, {1}}, 9)}));
+
+  auto crossing = movements.Join(places, {"key"}, {"id"}, JoinType::Inner)
+      .Filter(Col("origin").NotEqual(Col("destination")))
+      .GroupBy({Col("destination")}, {Col("amount").Sum()}).Collect();
+  CHECK(SortedRows(crossing) == (Rows{{0, 75}, {1, 100}}));
+
+  auto partials = movements.GroupBy({Col("key")}, {Col("amount").Sum().Alias("subtotal")});
+  auto totals = partials.Join(places, {"key"}, {"id"}, JoinType::Inner)
+      .GroupBy({IfElse(Col("destination"), LitUtf8("east"), LitUtf8("west")).Alias("label")},
+               {Col("subtotal").Sum().Alias("total")})
+      .Select({Col("label").Equal(LitUtf8("east")).Alias("east"), Col("total")}).Collect();
+  CHECK(SortedRows(totals) == (Rows{{0, 70}, {1, 150}}));
+}
+
 void SingleKeyGroupingFitsSmallBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   std::vector<Cell> keys(32768, 7);
@@ -665,9 +711,11 @@ int main() {
     DecimalGroupPartials<int32_t>();
     DecimalGroupPartials<int64_t>();
     NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
+    GroupJoinedLabelsAndDecimalPartials();
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     DenseDistinctAcrossWideBatches();
+    LargeIntegerGroupsWithNulls();
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);

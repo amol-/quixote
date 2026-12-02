@@ -388,12 +388,13 @@ class IntegerIndex {
       }
       if (consecutive_) return 0;
     }
-    // At most eight bytes of slot storage per staged key, comparable to
-    // the chains alone in the partitioned index. Compute the span in 128 bits.
+    // A dense range needs at most eight bytes of slots per staged key.
     if (!paired_ && span <= Int128(first_.size()) * 2) {
       slots_.resize(static_cast<size_t>(span), missing);
       return 1;
     }
+    if (!paired_ && !membership_ && filters && first_.size() >= 65536 &&
+        span <= Int128(first_.size()) * 16 && TryWideSlots(span, query)) return 1;
     // When a composite build has short runs of the leading key, a slot can
     // point directly into the two staged key arrays. Bound both the slot
     // space and the work needed to check the trailing key.
@@ -606,6 +607,22 @@ class IntegerIndex {
     return missing;
   }
 
+  bool TryWideSlots(Int128 span, QueryState& query) {
+    const auto& state = *query.budget()->state();
+    {
+      std::lock_guard lock(state.ledger->mutex);
+      if (span * sizeof(uint32_t) > std::min(state.limit / 128, (state.reservation - state.used) / 16))
+        return false;
+    }
+    // Another stage can use the reservation between the check and allocation.
+    try {
+      slots_.resize(static_cast<size_t>(span), missing);
+      return true;
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return false;
+    }
+  }
   uint32_t Payload(size_t i) const { return payload_.empty() ? static_cast<uint32_t>(i) : payload_[i]; }
 
   static void Load(const Batch& batch, const std::vector<std::size_t>& keys, uint32_t start,
