@@ -8,6 +8,7 @@ namespace quixote::detail {
 Vector ColumnVector(Type type, const Column& column, uint64_t begin) {
   Vector::Kind kind;
   switch (type.id()) {
+    case TypeId::kLargeBinary: case TypeId::kLargeUtf8:
     case TypeId::Binary: case TypeId::Utf8: kind = Vector::Scalar; break;
     case TypeId::Boolean: kind = Vector::Bitmap; break;
     case TypeId::Date32: case TypeId::Int32: case TypeId::Float32: kind = Vector::Integers32; break;
@@ -58,6 +59,22 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+  if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {
+    if (expr.type.offset_width() == 8) return left;
+    // A conditional can discard an oversized value. Carry the failure on its
+    // lane until the parent selects a value or materializes the output.
+    auto result = left;
+    auto& errors = scratch.slots[slot].errors;
+    errors.assign((count + 7) / 8, 0);
+    for (size_t i = 0; i < (selection ? selection->size() : count); ++i) {
+      const auto row = selection ? (*selection)[i] : i;
+      if (HasError(left, row) || (IsValid(left, row) && ReadString(left, row)->size() > INT32_MAX)) {
+        bits::SetBitTo(errors.data(), row, true);
+        result.errors = errors.data();
+      }
+    }
+    return result;
+  }
   const auto right = expr.right ? Evaluate(scratch, *expr.right, batch, begin, count, selection, narrow_decimals) : Vector{};
   if (expr.op >= Op::IfElse) {
     const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals) : Vector{};

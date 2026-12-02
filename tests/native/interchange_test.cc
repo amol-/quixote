@@ -38,13 +38,15 @@ void ImportAndExport() {
   CHECK(counts->arrays == 1 && counts->schemas == 1);
 }
 
+template <class Offset>
 void StringSlices(bool binary) {
   const uint8_t validity[] = {0b1011};
-  int32_t offsets[] = {0, 4, 4, 4, 6};
+  Offset offsets[] = {0, 4, 4, 4, 6};
   const char bytes[] = "skipxy";
-  alignas(int32_t) std::byte storage[sizeof(offsets) + 1];
+  alignas(Offset) std::byte storage[sizeof(offsets) + 1];
   const void* buffers[] = {validity, storage + 1, bytes};
-  ArrowSchema schema{binary ? "z" : "u", "s", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr,
+  const char* format = sizeof(Offset) == 8 ? (binary ? "Z" : "U") : (binary ? "z" : "u");
+  ArrowSchema schema{format, "s", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr,
     [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
   ArrowArray array{3, 1, 1, 3, 0, buffers, nullptr, nullptr,
     [](ArrowArray* a) { a->release = nullptr; }, nullptr};
@@ -57,9 +59,12 @@ void StringSlices(bool binary) {
   offsets[2] = 4;
   std::memcpy(storage + 1, offsets, sizeof(offsets));
   auto batch = ImportArray(&schema,&array);
-  CHECK(batch.schema().fields[0].type == (binary ? Type::Binary() : Type::Utf8));
+  const Type type = sizeof(Offset) == 8 ? (binary ? Type::LargeBinary() : Type::LargeUtf8())
+                                        : (binary ? Type::Binary() : Type::Utf8);
+  CHECK(batch.schema().fields[0].type == type);
   ArrowSchema out_schema{}; ArrowArray out{};
   ExportArray(batch,&out_schema,&out);
+  CHECK(std::strcmp(out_schema.children[0]->format, format) == 0);
   CHECK(out.children[0]->offset == 1 && out.children[0]->n_buffers == 3);
   for (int i = 0; i < 3; ++i) CHECK(out.children[0]->buffers[i] == buffers[i]);
   auto runtime = Runtime::Make({1, 1, 2 << 20});
@@ -120,15 +125,27 @@ void DateArrays() {
   CHECK(Values(Table::FromBatches(roundtrip.schema(), {roundtrip})) ==
         (std::vector<Cell>{INT32_MIN, -1, 0, 8766, INT32_MAX}));
 
+  int64_t millis[]{123, -1, 0, 86400001};
+  const void* ms_buffers[]{nullptr, millis};
+  ArrowSchema ms_schema{"tdm", "day", nullptr, 0, 0, nullptr, nullptr,
+    [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+  ArrowArray ms_array{3, 0, 1, 2, 0, ms_buffers, nullptr, nullptr,
+    [](ArrowArray* a) { a->release = nullptr; }, nullptr};
+  auto ms_batch = ImportArray(&ms_schema, &ms_array);
+  ExportArray(ms_batch, &exported_schema, &exported);
+  CHECK(std::strcmp(exported_schema.children[0]->format, "tdm") == 0);
+  CHECK(exported.children[0]->offset == 1 && exported.children[0]->buffers[1] == millis);
+  exported_schema.release(&exported_schema); exported.release(&exported);
+
   for (const bool date64 : {false, true}) {
     ArrowSchema bad_schema{date64 ? "tdm" : "tdD", "day", nullptr, 0, 0, nullptr, nullptr,
       [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
-    ArrowArray bad_array{2, 0, date64 ? 0 : INT64_MAX / 32, 2, 0, buffers, nullptr, nullptr,
+    ArrowArray bad_array{2, 0, INT64_MAX / 32, 2, 0, buffers, nullptr, nullptr,
       [](ArrowArray* a) { a->release = nullptr; }, nullptr};
     bool rejected = false;
     try { (void)ImportArray(&bad_schema, &bad_array); }
     catch (const EngineError& e) {
-      rejected = e.code() == (date64 ? ErrorCode::NotImplemented : ErrorCode::Invalid);
+      rejected = e.code() == ErrorCode::Invalid;
     }
     CHECK(rejected && bad_schema.release && bad_array.release);
     bad_schema.release(&bad_schema); bad_array.release(&bad_array);
@@ -160,6 +177,37 @@ void RejectedOwnership() {
     CHECK(counts->arrays == 0 && counts->schemas == 0);
     schema.release(&schema); array.release(&array);
     CHECK(counts->arrays == 1 && counts->schemas == 1);
+  }
+}
+
+void ReplayEmptyLargeStream() {
+  auto runtime = Runtime::Make({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  for (const char* format : {"U", "Z"}) {
+    struct Producer { const char* format; int batch = 0; } producer{format};
+    ArrowArrayStream stream{
+      [](ArrowArrayStream* s, ArrowSchema* out) {
+        *out = {static_cast<Producer*>(s->private_data)->format, "v", nullptr, 0, 0, nullptr, nullptr,
+                [](ArrowSchema* p) { p->release = nullptr; }, nullptr};
+        return 0;
+      },
+      [](ArrowArrayStream* s, ArrowArray* out) {
+        static const int64_t offsets[]{0, 3};
+        static const void* empty[]{nullptr, nullptr, nullptr};
+        static const void* populated[]{nullptr, offsets, "abc"};
+        const auto batch = static_cast<Producer*>(s->private_data)->batch++;
+        *out = {};
+        if (batch < 2)
+          *out = {batch, 0, 0, 3, 0, batch ? populated : empty, nullptr, nullptr,
+                  [](ArrowArray* a) { a->release = nullptr; }, nullptr};
+        return 0;
+      },
+      nullptr, [](ArrowArrayStream* s) { s->release = nullptr; }, &producer};
+    auto q = session.FromSource(ImportStream(&stream));
+    auto table = q.UnionAll(q).Collect();
+    CHECK(table.schema().fields[0].type == (format[0] == 'U' ? Type::LargeUtf8() : Type::LargeBinary()));
+    auto lengths = session.FromTable(table).Select({Col("v").ByteLength()}).Collect();
+    CHECK(Values(lengths) == (std::vector<Cell>{3, 3}));
   }
 }
 
@@ -258,7 +306,7 @@ void FailedStreamImportAndClose() {
   ArrowArrayStream stream{}; ProduceStream(&stream, counts);
   const auto original = stream.get_schema;
   stream.get_schema = [](ArrowArrayStream*, ArrowSchema* out) {
-    static const char* unsupported = "Z";
+    static const char* unsupported = "w:6";
     *out = {unsupported, "s", nullptr, 0, 0, nullptr, nullptr,
             [](ArrowSchema* p) { p->release = nullptr; }, nullptr};
     return 0;
@@ -485,7 +533,7 @@ void SortReleasesForeignInputOutsidePublication() {
 }
 
 int main() {
-  try { ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices(false); StringSlices(true); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
+  try { ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); }
