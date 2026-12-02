@@ -70,6 +70,45 @@ def test_utf8_gather_repeats_build_rows_in_probe_order():
     assert result["label"].to_pylist() == ["雪", "", "雪"]
 
 
+@pytest.mark.parametrize("large_build", [False, True])
+def test_gather_sliced_build_payloads_across_row_pages(large_build):
+    from decimal import Decimal
+
+    schema = pa.schema([
+        pa.field("k", pa.int32(), nullable=False), pa.field("n", pa.int8(), nullable=False),
+        ("d", pa.decimal128(26, 2)), ("f", pa.float32()), ("s", pa.string()), ("b", pa.bool_()),
+    ])
+    batches = []
+    start = 0
+    for length in (63, 2, 1, 61, 2, 68):
+        ids = range(start - 1, start + length)
+        columns = [
+            list(ids), [i % 100 for i in ids],
+            [None if i % 7 == 0 else Decimal(10**21 + i).scaleb(-2) for i in ids],
+            [None if i % 5 == 0 else i / 4 for i in ids],
+            [None if i % 3 == 0 else f"雪{i}" for i in ids],
+            [None if i % 4 == 0 else bool(i & 1) for i in ids],
+        ]
+        batches.append(pa.record_batch(columns, schema=schema).slice(1))
+        start += length
+    if large_build:
+        padding = pa.record_batch([
+            pa.repeat(pa.scalar(value, field.type), 65536)
+            for field, value in zip(schema, [-1, 0, None, None, None, None])
+        ], schema=schema)
+        batches.extend([padding] * 16)
+    build = pa.Table.from_batches(batches)
+    ids = [128, 0, 127, 64, 63, 196, 65, 66, 126, 64, 400]
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        probe = session.from_arrow(pa.table({"key": pa.array(ids, pa.int32())}))
+        result = pa.table(probe.join(session.from_arrow(build), left_on="key", right_on="k",
+                                     how="left").collect())
+    expected = build.take(pa.array(ids[:-1] + [None]))
+    for name in build.column_names:
+        assert result.schema.field(name).nullable
+        assert result[name].equals(expected[name])
+
+
 def test_q21_residual_and_downstream_stages():
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         orders = session.from_arrow(pa.record_batch({"k": [1, 2, 3], "supplier": [10, 20, 30]}))
@@ -238,23 +277,33 @@ def test_decimal_and_date_key_payloads_and_arrow_metadata():
     assert result["d_r"].to_pylist() == batch["d"].to_pylist()
 
 
-def test_parquet_narrow_decimal_join_and_sink(tmp_path):
+@pytest.mark.parametrize("precision", [9, 18])
+def test_parquet_narrow_decimal_join_and_sink(tmp_path, precision):
     import os
     from decimal import Decimal
     import pyarrow.parquet as pq
 
     if not os.environ.get("QUIXOTE_TEST_PARQUET"):
         pytest.skip("Parquet component")
-    data = pa.table({"k": pa.array([Decimal("-2.50"), None, Decimal("3.25")], pa.decimal128(9, 2)),
+    data = pa.table({"k": pa.array([Decimal("-2.50"), None, Decimal("3.25")], pa.decimal128(precision, 2)),
                      "id": [1, 2, 3]})
     source, dest = tmp_path / "values.parquet", tmp_path / "pairs.parquet"
-    pq.write_table(data, source, store_decimal_as_integer=True, use_dictionary=False, compression="zstd")
+    pq.write_table(data, source, row_group_size=1, store_decimal_as_integer=True,
+                   use_dictionary=False, compression="zstd")
     with make_runtime(cpu_threads=4, io_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(source)
         query = scan.join(scan, "k", how="left")
         query.sink_parquet(dest)
         with query.stream() as stream:
             streamed = pa.RecordBatchReader.from_stream(stream).read_all()
+        # Probe several build batches at once, then mix the private Parquet
+        # width with an Arrow decimal128 batch of the same logical type.
+        extra = session.from_arrow(pa.table({"k": pa.array([Decimal("-9.75")], data["k"].type),
+                                            "id": [4]}))
+        for right, last in ((scan, None), (scan.union_all(extra), Decimal("-9.75"))):
+            left = session.from_arrow(pa.table({"id": [3, 0, 1, 2, 4]}))
+            actual = pa.table(left.join(right, on="id", how="left").collect())["k"]
+            assert actual.to_pylist() == [Decimal("3.25"), None, Decimal("-2.50"), None, last]
     assert streamed.equals(pq.read_table(dest))
     assert streamed["id_right"].to_pylist() == [1, None, 3]
     assert streamed["k_right"].to_pylist() == data["k"].to_pylist()
@@ -340,6 +389,20 @@ def test_integer_build_null_keys_after_unfiltered_batch():
         probe = session.from_arrow(pa.table({"k": [5, 7]}))
         result = pa.table(probe.join(session.from_arrow(build), "k").collect())
     assert result["v"].to_pylist() == [11, 15, 10, 13, 14]
+
+
+@pytest.mark.parametrize("middle,tail", [(4, 4), (1, 4), (4, 1)])
+def test_composite_slot_run_boundaries(middle, tail):
+    keys = [(leading, trailing) for leading, n in ((1, 4), (3, middle), (4, tail))
+            for trailing in [0, 1, 1, 2][:n]]
+    build = pa.table({"a": [a for a, _ in keys], "b": [b for _, b in keys], "v": range(len(keys))})
+    build = pa.Table.from_batches(build.to_batches(max_chunksize=3))
+    probes = [(4, 2), (3, 1), (1, 1), (2, 0), (3, 2), (4, 1)]
+    left = pa.table({"a": [a for a, _ in probes], "b": [b for _, b in probes]})
+    expected = [v for pair in probes for v in ([i for i, key in enumerate(keys) if key == pair] or [None])]
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        result = session.from_arrow(left).join(session.from_arrow(build), ["a", "b"], how="left").collect()
+    assert pa.table(result)["v"].to_pylist() == expected
 
 
 @pytest.mark.parametrize("workers", [1, 8])
@@ -657,11 +720,13 @@ def test_join_spill_quota_and_small_build(tmp_path):
 
 
 @pytest.mark.parametrize("phase", ["build", "probe", "output"])
-def test_cancel_spilled_join(tmp_path, phase):
+@pytest.mark.parametrize("key_type", [pa.uint64(), pa.int32()])
+def test_cancel_spilled_join(tmp_path, phase, key_type):
     import threading
 
     entered, release = threading.Event(), threading.Event()
-    batch = pa.record_batch({"k": pa.array(range(2**63, 2**63 + 4096), pa.uint64())})
+    start = 2**63 if key_type == pa.uint64() else -2048
+    batch = pa.record_batch({"k": pa.array(range(start, start + 4096), key_type)})
     data = pa.Table.from_batches([batch] * 64)
     with make_runtime(cpu_threads=8, io_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         def batches():
@@ -687,7 +752,8 @@ def test_cancel_spilled_join(tmp_path, phase):
                 release.set()
             with pytest.raises(qe.CancelledError):
                 next(stream)
-        assert rt.stats()["spilled_bytes"] == 0
+        stats = rt.stats()
+        assert stats["spilled_bytes"] == stats["working_live_bytes"] == stats["active_reserved_bytes"] == 0
         assert list(tmp_path.iterdir()) == []
 
 
