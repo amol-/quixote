@@ -5,6 +5,7 @@
 #include "runtime_filter.h"
 #include "scan_predicate.h"
 #include "kernels_ext.h"
+#include "nested.h"
 #include "task_trace.h"
 #include "grouping.h"
 #include "spill.h"
@@ -77,7 +78,7 @@ namespace {
 uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
   if (expr.op == Op::Literal || expr.op == Op::Column || !cap) return 0;
   // Transformed text can fill the budget even for a single row.
-  if (OwnsStringBytes(expr.op)) return cap;
+  if (OwnsStringBytes(expr.op) || expr.type.is_nested() || expr.op >= Op::StructPack) return cap;
   WorkingBound count(cap);
   count.Add(1);
   if (expr.left) count.Add(ScratchSlots(*expr.left, cap - count.bytes()));
@@ -90,7 +91,7 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
                               std::size_t contexts, uint64_t limit) {
   // The winning string and its output buffer can each span the query budget.
   for (const auto& value : plan.values)
-    if (value->type.has_byte_offsets()) return limit;
+    if (value->type.has_byte_offsets() || value->type.is_nested()) return limit;
   WorkingBound total(limit);
   total.Add(scan_bytes);
   if (total.bytes() == limit) return limit;
@@ -203,31 +204,36 @@ struct GroupSpill {
   GroupSpill(std::pmr::memory_resource* resource, size_t contexts, uint64_t limit, const BoundPlan& plan)
       : frame_schema(GroupState::SpillSchema(plan)), memory(resource), partitions(fanout, resource), prefixes(fanout, resource),
         runs(resource), replays(resource), tails(contexts, resource), flush_offsets(contexts, resource),
-        deferred_bitmaps(contexts, resource), input_bytes(limit / contexts / 16) {}
+        deferred_bitmaps(contexts, resource), nested_winners(resource), input_bytes(limit / contexts / 16) {
+    for (const auto& value : plan.values)
+      if (value->op == Op::AnyValue && value->type.is_nested()) nested_winners.push_back(value->left.get());
+  }
 
   // Foreign Arrow buffers may exceed the query budget. Use physical offsets
   // to bound the bytes a morsel could copy into its group and extrema arenas.
   size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection) {
     auto count = selection ? selection->size() : rows;
     while (count) {
-      uint64_t available = input_bytes;
-      bool fits = true;
+      const auto first = begin + (selection ? selection->front() : 0);
+      const auto end = begin + (selection ? uint64_t((*selection)[count - 1]) + 1 : count);
+      WorkingBound growth(input_bytes + 1);
       for (const auto& column : columns) {
-        if (!column.offsets.size()) continue;
-        const auto offset = column.offset + begin;
-        const auto first = offset + (selection ? selection->front() : 0);
-        const auto end = offset + (selection ? (*selection)[count - 1] + 1 : count);
-        const uint64_t bytes = StringOffset(column, end) - StringOffset(column, first);
-        if (bytes > available) {
-          fits = false;
-          break;
-        }
-        available -= bytes;
+        if (column.children || !column.offsets.size()) continue;
+        growth.Add(StringOffset(column, column.offset + end) - StringOffset(column, column.offset + first));
       }
+      for (const auto* winner : nested_winners) {
+        WorkingBound encoded(input_bytes + 1);
+        // Give an unbounded computed value one row without evaluating it before its filter.
+        if (!BoundEncodedWinner(encoded, *winner, columns, first, end - first)) return 1;
+        // A growing winner can briefly hold its old buffer and a double-sized replacement.
+        growth.Add(count, sizeof(std::pmr::string) + 1);
+        growth.Add(encoded.bytes(), 3);
+      }
+      const bool fits = growth.bytes() <= input_bytes;
       if (fits || count == 1) {
         // For direct byte keys the entire morsel bounds any single field.
         // An oversized record must still have the budget to itself at flush.
-        if (parallel_key_bytes && (!fits || input_bytes - available > parallel_key_bytes))
+        if (parallel_key_bytes && (!fits || growth.bytes() > parallel_key_bytes))
           oversized_keys.store(true, std::memory_order_relaxed);
         break;
       }
@@ -312,6 +318,7 @@ struct GroupSpill {
   uint64_t parallel_key_bytes = 0;
   std::atomic<bool> oversized_keys{false};
   std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
+  std::pmr::vector<const BoundExpr*> nested_winners;
   const uint64_t input_bytes;
   std::optional<BoundPlan> float_rows;
   Buffer ordinals;
@@ -478,7 +485,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       moment_bytes_per_group_ = sizeof(Moments) * std::ranges::count_if(plan_->values, [](const auto& e) { return IsVariance(e->op); });
       has_variable_groups_ = std::ranges::any_of(plan_->keys, [](const auto& expr) {
         return InternedGroupKey(expr->type);
-      }) || std::ranges::any_of(plan_->values, [](const auto& expr) { return expr->type.has_byte_offsets(); });
+      }) || std::ranges::any_of(plan_->values, [](const auto& expr) { return expr->type.has_byte_offsets() || expr->type.is_nested(); });
       // Preserve frame order for floating-point partials and leave room
       // for every concurrent frame, partition copy and writer buffer.
       const auto per_context = budget_->state()->limit / contexts;
@@ -1812,7 +1819,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // Final columns and their published descriptors overlap. Once all
       // partials are merged, their scratch and accumulators can be released.
       locals_.clear();
-      auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals, aggregate_storage);
+      auto batch = Reduce(budget_, *plan_, merged, decimals, aggregate_storage);
       output_->CountOutput(batch.num_rows());
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));
