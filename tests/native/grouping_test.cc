@@ -107,18 +107,17 @@ void LargeIntegerGroupsWithNulls() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   constexpr int groups = 65536;
   std::vector<Cell> keys, values;
-  Rows expected{{{}, 7}, {std::numeric_limits<int64_t>::min(), 9}};
+  Rows expected{{{}, 21}, {std::numeric_limits<int64_t>::min(), 9}};
   for (int round = 0; round < 3; ++round) {
     for (int i = 0; i < groups; ++i) {
       keys.push_back((i * 1031) % groups - groups / 2);
       values.push_back(round + 1);
     }
-    if (round == 1) {
-      keys.insert(keys.end(), {{}, std::numeric_limits<int64_t>::min()});
-      values.insert(values.end(), {7, 9});
-    }
+    // Null and zero have the same hash and different group IDs.
+    keys.insert(keys.end(), {{}, 0, std::numeric_limits<int64_t>::min()});
+    values.insert(values.end(), {7, 1, 3});
   }
-  for (int key = -groups / 2; key < groups / 2; ++key) expected.push_back({key, 6});
+  for (int key = -groups / 2; key < groups / 2; ++key) expected.push_back({key, key == 0 ? 9 : 6});
   auto runtime = MakeTestRuntime({2, 1, 96 << 20});
   Session session(runtime, 64 << 20);
   auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, values})}));
@@ -524,7 +523,8 @@ void DecimalGroupPartials() {
         std::array<uint32_t, 512> ids;
         std::array<T, 512> values;
         std::array<uint8_t, 64> bits{};
-        for (size_t i = 0; i < ids.size(); ++i) {
+        const auto rows = std::span(ids).first(ids.size() - block % 4);
+        for (size_t i = 0; i < rows.size(); ++i) {
           auto id = ids[i] = (i * 7 + i / 19) % groups;
           if (block == 0) values[i] = std::numeric_limits<T>::min();
           else if (block == 1) values[i] = std::numeric_limits<T>::max();
@@ -540,7 +540,7 @@ void DecimalGroupPartials() {
         }
         constexpr auto kind = sizeof(T) == 8 ? Vector::Decimal64 : Vector::Decimal32;
         state.AddDecimals(0, {kind, reinterpret_cast<const std::byte*>(values.data()),
-                              nullable ? bits.data() : nullptr}, ids);
+                              nullable ? bits.data() : nullptr}, rows);
         for (unsigned id = 0; id < groups; ++id) {
           Int128 actual;
           CHECK(state.Decimal(id, 0).Get(type, actual) && actual == sums[id]);

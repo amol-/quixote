@@ -269,19 +269,27 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
         for (size_t c = 0; c < N; ++c) hash = HashGroupKey(hash, keys[r][c], valid[r][c]);
         return hash;
       };
-      if (n > 4 && group.size() + n <= row_limit) {
+      if (fits && group.size() + n <= row_limit) {
         const auto before = group.size();
-        for (; i < 4; ++i) group.FindOrInsert(keys[i], valid[i], hash_row(i));
-        if (group.size() - before >= 3 && fits) {
-          group.AppendPacked({packed + i, n - i});
+        // A join may produce several adjacent copies of each distinct tuple.
+        // Sample four runs so their lengths do not bias the decision to defer.
+        for (size_t runs = 0; i < n && runs < 4; ++runs) {
+          group.FindOrInsert(keys[i], valid[i], hash_row(i));
+          const auto word = packed[i++];
+          while (i < n && packed[i] == word) ++i;
+        }
+        if (group.size() - before >= 3) {
+          const auto end = std::unique(packed + i, packed + n);
+          group.AppendPacked({packed + i, end});
           continue;
         }
       }
-      for (size_t r = i; r < n; ++r) hashes[r] = hash_row(r);
-    }
-    for (; i < n; ++i) {
-      const auto id = map(group, keys[i], valid[i], hashes[i]);
-      if constexpr (!DeferDistinct) group.scratch.ids[first + i] = id;
+      for (; i < n; ++i) {
+        if (fits && i && packed[i] == packed[i - 1]) continue;
+        group.FindOrInsert(keys[i], valid[i], hash_row(i));
+      }
+    } else {
+      for (; i < n; ++i) group.scratch.ids[first + i] = map(group, keys[i], valid[i], hashes[i]);
     }
   }
   return true;
@@ -1029,13 +1037,21 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
           std::array<std::array<uint64_t, small_groups>, 4> partials{};
           const auto* data = v.values + v.offset * sizeof(T);
           uint64_t range = 0;
-          for (size_t i = 0; i < ids.size(); ++i) {
+          auto add = [&](size_t i, size_t stripe) {
             T value;
             std::memcpy(&value, data + i * sizeof(T), sizeof(T));
             const auto bits = static_cast<uint64_t>(value);
             if constexpr (sizeof(T) == 8) range |= bits + (uint64_t{1} << 44);
-            partials[i % partials.size()][ids[i]] += (bits << 10) | 1;
+            partials[stripe][ids[i]] += (bits << 10) | 1;
+          };
+          size_t i = 0;
+          for (; i + 4 <= ids.size(); i += 4) {
+            add(i, 0);
+            add(i + 1, 1);
+            add(i + 2, 2);
+            add(i + 3, 3);
           }
+          for (; i < ids.size(); ++i) add(i, 0);
           // Values in [-2^44, 2^44) produce sums in [-2^53, 2^53).
           if (range < (uint64_t{1} << 45)) {
             for (size_t id = 0; id < size(); ++id) {
@@ -1149,6 +1165,31 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
 #endif
   const bool remap = std::any_of(plan.keys.begin(), plan.keys.end(),
                                  [](const auto& key) { return InternedGroupKey(key->type); });
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // Probe several incoming numeric groups together. A payload ID remains
+  // valid if an insertion grows the slot array before the tile is consumed.
+  if (key_count_ == 1 && !remap && count >= 64 && other.hashes_.size() == other.size()) {
+    std::array<uint32_t, 64> candidates;
+    for (size_t first = 0; first < count; first += candidates.size()) {
+      const auto n = std::min(count - first, candidates.size());
+      auto source = [&](size_t j) { return selected.empty() ? begin + first + j : size_t(selected[first + j]); };
+      if (slots_.empty()) {
+        std::fill_n(candidates.data(), n, 0);
+      } else {
+        for (size_t j = 0; j < n; ++j) candidates[j] = static_cast<uint32_t>(other.hashes_[source(j)]);
+        ProbeGroupSlots(slots_.data(), static_cast<uint32_t>(slots_.size() - 1), candidates.data(), n);
+      }
+      for (size_t j = 0; j < n; ++j) {
+        const auto i = source(j);
+        const auto id = candidates[j] - 1;
+        const auto group = candidates[j] && keys_[id] == other.keys_[i] && valid_[id] == other.valid_[i]
+            ? id : FindOrInsert(other.Key(i), other.Valid(i), other.hashes_[i]);
+        MergeRow(group, other, i);
+      }
+    }
+    return;
+  }
+#endif
   // Low-cardinality UTF-8 keys repeatedly visit the same source intern IDs.
   // Cache the translation only for this source and destination.
   std::array<int64_t, 256> translated;
