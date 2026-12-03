@@ -4,6 +4,106 @@ Updated 2026-12-02. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+## Runtime scheduling and memory accounting
+
+The plain CPU pool can run successive ready morsels on the same worker. It
+returns the context to the scheduler when another context is ready or queued,
+its own I/O needs service, or the query stops. Shared TBB workers return to
+their arena between morsels. Private worker deques share the pool's existing
+queue limit with external submissions. Working allocations claim their query's
+remaining grant atomically. Export and grant changes still synchronize
+with admission and caller-held memory.
+
+Padding every execution context exhausted the working grant in the 8 KiB
+Parquet writer test. The runtime now aligns the query's I/O bitmap and keeps
+the context's original size.
+In-place continuation in a shared TBB arena delayed an unrelated task on
+its only worker. A native test exercises that case.
+
+At TPC-H SF 100, Linux sampled 465 mutex, condition-variable or futex stacks
+in 10,101 CPU samples on Q04, Q12, Q21 and Q09 at `6ab79fa`. The candidate
+sampled 308 in 9,737. The per-thread sampler gave five equally busy calibration
+workers 50, 50, 49, 50 and 49 samples. On Apple M4, the combined share of
+the five profiled pthread and kernel synchronization functions fell from
+16.05% to 10.24% on Q04, 15.02% to 11.04% on Q12, 14.10% to 9.94% on
+Q21, and 6.05% to 5.19% on Q09. These are CPU sample shares. Wall-time
+comparisons use separate unprofiled runs.
+
+The table gives the median sum of query wall times in seconds and the median
+within-pair change from `6ab79fa` to `b7bf967`. Linux ran four alternating
+pairs and M4 ran two, all at `-O2` with eight CPU workers. SF 1 and 10 used
+two I/O workers. SF 100 used eight, with 16 GiB per runtime and 8 GiB per query.
+
+| Host | Scale | Queries | Control (s) | Candidate (s) | Paired change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linux | 1 | 22 | 0.685 | 0.632 | −8.7% |
+| Linux | 10 | 22 | 5.456 | 5.100 | −6.1% |
+| Linux | 100 | 9 | 31.156 | 29.673 | −4.9% |
+| M4 | 1 | 22 | 0.469 | 0.442 | −5.8% |
+| M4 | 100 | 4 | 11.597 | 11.141 | −3.9% |
+
+All nine Linux SF 100 queries improved, ranging from 0.4% on Q14 to
+10.6% on Q04. Linux Q18 took 4.6% longer at SF 1 and Q14 took 1.9%
+longer at SF 10. M4 Q11 took 3.1% longer at SF 1.
+
+In six alternating Linux pairs, 262,144 uncontended ready turns took a median
+of 29.6 ms on the control and 1.3 ms on the candidate. Eight chains of worker
+submissions took 238.3 and 46.5 ms for the same total number of tasks.
+Eight threads making and releasing 524,288 allocations across independent
+query budgets on one ledger took 261.1 and 127.1 ms.
+
+Two mixed-load runs each used 14 alternating pairs. All 3,584 short queries
+per variant completed during the four long-running clients' work. Median
+within-pair changes in actual short-query latency were +1.8% at p50 and
+−6.2% at p99. Scheduled p99 changed by −0.4%. Actual p99 varied between runs
+(+1.9% and −14.2%). Suppressing the scheduler pump on every wake without a
+waiting context increased actual p50 by a further 1.2% and long workload
+wall time by 1.6% in its paired comparison.
+
+Linux and M4 each passed all 45 native tests. Linux passed 1,961 staged
+Python tests with PyArrow 26.0.0 and DuckDB 2.0.1, seven GCC ASan/UBSan
+targets, the optional TBB and task-trace tests, the type check and the SIMD
+audit. All 110 fresh DuckDB comparisons passed at each of SF 0.01 and 0.1.
+
+At `b7bf967`, a yielding query ran all 64 turns of a regression test before
+an older query got one turn. A cancellation hook occupied the other worker.
+When a worker takes the newest task ahead of older work, its deque now serves
+the oldest task on the next pop. The test keeps the hook occupied and checks
+that the older query runs after at most one turn of the newer query.
+
+In four alternating Linux comparisons, the fix reduced summed wall time
+against `6ab79fa` by 0.9% at SF 1 (all 22 queries) and 7.4% at SF 100
+(Q04, Q12 and Q21). Against `b7bf967`, eight paired comparisons including
+four fresh head-to-head runs gave 0.5% less wall time at SF 1 and 1.4% more
+at SF 100. In six runs per build, eight worker submission chains took a
+median of 252.2 ms at `6ab79fa`, 54.8 ms at `b7bf967` and 51.6 ms with the fix.
+
+At `cb8740d`, a caller could keep the injection queue nonempty and prevent a
+worker from reaching its own deque. Each worker now alternates between the
+two queues when both have work. The local turn serves the oldest task.
+A two-worker runtime test keeps one worker in a cancellation hook while the
+other runs eight ready turns of a sibling query and eight external queries.
+Four alternating Linux pairs against `cb8740d` took 0.6% less summed wall time
+at SF 1 (all 22 queries) and 1.6% less at SF 100 (Q04, Q12 and Q21),
+using the median within-pair change. Each build won two pairs at each scale.
+
+At `b537cd8`, a blocked worker could leave an accepted query in its deque
+while another worker stayed busy with local or external submissions. After
+sixteen local or external selections, a busy worker now checks one peer's
+deque for its oldest task. Even with both queues busy, a worker visits every
+peer within `16 × (worker count − 1)` local or external selections.
+An idle worker checks every peer before parking. Both searches advance the
+same rotating cursor. Local and external work keep their alternating turns.
+A ready callback checks for runnable query work on every turn. It also checks
+the whole executor on its first ready turn and every eighth turn thereafter
+for callbacks submitted outside the query scheduler.
+
+Four alternating Linux blocks compared this policy with both earlier builds.
+Against `b537cd8`, the median paired change in summed wall time was +1.5% at
+SF 1 (all 22 queries) and −0.1% at SF 100 (Q04, Q12 and Q21). Each build
+won two blocks at each scale. Against the pre-wave `6ab79fa`, wall time fell
+3.7% and 6.0%, respectively.
+
 ## Maps and nested Parquet
 
 Arrow C Data and Stream preserve map buffers and the sorted-key flag.
