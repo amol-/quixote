@@ -1,9 +1,9 @@
-.kata.local.toml
+/*.local.toml
 /.venv/
 /build/
 /prefix/
 /dist/
 __pycache__/
 .pytest_cache/
-# roborev snapshots
+# Review snapshots
 /.roborev/
