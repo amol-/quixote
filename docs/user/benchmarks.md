@@ -1,94 +1,164 @@
-# Benchmarks and status
+# Benchmarks
 
-Quixote uses TPC-H Q01 through Q22 over local Parquet files as a correctness and
-performance test suite on Linux x86-64 (AVX2) and Apple Silicon (NEON). Results
-are checked against DuckDB 2.0.1 on the exact same Parquet files.
+We run the 22 TPC-H queries in four engines on the same Parquet files: Quixote,
+DuckDB, Apache Arrow's Acero and Apache DataFusion. Before timing a query, we
+check each engine's answer against a reference result. All of the numbers below
+come from one script that you can run on your own machine. See
+[Run it yourself](#run-it-yourself).
 
-These numbers are engineering reference points, not an apples-to-apples SQL
-engine comparison:
+These numbers are not an official, audited TPC-H result. Read
+[How we measure](#how-we-measure) before drawing conclusions. In particular,
+Quixote and Acero run plans we wrote by hand, while DuckDB and DataFusion plan
+the SQL themselves.
 
-- **No SQL parser**: Quixote runs hand-written physical query plans in
-  `benchmarks/tpch/`, while DuckDB parses, plans, and optimizes SQL.
-- **Build flags**: Quixote is built with explicit `-O2 -g0 -DNDEBUG`, vendored
-  static Zstd 1.5.7, and no Arrow C++ runtime dependency.
-- **Measurement setup**: 8 CPU threads for both engines (`2` I/O threads at
-  SF 1.0 and SF 10; `8` I/O threads at SF 100), median of 5 runs (SF 1.0 / 10)
-  or 3 runs (SF 100) after warmup on idle machines, with nominal Apple Silicon
-  thermals and zero disk spill under the configured query limits (`2 GiB` /
-  `4 GiB` / `8 GiB`).
+<!-- SCALING -->
 
-## Scale summary (commit `8c70ca9`)
+## 8 threads on a workstation and a laptop
 
-All 22 queries matched DuckDB 2.0.1 outputs at every scale on both platforms.
+<div class="qx-chart" markdown>
+![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-light.svg#only-light)
+![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-dark.svg#only-dark)
+</div>
 
-| Scale | Platform | Threads | Quixote total | DuckDB 2.0.1 ref | Ratio | Max peak working memory |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| SF 1.0 | Linux x86-64 (AVX2) | 8 CPU / 2 I/O | 577.9 ms | 953.7 ms | 0.61x | 57.5 MiB |
-| SF 1.0 | Apple Silicon M4 (NEON) | 8 CPU / 2 I/O | 402.0 ms | 611.2 ms | 0.66x | 55.4 MiB |
-| SF 10 | Linux x86-64 (AVX2) | 8 CPU / 2 I/O | 4,629.7 ms | 7,744.6 ms | 0.60x | 177.7 MiB |
-| SF 10 | Apple Silicon M4 (NEON) | 8 CPU / 2 I/O | 3,972.7 ms | 6,018.0 ms | 0.66x | 169.9 MiB |
-| SF 100 | Linux x86-64 (AVX2) | 8 CPU / 8 I/O | 46,191.4 ms | 77,795.6 ms | 0.59x | 1,294.3 MiB |
-| SF 100 | Apple Silicon M4 (NEON) | 8 CPU / 8 I/O | 42,697.2 ms | 63,561.2 ms | 0.67x | 1,293.8 MiB |
+Total time for all 22 queries at three data sizes, using 8 threads. These runs
+predate the Acero runner and the core-pinning suite.
 
-SF 100 spans roughly 23 GiB of local Parquet files (600 million `lineitem` rows).
+| Scale | Machine | Quixote | DuckDB 2.0.1 | DataFusion 55.0 | Quixote peak memory |
+| --- | --- | ---: | ---: | ---: | ---: |
+| SF 1 | Linux workstation | **0.58 s** | 0.95 s | 1.23 s | 57 MiB |
+| SF 1 | Apple M4 laptop | **0.40 s** | 0.61 s | 0.82 s | 55 MiB |
+| SF 10 | Linux workstation | **4.63 s** | 7.74 s | 12.51 s | 178 MiB |
+| SF 10 | Apple M4 laptop | **3.97 s** | 6.02 s | 9.58 s | 170 MiB |
+| SF 100 | Linux workstation | **46.19 s** | 77.80 s | 155.68 s | 1,294 MiB |
+| SF 100 | Apple M4 laptop | **42.70 s** | 63.56 s | 133.22 s | 1,294 MiB |
 
-## Per-query SF 100 breakdown (commit `8c70ca9`)
+Peak memory is the most working memory that any one query used.
 
-Median elapsed milliseconds and peak working memory (`MiB`) per query at SF 100
-(`8` CPU threads, `8` I/O threads, `16 GiB` runtime limit, `8 GiB` query limit):
+## How we measure
 
-| Query | Linux Quixote (ms) | Linux DuckDB (ms) | Linux Peak (MiB) | M4 Quixote (ms) | M4 DuckDB (ms) | M4 Peak (MiB) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Q01 | 2,205.4 | 3,293.0 | 20.0 | 2,592.1 | 2,830.0 | 19.5 |
-| Q02 | 456.0 | 735.7 | 110.6 | 375.7 | 553.8 | 108.8 |
-| Q03 | 2,469.8 | 4,076.7 | 786.1 | 2,143.2 | 2,971.0 | 784.5 |
-| Q04 | 1,464.2 | 2,410.7 | 421.1 | 1,370.4 | 1,945.0 | 472.9 |
-| Q05 | 2,833.8 | 4,333.4 | 254.0 | 2,581.4 | 3,535.7 | 253.6 |
-| Q06 | 1,074.8 | 1,810.2 | 11.0 | 1,009.3 | 1,434.5 | 11.0 |
-| Q07 | 2,994.7 | 4,009.0 | 349.9 | 2,454.5 | 3,272.4 | 349.5 |
-| Q08 | 3,514.2 | 5,367.2 | 208.1 | 3,429.3 | 4,258.2 | 208.0 |
-| Q09 | 5,291.0 | 7,319.9 | 1,294.3 | 4,505.0 | 6,365.1 | 1,293.8 |
-| Q10 | 2,560.8 | 4,332.6 | 1,071.8 | 2,091.5 | 3,253.1 | 1,041.8 |
-| Q11 | 384.0 | 636.7 | 410.5 | 304.3 | 543.7 | 396.5 |
-| Q12 | 1,422.0 | 2,268.2 | 99.8 | 1,581.3 | 1,757.0 | 97.9 |
-| Q13 | 2,586.1 | 5,117.1 | 326.5 | 2,588.6 | 4,844.0 | 326.2 |
-| Q14 | 1,985.5 | 2,854.8 | 642.3 | 2,046.2 | 2,486.3 | 642.2 |
-| Q15 | 2,125.3 | 2,715.6 | 701.3 | 1,956.5 | 2,270.6 | 696.8 |
-| Q16 | 409.1 | 720.1 | 332.9 | 344.1 | 562.8 | 331.1 |
-| Q17 | 1,903.8 | 4,435.3 | 135.3 | 1,951.4 | 3,494.2 | 131.7 |
-| Q18 | 1,509.9 | 6,027.7 | 26.0 | 1,272.3 | 4,337.3 | 26.0 |
-| Q19 | 1,992.2 | 3,066.4 | 37.0 | 2,176.6 | 2,701.9 | 36.9 |
-| Q20 | 2,184.1 | 3,315.9 | 202.2 | 2,187.6 | 2,801.2 | 191.0 |
-| Q21 | 4,252.9 | 7,960.9 | 1,073.0 | 3,307.7 | 6,604.4 | 1,084.6 |
-| Q22 | 571.8 | 988.5 | 261.6 | 428.3 | 739.0 | 256.1 |
+**The same data.** DuckDB's TPC-H extension generates the tables, and we write
+them once as Zstd-compressed Parquet with 65,536 rows per row group. At SF 100
+the files total 23 GiB, and `lineitem` has 600 million rows. Every engine reads
+those same files from local disk, with the files already in the OS page cache.
 
-## Current status
+**The same answers.** DuckDB also writes the reference answer for each query.
+Before timing a query, each runner executes it once and compares the result to
+that answer. Decimals must match exactly and floating-point values within a
+relative error of 1e-5. A wrong answer stops the run.
 
-| Area | Status | Notes |
-| --- | --- | --- |
-| Arrow scalar types | Implemented | 19 nullable types via Arrow C Data / C Stream |
-| Nested Arrow types | Implemented | Struct, List, LargeList, Map (including nested Parquet I/O) |
-| Physical operators | Implemented | Filter, project, joins (all 7 types), groupby, aggregates, sort, top-K, window, set ops, UTF-8 regex |
-| Standalone Parquet | Implemented | V1/V2 reader, V2 writer, Zstd/Snappy/LZ4_RAW/Gzip, row-group and page-index pruning |
-| Spilling & budgets | Implemented | Query-wide working/reserved/held accounting; disk spill for sort, Grace joins, grouping, set ops |
-| Profiling | Implemented | Operator counters, JSON, OTLP/HTTP JSON, Perfetto traces (`QueryProfile`) |
-| SIMD dispatch | Implemented | Runtime AVX2 (x86-64) and NEON (arm64) kernels verified against scalar implementations |
-| Test suites | Passing | 45 native CTest suites, 1,974 Python tests (Linux), 16 relocated C++ SDK consumer checks |
-| SQL parser | Out of scope | Physical plan API only |
-| API & ABI stability | Experimental | Alpha (`0.1.0a1`); Python and C++ APIs may change |
+**What the time covers.** Each timed run starts from the query plan or SQL text
+and ends when the full result is an Arrow table in Python. For DuckDB and
+DataFusion this includes parsing and optimizing the SQL. We report the median
+of the timed runs: 3 runs at SF 100, 5 at SF 1 and SF 10.
 
-## Reproduce locally
+**Who chooses the plan.** Quixote and Acero have no SQL frontend, so we wrote
+each query as a physical plan:
+[Quixote's plans](https://github.com/wesm/quixote/tree/main/benchmarks/tpch) and
+[Acero's plans](https://github.com/wesm/quixote/blob/main/benchmarks/tpch/bench_acero.py).
+A hand-written plan fixes the join order and which side of each join is
+hashed. DuckDB and DataFusion have to find those choices with their optimizers,
+so this is not a like-for-like test of SQL engines. Acero's plans follow
+Quixote's join order where Acero supports it. Acero has no cross join, so for
+Q11, Q15 and Q22 its runner executes one plan to get a single value and passes
+that value into the next plan. Both steps are timed.
 
-From a source checkout with the `interop` dependency group installed:
+**Threads and cores.** In the scaling runs, "N cores" means each engine was
+told to use N threads and the whole process was bound to N physical cores on
+one CPU socket, using memory attached to that socket. The 8-thread runs set the
+thread count without binding to cores.
+
+| Engine | Thread settings |
+| --- | --- |
+| Quixote | `cpu_threads=N`, `io_threads=8` |
+| DuckDB 2.0.1 | `threads=N` |
+| Arrow Acero (PyArrow 26.0.0) | CPU pool of N threads; I/O pool left at 8 threads |
+| DataFusion 55.0.0 | `target_partitions=N`, `TOKIO_WORKER_THREADS=N` |
+
+**What we don't measure.** Cold-cache reads, concurrent queries and workloads
+that spill to disk. Quixote ran with a 16 GiB memory limit and an 8 GiB
+per-query budget at SF 100, and no query spilled.
+
+### Hardware
+
+| Machine | CPU | Memory | OS |
+| --- | --- | --- | --- |
+| Linux server (scaling runs) | 2 × AMD EPYC 7763, 64 cores each; runs used one socket | 512 GiB | Ubuntu Linux |
+| Linux workstation | AMD Ryzen Threadripper PRO 5995WX, 64 cores | 512 GiB | Ubuntu Linux |
+| Apple M4 laptop | Apple M4, 10 cores | 24 GiB | macOS |
+
+Quixote was built with `-O2 -g0 -DNDEBUG` and picks AVX2 (x86-64) or NEON
+(Apple Silicon) kernels at run time.
+
+## Run it yourself
+
+You need [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja and a
+C++20 compiler. Everything else, including Python and each engine at its pinned
+version, comes from uv. From a clone of the repository:
 
 ```sh
-uv run --no-sync python benchmarks/tpch/generate.py --scale 1.0 --out build/tpch-data/sf1.0
-uv run --no-sync python benchmarks/tpch/eval.py \
-  --data-dir build/tpch-data/sf1.0 \
-  --mode benchmark --runs 5 --threads 8 --io-threads 2 \
-  --memory-limit "4 GiB" --query-memory-limit "2 GiB"
+git clone https://github.com/wesm/quixote.git
+cd quixote
+uv run benchmarks/tpch/run.py --scale 10
 ```
 
-Replace `--scale 1.0` with `10` or `100` (adjusting `--memory-limit`,
-`--query-memory-limit`, and `--io-threads 8` for SF 100) to run the larger
-datasets.
+The command checks your tools and tells you how to fix anything missing. It
+builds Quixote with the same flags as our runs, generates the data with
+DuckDB, and runs all four engines at thread counts that halve from your number
+of physical cores. At the end it prints a table like this one and saves it as
+`summary.md`, with a scaling chart, in `build/tpch-results/sf10/`:
+
+```text
+| Threads | Quixote | DuckDB | Acero | DataFusion |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 4.63 | 7.74 | ... | 12.51 |
+```
+
+Run it again to pick up where it stopped. Finished data and runs are kept.
+Start with `--scale 1`, which takes a few minutes. SF 10 needs about 3 GB of
+disk. SF 100 needs about 60 GB while the data is generated, and a full sweep
+of four engines down to one core takes several hours. Use `--threads 8` to run
+a single thread count and `--engines quixote,duckdb` to run fewer engines.
+
+On Linux the runs are bound to physical cores with `numactl` when it is
+installed. macOS has no way to bind threads to cores, so there the thread
+count is only a request to each engine.
+
+Each result file holds the per-query times, and `suite.json` records the exact
+command for every run, the source revision and the machine's load average
+before and after. The results behind this page are in
+[`benchmarks/tpch/results/`](https://github.com/wesm/quixote/tree/main/benchmarks/tpch/results),
+and `scripts/render_benchmark_charts.py` redraws the charts from them.
+
+## Per-query results at SF 100, 8 threads
+
+<div class="qx-chart" markdown>
+![Per-query TPC-H SF 100 time at 8 threads for Q01 through Q22 on Linux x86-64 and Apple M4](assets/tpch-sf100-queries-light.svg#only-light)
+![Per-query TPC-H SF 100 time at 8 threads for Q01 through Q22 on Linux x86-64 and Apple M4](assets/tpch-sf100-queries-dark.svg#only-dark)
+</div>
+
+Median milliseconds per query.
+
+| Query | Linux Quixote | Linux DuckDB | Linux DataFusion | M4 Quixote | M4 DuckDB | M4 DataFusion | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q01 | 2,205.4 | 3,293.0 | 5,723.1 | 2,592.1 | 2,830.0 | 4,922.1 | 20.0 |
+| Q02 | 456.0 | 735.7 | 1,611.0 | 375.7 | 553.8 | 1,223.0 | 110.6 |
+| Q03 | 2,469.8 | 4,076.7 | 4,654.3 | 2,143.2 | 2,971.0 | 3,478.0 | 786.1 |
+| Q04 | 1,464.2 | 2,410.7 | 2,259.5 | 1,370.4 | 1,945.0 | 1,587.9 | 472.9 |
+| Q05 | 2,833.8 | 4,333.4 | 6,882.7 | 2,581.4 | 3,535.7 | 5,192.0 | 254.0 |
+| Q06 | 1,074.8 | 1,810.2 | 2,214.0 | 1,009.3 | 1,434.5 | 1,682.6 | 11.0 |
+| Q07 | 2,994.7 | 4,009.0 | 13,157.0 | 2,454.5 | 3,272.4 | 8,867.4 | 349.9 |
+| Q08 | 3,514.2 | 5,367.2 | 6,623.9 | 3,429.3 | 4,258.2 | 5,678.3 | 208.1 |
+| Q09 | 5,291.0 | 7,319.9 | 11,912.1 | 4,505.0 | 6,365.1 | 10,520.0 | 1,294.3 |
+| Q10 | 2,560.8 | 4,332.6 | 5,274.3 | 2,091.5 | 3,253.1 | 5,031.5 | 1,071.8 |
+| Q11 | 384.0 | 636.7 | 1,707.2 | 304.3 | 543.7 | 1,240.2 | 410.5 |
+| Q12 | 1,422.0 | 2,268.2 | 3,316.8 | 1,581.3 | 1,757.0 | 3,814.2 | 99.8 |
+| Q13 | 2,586.1 | 5,117.1 | 6,110.5 | 2,588.6 | 4,844.0 | 4,880.2 | 326.5 |
+| Q14 | 1,985.5 | 2,854.8 | 2,653.7 | 2,046.2 | 2,486.3 | 3,035.5 | 642.3 |
+| Q15 | 2,125.3 | 2,715.6 | 5,250.8 | 1,956.5 | 2,270.6 | 4,993.9 | 701.3 |
+| Q16 | 409.1 | 720.1 | 918.7 | 344.1 | 562.8 | 709.2 | 332.9 |
+| Q17 | 1,903.8 | 4,435.3 | 13,610.9 | 1,951.4 | 3,494.2 | 11,555.0 | 135.3 |
+| Q18 | 1,509.9 | 6,027.7 | 32,672.2 | 1,272.3 | 4,337.3 | 23,401.5 | 26.0 |
+| Q19 | 1,992.2 | 3,066.4 | 4,596.8 | 2,176.6 | 2,701.9 | 3,359.7 | 37.0 |
+| Q20 | 2,184.1 | 3,315.9 | 4,375.2 | 2,187.6 | 2,801.2 | 3,881.1 | 202.2 |
+| Q21 | 4,252.9 | 7,960.9 | 19,099.4 | 3,307.7 | 6,604.4 | 23,467.7 | 1,084.6 |
+| Q22 | 571.8 | 988.5 | 1,050.8 | 428.3 | 739.0 | 696.3 | 261.6 |

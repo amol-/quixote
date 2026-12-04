@@ -1,20 +1,48 @@
 # Quixote
 
-Quixote is an experimental C++20 query engine for Apache Arrow data and local
-Parquet files, with Python and C++ APIs. It is a pragmatic project for building
-and learning about vectorized execution, memory accounting, disk spilling, and
-zero-copy Arrow C Data/C Stream interchange.
+[![Docs](https://img.shields.io/badge/docs-quixote.sh-0f766e)](https://quixote.sh/)
+[![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776ab)](https://quixote.sh/installation/)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599c)](https://quixote.sh/cpp/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-475569)](LICENSE)
 
-Both APIs are experimental and there is no SQL parser. Build physical query
-plans in Python or C++, then collect results, stream batches, or write Parquet.
-Full documentation and benchmarks live at [quixote.sh](https://quixote.sh/).
+Quixote is a query engine for Arrow data and Parquet files. It is written in
+C++20, and you can call it from Python or C++. You build a query by chaining
+methods such as `filter`, `join` and `group_by`, and Quixote runs it on as many
+threads as you give it. It has no SQL parser.
 
-## Install and try it in Python
+Quixote is an alpha release (`0.1.0a1`), and its APIs will change.
+Documentation is at [quixote.sh](https://quixote.sh/).
+
+## TPC-H benchmarks
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-summary-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-summary-light.svg">
+  <img alt="TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4" src="https://quixote.sh/assets/tpch-sf100-summary-light.svg" width="760">
+</picture>
+
+Total time for the 22 TPC-H queries at 8 threads, with every engine reading the
+same Zstd Parquet files and every answer checked against reference results.
+
+| Scale | Machine | Quixote | DuckDB 2.0.1 | DataFusion 55.0 |
+| --- | --- | ---: | ---: | ---: |
+| SF 1 | Linux workstation | **0.58 s** | 0.95 s | 1.23 s |
+| SF 1 | Apple M4 laptop | **0.40 s** | 0.61 s | 0.82 s |
+| SF 10 | Linux workstation | **4.63 s** | 7.74 s | 12.51 s |
+| SF 10 | Apple M4 laptop | **3.97 s** | 6.02 s | 9.58 s |
+| SF 100 | Linux workstation | **46.19 s** | 77.80 s | 155.68 s |
+| SF 100 | Apple M4 laptop | **42.70 s** | 63.56 s | 133.22 s |
+
+Quixote runs plans we wrote by hand. DuckDB and DataFusion plan the SQL
+themselves, so this is not a like-for-like test of SQL engines. The
+[benchmarks page](https://quixote.sh/benchmarks/) explains how we measure and
+how to run the same comparison on your own machine.
+
+## Quickstart
 
 Install `quixote-engine` in a fresh virtual environment and import it as
-`quixote` (the unrelated `quixote` web framework uses the same import name).
-The wheel has no runtime Python dependencies; this example uses PyArrow to pass
-an Arrow batch in and read the result back:
+`quixote`. An unrelated web framework uses the same import name. The wheel has
+no Python dependencies. Add `pyarrow` to pass Arrow data in and out.
 
 ```sh
 uv venv .venv --python 3.14
@@ -34,31 +62,27 @@ with qe.Runtime() as runtime, qe.Session(runtime) as session:
 
 Prebuilt wheels target CPython 3.11 through 3.14 on Linux x86-64
 (`manylinux_2_28`) and Apple Silicon (macOS 15 or later). See the
-[installation guide](https://quixote.sh/installation/) to build from source or
-use the C++20 SDK.
+[installation guide](https://quixote.sh/installation/) for source builds and
+the C++20 SDK.
 
 ## What it does
 
-- **Arrow interchange**: 19 nullable scalar types (signed/unsigned 8- to 64-bit
-  integers, Float32, Float64, Boolean, Date32, Date64, microsecond Timestamp,
-  Decimal128, Utf8, LargeUtf8, Binary, LargeBinary) and nested Struct, List,
-  LargeList, and Map columns via Arrow C Data and C Stream.
-- **Physical operators**: filters, projections, linear-time UTF-8 regular
-  expressions, inner/left/right/full/semi/anti/cross joins, scalar and grouped
-  aggregates, union/intersection/difference, stable sort and top-K, and window
-  functions.
-- **Standalone Parquet I/O**: reads V1/V2 pages and writes V2 pages for flat and
-  nested columns without linking `libarrow` or `libparquet`. Supports
-  uncompressed, Zstd, Snappy, LZ4_RAW, and Gzip pages, plus row-group and
-  page-index pruning.
-- **Memory limits, spilling, and profiling**: query-wide memory accounting,
-  optional disk spilling for large sorts, grouped aggregates, and set
-  operations, and `QueryProfile` export to JSON, OTLP, or Perfetto traces.
+- **Takes and returns Arrow data.** Quixote reads Arrow arrays and streams
+  through the Arrow C Data Interface and hands results back the same way, so
+  PyArrow, Polars and other Arrow libraries can exchange data with it without
+  copying. It handles 19 scalar types plus struct, list and map columns.
+- **Reads and writes Parquet on its own.** The reader and writer don't need
+  Arrow C++. Scans skip row groups and pages that a filter rules out.
+- **Runs the usual query operations.** Filters, computed columns, every join
+  type, grouped aggregates, window functions, set operations, sorting and
+  top-K, with AVX2 and NEON versions of the inner loops.
+- **Stays inside a memory limit.** Each query gets a memory budget. Sorts, hash
+  joins, grouped aggregates and set operations that outgrow it can spill to
+  disk. A query profile reports time, rows and memory per operator.
 
-## Documentation
+## Links
 
-- Website and guide: [quixote.sh](https://quixote.sh/)
-- Benchmarks and status: [quixote.sh/benchmarks/](https://quixote.sh/benchmarks/)
-- Source docs: `docs/user/index.md` and runnable files in `examples/`
-- Agent-friendly exports: [llms.txt](https://quixote.sh/llms.txt) and
-  [llms-full.txt](https://quixote.sh/llms-full.txt)
+- Documentation: [quixote.sh](https://quixote.sh/)
+- Benchmarks: [quixote.sh/benchmarks/](https://quixote.sh/benchmarks/)
+- Agent exports: [llms.txt](https://quixote.sh/llms.txt) · [llms-full.txt](https://quixote.sh/llms-full.txt)
+- Examples: `examples/` and `benchmarks/tpch/`

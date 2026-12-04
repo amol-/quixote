@@ -1,50 +1,81 @@
 # Quixote
 
-Quixote is an experimental C++20 query engine for Apache Arrow data and local
-Parquet files. It is built to explore vectorized execution, standalone Parquet
-I/O, explicit memory budgets, and Arrow C Data/C Stream interoperability from
-Python and C++.
+<div class="qx-hero" markdown>
 
-Build a physical query plan in Python or C++, give it Arrow data or Parquet
-files, then collect the result, stream batches, or write a Parquet file. Both
-APIs are experimental and Quixote has no SQL parser.
+<p class="qx-lead">
+Quixote is a query engine for Arrow data and Parquet files. It is written in
+C++20, and you can call it from Python or C++. You build a query by chaining
+methods such as <code>filter</code>, <code>join</code> and <code>group_by</code>,
+and Quixote runs it on as many threads as you give it.
+</p>
 
-## Start here
+<div class="qx-actions" markdown>
+[Install](installation.md){ .md-button .md-button--primary }
+[Benchmarks](benchmarks.md){ .md-button }
+[GitHub](https://github.com/wesm/quixote){ .md-button }
+</div>
 
-1. [Install Quixote](installation.md) from PyPI, from source, or as a C++ SDK.
-2. Run the [Python](python.md) or [C++](cpp.md) quickstart.
-3. [Read and write Parquet](parquet.md).
-4. Review [benchmarks and current status](benchmarks.md).
+</div>
 
-## Current scope
+<div class="qx-chart" markdown>
+![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-light.svg#only-light)
+![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-dark.svg#only-dark)
 
-Quixote accepts 19 nullable scalar types (integers, floats, decimals, strings,
-bytes, dates, and timestamps) plus nested Struct, List, LargeList, and Map
-columns. See the [type table](semantics.md#values-and-reductions) for the full
-list.
+<p class="qx-chart-note">
+All 22 TPC-H queries on 23 GiB of Parquet, using 8 threads. Quixote runs plans
+we wrote by hand. DuckDB and DataFusion plan the SQL themselves.
+<a href="benchmarks/#how-we-measure">How we measure</a>.
+</p>
+</div>
 
-- Filter rows, select columns, and compute expressions including linear-time
-  UTF-8 regular expressions.
-- Compute sum, count, average, minimum, maximum, stddev, variance, and
-  `any_value` across all rows or by group. Feed grouped results into follow-on
-  filters, joins, or sorts.
-- Join two queries with inner, left, right, full, semi, anti, or cross joins,
-  with optional post-join predicates.
-- Sort rows by one or more keys (preserving input order on ties) and limit or
-  offset results.
-- Apply window functions or combine inputs with union, intersection, and
-  difference.
-- Spill large sorts, grouped aggregates, intersections, and differences to a
-  local directory when memory is constrained.
-- Inspect operator time, rows, memory, and I/O with [profiling](profiling.md).
+## Quickstart
 
-The standalone [Parquet reader and writer](parquet.md#supported-files) handle
-flat and nested columns without linking `libarrow` or `libparquet`. Scans can
-skip row groups and indexed pages, filter dictionary IDs, and apply runtime
-filters from joins.
+=== "Python"
 
-See [behavior and limits](semantics.md) for type, ordering, and memory rules.
-The source repository includes Python physical plans for TPC-H Q01 through Q22
-in `benchmarks/tpch/`.
+    ```sh
+    uv venv .venv --python 3.14
+    uv pip install --python .venv/bin/python quixote-engine pyarrow
+    ```
 
-Download the [page index](llms.txt) or the [complete guide with examples](llms-full.txt).
+    ```python
+    --8<-- "examples/getting_started.py"
+    ```
+
+=== "C++20"
+
+    ```sh
+    cmake -S examples/cpp -B build/quickstart -G Ninja -DCMAKE_PREFIX_PATH=/path/to/sdk
+    cmake --build build/quickstart && ./build/quickstart/quixote_quickstart
+    ```
+
+    ```cpp
+    --8<-- "examples/cpp/main.cc"
+    ```
+
+## What it does
+
+**Takes and returns Arrow data.** Quixote reads Arrow arrays and streams through
+the Arrow C Data Interface and hands results back the same way. PyArrow, Polars
+and other Arrow libraries can pass data in and read results without copying.
+It handles 19 scalar types plus struct, list and map columns.
+
+**Reads and writes Parquet on its own.** The Parquet reader and writer are part
+of Quixote and don't need Arrow C++. A scan skips row groups and pages that a
+filter rules out. The writer supports Zstd, Snappy, LZ4 and Gzip.
+
+**Runs the usual query operations.** Filters, computed columns, every join type,
+grouped aggregates, window functions, set operations, sorting and top-K. The
+inner loops use AVX2 on x86-64 processors that have it and NEON on Arm.
+
+**Stays inside a memory limit.** You give each query a memory budget. Sorts,
+grouped aggregates, joins and set operations that outgrow it can write
+temporary files to disk. A query profile shows time, rows and memory for each
+operator, and exports a timeline you can open in Perfetto.
+
+## Status
+
+Quixote is an alpha release, `0.1.0a1`. The Python and C++ APIs will change.
+It has no SQL parser and runs on a single machine.
+
+For coding agents, the whole site is available as [llms.txt](llms.txt) and
+[llms-full.txt](llms-full.txt).
