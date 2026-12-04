@@ -13,6 +13,7 @@ TASK_SPANS = {
     "ready_to_submit_us": ("ready", "task_submit"),
     "submit_to_worker_us": ("task_submit", "worker_begin"),
     "entry_to_locked_us": ("runtime_begin", "entry_locked"),
+    "entry_to_ready_us": ("runtime_begin", "entry_ready"),
     "invoke_us": ("invoke_begin", "invoke_end"),
     "initialization_us": ("initialization_begin", "initialization_end"),
     "initialization_build_us": ("initialization_owner", "initialization_built"),
@@ -349,15 +350,26 @@ def replay(path, receipt=None):
 
     metrics = {"cpu": {}, "io": {}}
     zstd_scopes = [] if zstd_enabled and detail == 'tasks' else None
-    required = {"task_submit", "worker_begin", "runtime_begin", "entry_locked",
-                "complete_begin", "complete_locked", "complete_unlocked", "runtime_end",
-                "body_end", "captures_released", "worker_cpu", "worker_end"}
+    required_common = {"task_submit", "worker_begin", "runtime_begin",
+                       "complete_begin", "complete_locked", "complete_unlocked", "runtime_end",
+                       "body_end", "captures_released", "worker_cpu", "worker_end"}
     for task in tasks.values():
-        missing = required - task["events"].keys()
+        events = task["events"]
+        missing = required_common - events.keys()
+        if task["value"] & 1:
+            entry_events = {"entry_ready", "entry_locked"} & events.keys()
+            if not entry_events:
+                missing.add("entry_ready")
+            elif len(entry_events) > 1:
+                raise ValueError("conflicting CPU entry events: both entry_locked and entry_ready")
+        else:
+            if "entry_ready" in events:
+                raise ValueError("unexpected entry_ready on I/O task")
+            if "entry_locked" not in events:
+                missing.add("entry_locked")
         if missing:
             raise ValueError(f"incomplete task: missing {sorted(missing)}")
         task["costs"] = {}
-        events = task["events"]
         zstd_begin = None
         for event, ns in task.get('zstd_events', []):
             if event == 'zstd_begin':

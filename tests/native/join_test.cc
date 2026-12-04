@@ -482,6 +482,73 @@ void DuplicateChainAcrossBatches() {
   CHECK(left.Join(empty, {"k"}, {"k"}, JoinType::LeftAnti).Collect().num_rows() == 2);
   CHECK(left.Join(empty, {}, {}, JoinType::Cross).Collect().num_rows() == 0);
 }
+void BufferedSmallBatchesJoin() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  // >= 64 MiB per context enables multi-slot internal channel buffering.
+  auto runtime = MakeTestRuntime({8, 1, 1024ULL << 20});
+  Session session(runtime, 512ULL << 20);
+  std::vector<Batch> build_batches, probe_batches;
+  constexpr size_t batch_count = 160;
+  constexpr size_t rows_per_batch = 64;
+  build_batches.reserve(batch_count);
+  probe_batches.reserve(batch_count);
+  for (size_t b = 0; b < batch_count; ++b) {
+    std::vector<Cell> keys(rows_per_batch), vals(rows_per_batch);
+    for (size_t r = 0; r < rows_per_batch; ++r) {
+      const auto id = static_cast<int64_t>(b * rows_per_batch + r);
+      keys[r] = id;
+      vals[r] = id % 7;
+    }
+    build_batches.push_back(FixtureBatch(schema, {keys, vals}));
+    probe_batches.push_back(FixtureBatch(schema, {keys, vals}));
+  }
+  auto build = session.FromTable(Table::FromBatches(schema, std::move(build_batches)))
+      .Filter(Col("v").Greater(Lit(int64_t{0})));
+  auto probe = session.FromTable(Table::FromBatches(schema, std::move(probe_batches)))
+      .Filter(Col("v").Less(Lit(int64_t{5})));
+  auto joined = probe.Join(build, {"k"}, {"k"});
+  auto grouped = joined.GroupBy({Col("v")}, {Col("v_right").Sum().Alias("s"), CountRows().Alias("c")})
+      .Sort({{"v"}}).Collect();
+  const auto counts = Values(grouped, 2);
+  uint64_t total_rows = 0;
+  for (const auto& cell : counts) {
+    CHECK(cell.has_value());
+    total_rows += static_cast<uint64_t>(*cell);
+  }
+  // Values in {1, 2, 3, 4} match (4 of every 7 consecutive integers).
+  uint64_t expected = 0;
+  for (size_t id = 0; id < batch_count * rows_per_batch; ++id)
+    if (id % 7 >= 1 && id % 7 <= 4) ++expected;
+  CHECK(total_rows == expected);
+
+  // Early limit exercises draining queued batches on internal channels.
+  auto limited = joined.Limit(25).Collect();
+  CHECK(limited.num_rows() == 25);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+void NestedSpilledJoinFeedsCrossJoinBuild() {
+  auto directory = (std::filesystem::temp_directory_path() / "quixote-join-nested-spill-XXXXXX").string();
+  CHECK(mkdtemp(directory.data()));
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, std::filesystem::canonical(directory), 2 << 20});
+  Session session(runtime, 4 << 20);
+  std::vector<Cell> keys(128);
+  for (size_t i = 0; i < keys.size(); ++i) keys[i] = i;
+  auto batch = FixtureBatch(schema, {keys});
+  auto inner_build = session.FromTable(Table::FromBatches(schema, std::vector<Batch>(512, batch)));
+  auto inner_probe = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto spilled = inner_probe.Join(inner_build, {"k"}, {"k"}).Select({Col("k")});
+  auto outer_probe = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2}})}));
+  auto stream = outer_probe.Join(spilled, {}, {}, JoinType::Cross).Stream();
+  size_t rows = 0;
+  while (auto next = stream.Next()) rows += next->num_rows();
+  CHECK(rows == 2 * 65536);
+  CHECK(runtime->stats().total_spilled_bytes && !runtime->stats().spilled_bytes);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  CHECK(std::filesystem::is_empty(directory));
+  std::filesystem::remove(directory);
+}
 }  // namespace
 
 int main() {
@@ -501,6 +568,8 @@ int main() {
   DuplicateChainBeforeLeftEOF(1, 2, 65536, 8);
   DuplicateChainBeforeLeftEOF(2, 2, 65536, 8);
   DuplicateChainAcrossBatches();
+  BufferedSmallBatchesJoin();
+  NestedSpilledJoinFeedsCrossJoinBuild();
   SpillSmallBatchesWithinQuota(false);
   SpillSmallBatchesWithinQuota(true);
   SpillSkewedFullJoin();

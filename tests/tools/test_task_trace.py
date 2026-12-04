@@ -27,7 +27,7 @@ def capture(tmp_path):
                     "10000,1,wait_begin,99,0,0\n"
                     "11000,2,worker_begin,99,10,1\n"
                     "12000,2,runtime_begin,99,10,1\n"
-                    "13000,2,entry_locked,99,10,1\n"
+                    "13000,2,entry_ready,99,10,1\n"
                     "14000,2,invoke_begin,99,10,1\n"
                     "17000,2,invoke_end,99,10,1\n"
                     "18000,2,complete_begin,99,10,1\n"
@@ -147,7 +147,7 @@ def test_cancellation_uses_the_final_invocation_across_workers(cancellation_capt
     extra = [
         '6000,1,context_ready,99,0,3', '9000,1,task_submit,99,11,3',
         '11000,3,worker_begin,99,11,3', '12000,3,runtime_begin,99,11,3',
-        '13000,3,entry_locked,99,11,3', '15000,3,invoke_begin,99,11,3',
+        '13000,3,entry_ready,99,11,3', '15000,3,invoke_begin,99,11,3',
         '20000,3,invoke_end,99,11,3', '20500,3,complete_begin,99,11,3',
         '20700,3,complete_locked,99,11,3', '20900,3,complete_unlocked,99,11,3',
         '22000,3,runtime_end,99,11,3', '23000,3,body_end,99,11,3',
@@ -352,8 +352,9 @@ def context_capture(tmp_path):
         for base, tid, task, context, invoked in tasks:
             rows += [(base - 1000, 1, "context_ready", 99, 0, context),
                      (base, 1, "task_submit", 99, task, context)]
+            entry_ev = "entry_ready" if (context & 1) else "entry_locked"
             for offset, event in [(1000, "worker_begin"), (2000, "runtime_begin"),
-                                  (3000, "entry_locked"), (4000, "invoke_begin"),
+                                  (3000, entry_ev), (4000, "invoke_begin"),
                                   (5000, "invoke_end"), (6000, "complete_begin"),
                                   (7000, "complete_locked"), (8000, "complete_unlocked"),
                                   (9000, "runtime_end"), (10000, "body_end"),
@@ -553,16 +554,54 @@ def test_short_task_counts_distinguish_cpu_from_io(capture, cpu):
     text = capture.read_text().replace('"events": 28', '"events": 30')
     if not cpu:
         text = text.replace("context_ready,99,0,1", "context_ready,99,0,0")
+        text = text.replace(",entry_ready,", ",entry_locked,")
         text = text.replace(",99,10,1\n", ",99,10,0\n")
     capture.write_text(text)
     result = analyze(capture)
     assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    if cpu:
+        assert report["task_us"]["cpu"]["entry_to_ready_us"]["median"] == 1
+        assert "entry_to_locked_us" not in report["task_us"]["cpu"]
+    else:
+        assert report["task_us"]["io"]["entry_to_locked_us"]["median"] == 1
+        assert "entry_to_ready_us" not in report["task_us"]["io"]
     report = json.loads(result.stdout)
     short = report["short_queries"][0]
     assert short["cpu_tasks"] == int(cpu)
     assert short["io_tasks"] == int(not cpu)
     assert report["short_task_counts"]["cpu"]["max"] == int(cpu)
     assert report["short_task_counts"]["io"]["max"] == int(not cpu)
+
+
+def test_replays_v3_cpu_capture_with_locked_entry_and_rejects_invalid_entries(capture):
+    legacy = capture.read_text().replace('"events": 28', '"events": 30').replace(",entry_ready,", ",entry_locked,")
+    capture.write_text(legacy)
+    result = analyze(capture)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["task_us"]["cpu"]["entry_to_locked_us"]["median"] == 1
+    assert "entry_to_ready_us" not in report["task_us"]["cpu"]
+
+    missing_entry = legacy.replace('"events": 30', '"events": 29').replace("13000,2,entry_locked,99,10,1\n", "")
+    capture.write_text(missing_entry)
+    bad = analyze(capture)
+    assert bad.returncode != 0 and "incomplete task" in bad.stderr
+
+    both_entries = legacy.replace('"events": 30', '"events": 31').replace(
+        "13000,2,entry_locked,99,10,1\n",
+        "13000,2,entry_locked,99,10,1\n13500,2,entry_ready,99,10,1\n",
+    )
+    capture.write_text(both_entries)
+    bad = analyze(capture)
+    assert bad.returncode != 0 and "conflicting CPU entry events" in bad.stderr
+
+    io_with_ready = legacy.replace("context_ready,99,0,1", "context_ready,99,0,0").replace(
+        ",99,10,1\n", ",99,10,0\n"
+    ).replace(",entry_locked,", ",entry_ready,")
+    capture.write_text(io_with_ready)
+    bad = analyze(capture)
+    assert bad.returncode != 0 and "unexpected entry_ready on I/O task" in bad.stderr
 
 
 def test_repeated_wait_does_not_replace_first_wakeup(capture):
@@ -590,7 +629,7 @@ def initialized_capture(capture):
 13020,1,task_submit,99,11,3
 13030,3,worker_begin,99,11,3
 13040,3,runtime_begin,99,11,3
-13050,3,entry_locked,99,11,3
+13050,3,entry_ready,99,11,3
 13500,3,invoke_begin,99,11,3
 13900,3,initialization_begin,99,11,3
 16800,3,initialization_cpu,99,11,500

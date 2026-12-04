@@ -3,6 +3,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <utility>
+#include <vector>
 #include "expression.h"
 #include "profile.h"
 #include "kernels.h"
@@ -51,24 +53,52 @@ struct OutputState {
   void Notify() noexcept {
     if (internal_sink) has_batch.store(batch.has_value(), std::memory_order_release);
     sink_wake = true;
-    changed.notify_all();
+    if (!internal_sink) changed.notify_all();
   }
-  // The channel mutex protects both slots. Only consumers using TakeBatch
-  // enable the second slot, and both batches retain their working charge.
-  bool Full() const { return second || (!buffered && batch); }
-  void PushBatch(Batch value) { (batch ? second : batch).emplace(std::move(value)); }
-  std::optional<Batch> TakeBatch() {
+  // The channel mutex protects batch and extra. Only consumers using TakeBatch
+  // enable max_buffered > 1, and all buffered batches retain their working charge.
+  size_t Count() const noexcept { return size_t(batch.has_value()) + extra_count; }
+  bool Full() const noexcept {
+    if (!batch) return false;
+    return Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
+  }
+  InvokeResult BlockProducer() noexcept {
+    producer_blocked = true;
+    return InvokeResult::OutputBlocked;
+  }
+  void PushBatch(Batch value) {
+    buffered_rows += value.num_rows();
+    if (!batch) {
+      batch.emplace(std::move(value));
+      return;
+    }
+    if (extra.empty()) extra.resize(max_buffered > 1 ? max_buffered - 1 : 1);
+    const auto slot = (extra_head + extra_count) % extra.size();
+    extra[slot].emplace(std::move(value));
+    ++extra_count;
+  }
+  std::optional<Batch> TakeBatch(bool* wake_producer = nullptr) {
     std::optional<Batch> first;
     first.swap(batch);
-    batch.swap(second);
+    if (first) buffered_rows = buffered_rows > first->num_rows() ? buffered_rows - first->num_rows() : 0;
+    if (extra_count) {
+      batch.swap(extra[extra_head]);
+      extra_head = (extra_head + 1) % extra.size();
+      --extra_count;
+    }
     has_batch.store(batch.has_value(), std::memory_order_release);
+    if (wake_producer && first) *wake_producer |= std::exchange(producer_blocked, false);
     return first;
   }
   std::mutex mutex;
   std::condition_variable changed;
-  std::optional<Batch> batch, second;
+  std::optional<Batch> batch;
+  std::vector<std::optional<Batch>> extra;
+  size_t extra_head = 0, extra_count = 0;
   std::atomic<bool> has_batch{false};
-  bool buffered = false, ordered_output = true;
+  size_t max_buffered = 1;
+  uint64_t max_buffered_rows = 0, buffered_rows = 0;
+  bool ordered_output = true, producer_blocked = false;
   size_t consumer = SIZE_MAX;
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
