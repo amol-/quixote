@@ -64,6 +64,13 @@ Expr LitTimestamp(TimestampValue value) {
   return detail::ExprAccess::Make({detail::Op::Literal, {}, value.micros,
                                    value.utc ? Type::TimestampUtc() : Type::TimestampUs()});
 }
+Expr LitTicks(int64_t ticks, Type type) {
+  if (type.id() != TypeId::Timestamp && !type.is_time())
+    throw EngineError(ErrorCode::Type, "LitTicks requires a Timestamp or time-of-day type");
+  if (type.id() == TypeId::kTime32 && (ticks < INT32_MIN || ticks > INT32_MAX))
+    throw EngineError(ErrorCode::Invalid, "time literal out of range for " + type.ToString());
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, ticks, std::move(type)});
+}
 Expr LitUtf8(std::string_view value) {
   return detail::ExprAccess::Make({detail::Op::Literal, std::string(value), 0, Type::Utf8});
 }
@@ -645,7 +652,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                           high.field.type.id() == TypeId::Decimal128;
     const bool same = left.field.type == low.field.type && left.field.type == high.field.type;
     if (!decimals && (!same || (!Numeric(left.field.type) && !left.field.type.has_byte_offsets() &&
-        left.field.type.id() != TypeId::Timestamp && !left.field.type.is_date() && left.field.type != Type::Boolean)))
+        left.field.type.id() != TypeId::Timestamp && !left.field.type.is_date() && !left.field.type.is_time() &&
+        left.field.type != Type::Boolean)))
       throw EngineError(ErrorCode::Type, "between requires compatible comparable operand types");
     result->left = left.expr;
     result->right = low.expr;
@@ -966,7 +974,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
     if (node.op == Op::Cast && left.field.type == node.type) return left;
     const auto time_storage = [](Type t) { return t == Type::Int64 || t.id() == TypeId::Timestamp; };
-    const bool timestamp_cast = node.op == Op::Cast && time_storage(left.field.type) && time_storage(node.type);
+    // Int64 <-> Timestamp reinterprets ticks; between timestamps or times of day the unit converts.
+    const bool timestamp_cast = node.op == Op::Cast && ((time_storage(left.field.type) && time_storage(node.type)) ||
+                                                        (left.field.type.is_time() && node.type.is_time()));
     const auto text_or_bool_cast = [](Type a, Type b) {
       return (a == Type::Float32 || a.integer_bits()) && (b == Type::Boolean || b.is_text());
     };
@@ -1031,7 +1041,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (!decimals && (!compatible ||
       (arithmetic && !Numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
-       !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp && !left.field.type.is_date()))) {
+       !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
+       !left.field.type.is_date() && !left.field.type.is_time()))) {
     throw EngineError(ErrorCode::Type, "expression operand types do not match");
   }
   result->left = left.expr;

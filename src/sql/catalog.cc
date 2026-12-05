@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/catalog.h"
+
+#include <atomic>
 #include "quixote/error.h"
 #include "runtime.h"
 #include <algorithm>
@@ -111,11 +113,13 @@ DatabaseCatalog::Version DatabaseCatalog::TakeAll() noexcept {
 
 DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, std::string name,
                                                            Table data, IngestMode mode,
-                                                           const std::function<bool()>& cancelled) {
+                                                           const std::function<bool()>& cancelled,
+                                                           Version* retired) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "target table name must be nonempty");
   if (schema.empty()) schema = default_schema_;
   auto key = MakeKey(schema, name);
-  Version previous;  // released after the lock
+  Version local;  // released after the lock, or by the caller through `retired`
+  Version& previous = retired ? *retired : local;
   std::lock_guard lock(mutex_);
   if (cancelled && cancelled()) return IngestStatus::Cancelled;
   auto it = entries_->find(key);
@@ -157,6 +161,33 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   for (const auto& b : existing->table.batches()) combined.push_back(b);
   for (const auto& b : data.batches()) combined.push_back(b);
   return publish(Table::FromBatches(std::move(merged), std::move(combined)));
+}
+
+uint64_t NextCatalogVersion() noexcept {
+  static std::atomic<uint64_t> next{0};
+  return next.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+DatabaseCatalog::RewriteStatus DatabaseCatalog::RewriteTable(std::string_view schema, std::string_view name,
+                                                             uint64_t expected_version, Table replacement,
+                                                             const std::function<bool()>& cancelled,
+                                                             Version* retired) {
+  const auto key = MakeKey(schema.empty() ? std::string_view(default_schema_) : schema, name);
+  Version local;  // released after the lock, or by the caller through `retired`
+  Version& previous = retired ? *retired : local;
+  std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) return RewriteStatus::Cancelled;
+  auto it = entries_->find(key);
+  if (it == entries_->end() || it->second.version != expected_version ||
+      !std::holds_alternative<TableCatalogEntry>(it->second.payload))
+    return RewriteStatus::Changed;
+  auto next = std::make_shared<Entries>(*entries_);
+  auto stored = it->second;
+  stored.payload = TableCatalogEntry{std::move(replacement)};
+  stored.version = NextCatalogVersion();
+  next->insert_or_assign(key, std::move(stored));
+  previous = std::exchange(entries_, std::move(next));
+  return RewriteStatus::Ok;
 }
 
 void DatabaseCatalog::Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace) {
@@ -228,6 +259,24 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
   auto next = target.With(target.entries_, target.default_schema(), std::move(name), payload);
   previous = std::exchange(target.entries_, std::move(next));
   return true;
+}
+
+DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, std::string schema, std::string name,
+                                                    Table data, DatabaseCatalog::IngestMode mode,
+                                                    const std::function<bool()>& cancelled) {
+  DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
+  std::lock_guard admission(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  return target.IngestTable(std::move(schema), std::move(name), std::move(data), mode, cancelled, &retired);
+}
+
+DatabaseCatalog::RewriteStatus SessionCatalog::Rewrite(DatabaseCatalog& target, std::string_view schema,
+                                                      std::string_view name, uint64_t expected_version,
+                                                      Table replacement, const std::function<bool()>& cancelled) {
+  DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
+  std::lock_guard admission(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  return target.RewriteTable(schema, name, expected_version, std::move(replacement), cancelled, &retired);
 }
 
 void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPayload payload) {

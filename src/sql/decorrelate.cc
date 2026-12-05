@@ -128,39 +128,88 @@ bool TryExtractConstDate(const ExprAst& ast, std::chrono::sys_days& out) {
   return false;
 }
 
-bool TryExtractConstTimestamp(const ExprAst& ast, TimestampValue& out) {
+struct ConstTimestamp {
+  TimestampValue value;      // microseconds, floored
+  int64_t extra_nanos = 0;   // below the microsecond, for nanosecond literals
+  bool nanos = false;
+  std::optional<Type> cast_to;  // CAST(... AS TIMESTAMP(p)): the unit the result takes
+};
+
+// A constant timestamp expression (literal, cast string or +/- INTERVAL) folded at plan
+// time. Literals with more than six fraction digits keep their nanoseconds in `extra`.
+bool TryExtractConstTimestamp(const ExprAst& ast, ConstTimestamp& out) {
+  const auto literal = [&](std::string_view text, Position pos, bool utc, bool naive) {
+    const auto parts = ParseIsoTimestampParts(text, pos);
+    const int64_t seconds = naive ? parts.seconds + parts.offset_seconds : parts.seconds;
+    out.value = TimestampValue{0, utc || (parts.zoned && !naive)};
+    if (__builtin_mul_overflow(seconds, int64_t{1000000}, &out.value.micros) ||
+        __builtin_add_overflow(out.value.micros, parts.nanos / 1000, &out.value.micros))
+      Fail(pos, "timestamp is out of range: " + std::string(text));
+    out.extra_nanos = parts.nanos % 1000;
+    out.nanos = parts.digits > 6;
+  };
   if (ast.kind == ExprKind::Timestamp) {
-    out = ParseIsoTimestamp(ast.text, ast.pos);
-    if (ast.flag) out.utc = true;
+    literal(ast.text, ast.pos, ast.flag, ast.flag2);
     return true;
   }
-  if (ast.kind == ExprKind::Cast && ast.args.size() == 1) {
+  if (ast.kind == ExprKind::Cast && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
     const auto tn = detail::FoldAscii(ast.text);
     if ((tn == "timestamp" || tn == "timestamptz" || tn == "datetime") && ast.args[0].kind == ExprKind::String) {
-      out = ParseIsoTimestamp(ast.args[0].text, ast.args[0].pos);
-      if (tn == "timestamptz") out.utc = true;
+      literal(ast.args[0].text, ast.args[0].pos, tn == "timestamptz", false);
+      out.nanos = false;  // folded in microseconds, then cast to the requested unit
+      out.extra_nanos = 0;
+      if (ast.args.size() == 2) {
+        out.cast_to = ParseSqlType(ast);
+        if (out.cast_to->unit() == TimeUnit::Nano) {
+          // Keep the literal's nanoseconds rather than flooring them away first.
+          const auto parts = ParseIsoTimestampParts(ast.args[0].text, ast.args[0].pos);
+          out.extra_nanos = parts.nanos % 1000;
+          out.nanos = true;
+        }
+        // The cast itself must fit its unit; a later interval cannot bring it back in range.
+        if (out.cast_to->unit() != TimeUnit::Micro)
+          (void)ParseTimestampTicks(ast.args[0].text, out.cast_to->unit(), ast.args[0].pos);
+      }
       return true;
     }
   }
   if (ast.kind == ExprKind::Binary && (ast.text == "+" || ast.text == "-") && ast.args.size() == 2) {
-    TimestampValue base;
+    ConstTimestamp base;
     if (TryExtractConstTimestamp(ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
       int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
       if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
-      out = AddIntervalToTimestamp(base, cnt, ast.args[1].text, ast.pos);
+      out = base;
+      out.value = AddIntervalToTimestamp(base.value, cnt, ast.args[1].text, ast.pos);
       return true;
     }
     if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstTimestamp(ast.args[1], base)) {
       const int64_t cnt = ParseSqlInt64(ast.args[0].extra, ast.args[0].pos);
-      out = AddIntervalToTimestamp(base, cnt, ast.args[0].text, ast.pos);
+      out = base;
+      out.value = AddIntervalToTimestamp(base.value, cnt, ast.args[0].text, ast.pos);
       return true;
     }
   }
   return false;
 }
 
+// The folded constant as a literal: microseconds, or nanoseconds for a nanosecond literal.
+BoundVal ConstTimestampValue(const ConstTimestamp& c, Position pos) {
+  const Type type = Type::Timestamp(c.nanos ? TimeUnit::Nano : TimeUnit::Micro, c.value.utc ? "UTC" : "");
+  Expr value = LitTimestamp(c.value);
+  if (c.nanos) {
+    // Floored microseconds can sit just below the range that the remainder restores.
+    const __int128 ticks = static_cast<__int128>(c.value.micros) * 1000 + c.extra_nanos;
+    if (ticks < std::numeric_limits<int64_t>::min() || ticks > std::numeric_limits<int64_t>::max())
+      Fail(pos, "timestamp is out of range for timestamp(ns)");
+    value = LitTicks(static_cast<int64_t>(ticks), type);
+  }
+  if (c.cast_to && *c.cast_to != type) return {value.Cast(*c.cast_to), *c.cast_to, false, nullptr};
+  return {std::move(value), type, false, nullptr};
+}
+
 bool IsIsInSupportedType(Type t) {
-  return t.integer_bits() || t.is_text() || t.is_binary() || t.is_date() || t.id() == TypeId::Timestamp;
+  return t.integer_bits() || t.is_text() || t.is_binary() || t.is_date() || t == Type::TimestampUs() ||
+         t == Type::TimestampUtc();
 }
 
 std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
@@ -179,7 +228,8 @@ std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
   if (target.is_binary()) return InValue{BinaryValue{node.name}};
   if (target == Type::Date32) return InValue{DateValue{node.value * 86400000LL}};
   if (target == Type::Date64()) return InValue{DateValue{node.value}};
-  if (target.id() == TypeId::Timestamp) return InValue{TimestampValue{node.value, target == Type::TimestampUtc()}};
+  if (target == Type::TimestampUs() || target == Type::TimestampUtc())
+    return InValue{TimestampValue{node.value, target == Type::TimestampUtc()}};
   return std::nullopt;
 }
 
@@ -505,6 +555,11 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   return {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr};
 }
 
+bool QuotedStringCoercesTo(const Type& t) {
+  return t.is_date() || t.id() == TypeId::Timestamp || t.is_time() || t.id() == TypeId::Decimal128 ||
+         t == Type::Boolean;
+}
+
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (a.is_untyped_null && b.is_untyped_null) {
     return {{LitNull(Type::Int32), Type::Int32, false, a.literal_ast},
@@ -514,12 +569,10 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
   if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
   if (a.type == b.type) return {std::move(a), std::move(b)};
   // SQL string literal compared/unified with Date, Timestamp, Decimal, or Boolean
-  if (a.literal_ast && a.literal_ast->kind == ExprKind::String &&
-      (b.type.is_date() || b.type.id() == TypeId::Timestamp || b.type.id() == TypeId::Decimal128 || b.type == Type::Boolean)) {
+  if (a.literal_ast && a.literal_ast->kind == ExprKind::String && QuotedStringCoercesTo(b.type)) {
     return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
   }
-  if (b.literal_ast && b.literal_ast->kind == ExprKind::String &&
-      (a.type.is_date() || a.type.id() == TypeId::Timestamp || a.type.id() == TypeId::Decimal128 || a.type == Type::Boolean)) {
+  if (b.literal_ast && b.literal_ast->kind == ExprKind::String && QuotedStringCoercesTo(a.type)) {
     return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
   }
   const Type common = CommonSqlType(a.type, b.type, pos);
@@ -646,9 +699,6 @@ bool IsQuotedStringLiteral(const BoundVal& v) {
   return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
 }
 
-bool QuotedStringCoercesTo(const Type& t) {
-  return t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::Decimal128 || t == Type::Boolean;
-}
 
 // Infers a comparison type across a probe and candidate list independently of candidate order,
 // so preceding NULLs or quoted literals do not block a later typed DATE/TIMESTAMP/DECIMAL/BOOL.
@@ -880,9 +930,12 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       return {Lit(ParseIsoDate(ast.text, ast.pos)), Type::Date32, false, &ast};
 
     case ExprKind::Timestamp: {
-      auto ts = ParseIsoTimestamp(ast.text, ast.pos);
-      if (ast.flag) ts.utc = true;
-      return {LitTimestamp(ts), ts.utc ? Type::TimestampUtc() : Type::TimestampUs(), false, &ast};
+      // Microseconds, or nanoseconds when the literal writes more than six fraction digits.
+      // ast.flag2 marks an explicit WITHOUT TIME ZONE: naive, and any written offset is ignored.
+      const auto parts = ParseIsoTimestampParts(ast.text, ast.pos);
+      const bool zoned = ast.flag || (parts.zoned && !ast.flag2);
+      const Type type = Type::Timestamp(parts.digits > 6 ? TimeUnit::Nano : TimeUnit::Micro, zoned ? "UTC" : "");
+      return {LitTicks(ParseTimestampTicks(ast.text, type.unit(), ast.pos, !ast.flag2), type), type, false, &ast};
     }
 
     case ExprKind::Decimal: {
@@ -956,10 +1009,8 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
           (ast.args[0].kind == ExprKind::Interval || ast.args[1].kind == ExprKind::Interval)) {
         std::chrono::sys_days cdate;
         if (TryExtractConstDate(ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
-        TimestampValue cts;
-        if (TryExtractConstTimestamp(ast, cts)) {
-          return {LitTimestamp(cts), cts.utc ? Type::TimestampUtc() : Type::TimestampUs(), false, nullptr};
-        }
+        ConstTimestamp cts;
+        if (TryExtractConstTimestamp(ast, cts)) return ConstTimestampValue(cts, ast.pos);
         const bool lhs_intv = ast.args[0].kind == ExprKind::Interval;
         if (lhs_intv && op == "-") Fail(ast.pos, "cannot subtract DATE from INTERVAL");
         const auto& intv = lhs_intv ? ast.args[0] : ast.args[1];
@@ -980,10 +1031,8 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       if (op == "+" || op == "-") {
         std::chrono::sys_days cdate;
         if (TryExtractConstDate(ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
-        TimestampValue cts;
-        if (TryExtractConstTimestamp(ast, cts)) {
-          return {LitTimestamp(cts), cts.utc ? Type::TimestampUtc() : Type::TimestampUs(), false, nullptr};
-        }
+        ConstTimestamp cts;
+        if (TryExtractConstTimestamp(ast, cts)) return ConstTimestampValue(cts, ast.pos);
       }
 
       auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
@@ -1452,6 +1501,29 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         if (fn == "ltrim") return {v.expr.LTrim(), v.type, false, nullptr};
         if (fn == "rtrim") return {v.expr.RTrim(), v.type, false, nullptr};
         return {v.expr.Trim(), v.type, false, nullptr};
+      }
+      if (fn == "from_hex") {
+        // Hex text to bytes, folded at plan time (X'...' literals parse as from_hex): the
+        // argument must be a constant, such as a literal or a bound parameter.
+        if (ast.args.size() != 1) Fail(ast.pos, "from_hex takes one argument");
+        const auto arg = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        const auto& arg_node = detail::ExprAccess::Get(arg.expr);
+        if (arg.is_untyped_null || arg_node.op == detail::Op::TypedNull)
+          return {LitNull(Type::Binary()), Type::Binary(), false, nullptr};  // from_hex(NULL) is NULL
+        if (arg_node.op != detail::Op::Literal || !arg.type.is_text())
+          Fail(ast.pos, "from_hex requires a constant string", ErrorCode::NotImplemented);
+        const auto& hex = arg_node.name;
+        if (hex.size() % 2) Fail(ast.pos, "hex literal needs an even number of digits");
+        std::string bytes;
+        bytes.reserve(hex.size() / 2);
+        const auto digit = [&](char c) -> int {
+          if (c >= '0' && c <= '9') return c - '0';
+          if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+          if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+          Fail(ast.pos, "invalid hex digit in literal");
+        };
+        for (size_t i = 0; i < hex.size(); i += 2) bytes.push_back(static_cast<char>(digit(hex[i]) * 16 + digit(hex[i + 1])));
+        return {LitBinary(bytes), Type::Binary(), false, nullptr};
       }
       if (fn == "concat") {
         // SQL CONCAT ignores NULL arguments (unlike || which propagates NULL).

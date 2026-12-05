@@ -45,11 +45,17 @@ struct QueryCatalogEntry {
 
 using SharedCatalogPayload = std::variant<TableCatalogEntry, ParquetCatalogEntry, ViewCatalogEntry, QueryCatalogEntry>;
 
+// A fresh, process-wide catalog object version.
+uint64_t NextCatalogVersion() noexcept;
+
 struct StoredCatalogObject {
   std::string catalog;
   std::string schema;
   std::string name;
   SharedCatalogPayload payload;
+  // Changes whenever the object is published again, so a rewrite can tell that the
+  // object it read is still current (even an empty table replaced by another).
+  uint64_t version = NextCatalogVersion();
 
   CatalogObjectKind kind() const noexcept {
     return std::holds_alternative<ViewCatalogEntry>(payload) ? CatalogObjectKind::View : CatalogObjectKind::Table;
@@ -92,8 +98,17 @@ class DatabaseCatalog {
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
   enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch, Cancelled };
+  // `retired`, when given, receives the replaced version so the caller can release it
+  // (and any foreign data it holds) after its own locks.
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
-                           const std::function<bool()>& cancelled = {});
+                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr);
+
+  // Replaces a table only while it is still `expected_version`, the version an UPDATE
+  // or DELETE read; a concurrent change makes the rewrite fail instead of being lost.
+  enum class RewriteStatus : uint8_t { Ok, Changed, Cancelled };
+  RewriteStatus RewriteTable(std::string_view schema, std::string_view name, uint64_t expected_version,
+                             Table replacement, const std::function<bool()>& cancelled = {},
+                             Version* retired = nullptr);
 
   // Convenience forms for callers that hold no other lock.
   void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
@@ -145,6 +160,13 @@ class SessionCatalog {
   enum class Existing : uint8_t { Replace, Fail, Skip };
   bool PutObject(bool temporary, std::string name, SharedCatalogPayload payload, Existing existing,
                  const std::function<bool()>& cancelled = {});
+  // INSERT, bulk ingest, UPDATE and DELETE publish through the session as CREATE and
+  // DROP do, so a closed session cannot change a shared catalog.
+  DatabaseCatalog::IngestStatus Ingest(DatabaseCatalog& target, std::string schema, std::string name, Table data,
+                                       DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {});
+  DatabaseCatalog::RewriteStatus Rewrite(DatabaseCatalog& target, std::string_view schema, std::string_view name,
+                                         uint64_t expected_version, Table replacement,
+                                         const std::function<bool()>& cancelled = {});
   // Registers a name so that it reads `payload`: a temporary registration also removes
   // the name from a session-owned main schema; a main one removes the temporary object.
   void Register(bool temporary, std::string name, SharedCatalogPayload payload);

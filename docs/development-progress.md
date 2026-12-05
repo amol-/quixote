@@ -134,6 +134,19 @@ Still open at 64 cores:
   tests (static and `dlopen`), `adbc_driver_manager` tests, and a manual build of a
   C consumer against a relocated installed SDK on Linux x86-64. Not yet part of
   `scripts/qualify_install.py` or verified on macOS.
+- ADBC Driver Foundry validation suite (`validation/`, framework pinned to
+  `e4c18a5`; `uv run --project validation pytest validation/tests`): on Linux
+  x86-64 against `build/dev`, 326 tests pass and 12 skip (first run: 140
+  passed). The skips are features declared unsupported: CHECK, foreign-key,
+  primary-key and unique constraint metadata (4), statistics, a second catalog's
+  table schema, changing the current catalog, changing the current schema,
+  ingest into and replacement in a second catalog, transactions, and decimals
+  with a negative scale. `validation/queries` records where Quixote keeps a time
+  zone or large offsets that the suite normalizes, and marks `TIMESTAMP(p)`
+  precision as partial (stored at an Arrow unit, not rounded to p digits). The
+  wheel workflow runs the suite against a candidate wheel's driver on Linux and
+  macOS; Windows does not build yet. Parquet does not yet read or write
+  non-microsecond timestamps, zones other than UTC or time-of-day types.
 
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <cstdint>
+#include <functional>
+
 #include "quixote/interchange.h"
 #include "quixote/error.h"
 #include "nanoarrow/nanoarrow.h"
@@ -24,4 +27,21 @@ Schema ReadSchema(const ArrowSchema* schema);
 void WriteSchema(const Schema& schema, ArrowSchema* out);
 Batch ReadArray(const ArrowSchema* schema, ArrowArray* array);
 void WriteArray(const Batch& batch, ArrowArray* out);
+// String/binary views, fixed-size binary, float16 and dictionary columns import as
+// utf8, binary, float32 and the dictionary's value type (normalize.cc).
+bool NeedsNormalize(const ArrowSchema* schema);
+void NormalizeSchema(const ArrowSchema* schema, ArrowSchema* out);
+// Bounds on one NormalizeArray call: bytes of converted storage it may allocate, and
+// a cancellation check polled while converting.
+struct NormalizeLimits {
+  uint64_t max_bytes = UINT64_MAX;
+  std::function<bool()> cancelled;
+};
+// Converts `array` for `normalized` (from NormalizeSchema) and returns the bytes of
+// converted storage; takes ownership of `array` only on success. Malformed buffers,
+// offsets, view references or dictionary indexes fail with Invalid.
+// RestoreNormalized hands the original back while `normalized` is unreleased.
+uint64_t NormalizeArray(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array, ArrowArray* out,
+                        const NormalizeLimits& limits = {});
+void RestoreNormalized(ArrowArray* normalized, ArrowArray* original) noexcept;
 }  // namespace quixote::detail::interop

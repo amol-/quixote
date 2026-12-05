@@ -643,6 +643,37 @@ void ReviewRegressionTests() {
     CHECK(std::get<detail::TableCatalogEntry>(kept->payload).table.num_rows() == 2);
   }
 
+  // A rewrite publishes only over the version it read, even when the table is empty and
+  // was replaced by another empty table with the same schema.
+  {
+    auto db = std::make_shared<detail::DatabaseCatalog>();
+    const Schema empty_schema = IntTable("x", {}).schema();
+    // No batches, as CREATE TABLE makes them: both versions share (no) storage.
+    db->Put("main", "t", detail::TableCatalogEntry{Table::FromBatches(empty_schema, {})});
+    const auto read = db->Lookup("main", "t")->version;
+    db->Put("main", "t", detail::TableCatalogEntry{Table::FromBatches(empty_schema, {})});
+    CHECK(db->RewriteTable("main", "t", read, IntTable("x", {7})) == detail::DatabaseCatalog::RewriteStatus::Changed);
+    const auto current = db->Lookup("main", "t")->version;
+    CHECK(db->RewriteTable("main", "t", current, IntTable("x", {7})) == detail::DatabaseCatalog::RewriteStatus::Ok);
+    CHECK(db->Lookup("main", "t")->version != current);
+  }
+
+  // A closed session cannot append to or rewrite a shared catalog.
+  {
+    auto closing_rt = MakeTestRuntime({1, 1, 16 << 20});
+    auto shared = std::make_shared<detail::DatabaseCatalog>();
+    auto closing = detail::CatalogAccess::MakeSession(closing_rt, 4 << 20, shared);
+    closing.Execute("CREATE TABLE t (x BIGINT)");
+    auto catalog = detail::CatalogAccess::Get(closing);
+    const auto version = shared->Lookup("main", "t")->version;
+    closing.Close();
+    ExpectThrows([&] { (void)catalog->Ingest(*shared, "main", "t", IntTable("x", {1}),
+                                             detail::DatabaseCatalog::IngestMode::Append); },
+                 ErrorCode::Invalid, "session is closed");
+    ExpectThrows([&] { (void)catalog->Rewrite(*shared, "main", "t", version, IntTable("x", {1})); },
+                 ErrorCode::Invalid, "session is closed");
+  }
+
   // M1: global COUNT(DISTINCT ...) works on non-empty, mixed, and empty inputs
   auto cd1 = s.Sql("SELECT COUNT(DISTINCT x) AS n, SUM(x) AS s FROM (VALUES (1), (1), (2), (NULL)) t(x)").Collect();
   CHECK(IntValues(cd1, 0) == (std::vector<std::optional<int64_t>>{2}));

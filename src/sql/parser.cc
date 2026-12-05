@@ -394,7 +394,61 @@ class Parser {
     if (AtKw("copy")) return ParseCopy();
     if (AtKw("show")) return ParseShow();
     if (AtKw("describe") || AtKw("desc")) return ParseDescribe();
+    if (AtKw("insert")) return ParseInsert();
+    if (AtKw("delete")) {
+      DeleteAst del;
+      del.pos = Peek().pos;
+      ExpectKw("delete");
+      ExpectKw("from");
+      ParseQualifiedName(del.catalog, del.schema, del.name);
+      if (MatchKw("where")) del.where = ParseExpr();
+      return del;
+    }
+    if (AtKw("update")) {
+      UpdateAst up;
+      up.pos = Peek().pos;
+      ExpectKw("update");
+      ParseQualifiedName(up.catalog, up.schema, up.name);
+      ExpectKw("set");
+      do {
+        std::string column = ParseIdent();
+        ExpectSym("=");
+        up.assignments.emplace_back(std::move(column), ParseExpr());
+      } while (MatchSym(","));
+      if (MatchKw("where")) up.where = ParseExpr();
+      return up;
+    }
     return ParseQuery();
+  }
+
+  InsertAst ParseInsert() {
+    InsertAst ins;
+    ins.pos = Peek().pos;
+    ExpectKw("insert");
+    ExpectKw("into");
+    ParseQualifiedName(ins.catalog, ins.schema, ins.name);
+    // A parenthesized column list, not a parenthesized query.
+    if (AtSym("(") && !LookaheadIsQuery()) ins.columns = ParseColumnAliasList();
+    ins.query = std::make_shared<QueryAst>(ParseQuery());
+    return ins;
+  }
+
+  ColumnDefAst ParseColumnDef() {
+    ColumnDefAst c;
+    c.pos = Peek().pos;
+    c.name = ParseIdent();
+    ExprAst placeholder;
+    placeholder.pos = c.pos;
+    c.type = ParseTypeRef(Peek().pos, std::move(placeholder));
+    if (MatchKw("not")) {
+      ExpectKw("null");
+      c.not_null = true;
+    } else {
+      (void)MatchKw("null");
+    }
+    if (!AtSym(",") && !AtSym(")"))
+      Fail(Peek().pos, "unsupported column constraint: " + Describe(Peek()), ErrorCode::NotImplemented);
+    return c;
   }
 
   ExplainAst ParseExplain() {
@@ -434,6 +488,11 @@ class Parser {
       t.temporary = temp;
       if (MatchKw("if")) { ExpectKw("not"); ExpectKw("exists"); t.if_not_exists = true; }
       ParseQualifiedName(t.catalog, t.schema, t.name);
+      if (MatchSym("(")) {
+        do { t.columns.push_back(ParseColumnDef()); } while (MatchSym(","));
+        ExpectSym(")");
+        return t;
+      }
       ExpectKw("as");
       t.query = std::make_shared<QueryAst>(ParseQuery());
       return t;
@@ -1147,11 +1206,19 @@ class Parser {
       ExpectKw("zone");
       type_name = "timestamp";
     }
-    cast.text = std::move(type_name);
     if (MatchSym("(")) {
       do { cast.args.push_back(ParseExpr()); } while (MatchSym(","));
       ExpectSym(")");
+      // TIMESTAMP(p) [WITH | WITHOUT TIME ZONE]: the precision comes first.
+      if (type_name == "timestamp" && (AtKw("with") || AtKw("without"))) {
+        const bool with = MatchKw("with");
+        if (!with) ExpectKw("without");
+        ExpectKw("time");
+        ExpectKw("zone");
+        if (with) type_name = "timestamptz";
+      }
     }
+    cast.text = std::move(type_name);
     FinalizeExpr(cast);
     return cast;
   }
@@ -1359,6 +1426,61 @@ class Parser {
       e.kind = ExprKind::Date;
       e.pos = p;
       e.text = Advance().text;
+      return e;
+    }
+    // X'0A1B' (no space before the quote) is a byte string: from_hex('0A1B').
+    if ((AtKw("x") || AtKw("X")) && Peek(1).kind == TokKind::String && Peek(0).end == Peek(1).begin) {
+      Advance();
+      ExprAst text;
+      text.kind = ExprKind::String;
+      text.pos = p;
+      text.text = Advance().text;
+      ExprAst call;
+      call.kind = ExprKind::Call;
+      call.pos = p;
+      call.text = "from_hex";
+      call.args.push_back(std::move(text));
+      FinalizeExpr(call);
+      return call;
+    }
+    // TIME '...' is CAST('...' AS TIME).
+    if (AtKw("time") && Peek(1).kind == TokKind::String) {
+      Advance();
+      ExprAst text;
+      text.kind = ExprKind::String;
+      text.pos = p;
+      text.text = Advance().text;
+      ExprAst cast;
+      cast.kind = ExprKind::Cast;
+      cast.pos = p;
+      cast.text = "time";
+      // More than six fraction digits keep nanoseconds: TIME(9).
+      const auto dot = text.text.find('.');
+      const bool nanos = dot != std::string::npos && text.text.size() - dot - 1 > 6;
+      cast.args.push_back(std::move(text));
+      if (nanos) {
+        ExprAst digits;
+        digits.kind = ExprKind::Number;
+        digits.pos = p;
+        digits.text = "9";
+        cast.args.push_back(std::move(digits));
+      }
+      FinalizeExpr(cast);
+      return cast;
+    }
+    // TIMESTAMP WITH TIME ZONE '...' and TIMESTAMP WITHOUT TIME ZONE '...'.
+    if (AtKw("timestamp") && (AtKw("with", 1) || AtKw("without", 1)) && AtKw("time", 2) && AtKw("zone", 3) &&
+        Peek(4).kind == TokKind::String) {
+      Advance();
+      const bool utc = Advance().folded == "with";
+      Advance();
+      Advance();
+      ExprAst e;
+      e.kind = ExprKind::Timestamp;
+      e.pos = p;
+      e.text = Advance().text;
+      e.flag = utc;
+      e.flag2 = !utc;  // explicitly naive: a written UTC offset is ignored, as in PostgreSQL
       return e;
     }
     if ((AtKw("timestamp") || AtKw("timestamptz")) && Peek(1).kind == TokKind::String) {

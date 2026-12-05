@@ -176,9 +176,12 @@ def test_typed_parameters_need_no_inference(conn):
         # The placeholder's type comes from the bound date, not from the expression.
         cur.execute("SELECT ? + INTERVAL '1' DAY AS d", (datetime.date(2024, 1, 31),))
         assert cur.fetchall() == [(datetime.date(2024, 2, 1),)]
-        huge = pa.record_batch([pa.array([2**62], pa.timestamp("s"))], names=["t"])
-        with pytest.raises(adbc_dbapi.ProgrammingError, match="out of range"):
-            cur.execute("SELECT ? AS t", huge)
+        # Timestamp and time parameters keep their unit and zone.
+        for typ in [pa.timestamp("s"), pa.timestamp("ns", "Asia/Tokyo"), pa.time32("ms"), pa.time64("ns")]:
+            cur.execute("SELECT ? AS t", pa.record_batch([pa.array([7], typ)], names=["t"]))
+            out = cur.fetch_arrow_table()
+            storage = pa.int32() if typ == pa.time32("ms") else pa.int64()
+            assert out.schema.field("t").type == typ and out["t"].cast(storage).to_pylist() == [7]
 
 
 def test_manifest_keeps_non_bmp_paths(tmp_path, monkeypatch):
@@ -237,3 +240,100 @@ def test_adbc_materialized_streams_invalidate_on_prepare(conn):
         cur._stmt.prepare()
         with pytest.raises(adbc_dbapi.OperationalError):
             cur.fetch_arrow_table()
+
+
+def test_dml_accepts_untyped_null_parameters(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE dml (d DATE, s VARCHAR)")
+        cur.execute("INSERT INTO dml VALUES (DATE '2024-01-01', 'a')")
+        # Python None binds as an Arrow null column; it takes the compared column's type.
+        cur.execute("DELETE FROM dml WHERE d = ?", (None,))
+        assert cur.rowcount == 0
+        cur.execute("UPDATE dml SET s = 'b' WHERE s = ?", (None,))
+        assert cur.rowcount == 0
+        cur.execute("SELECT s FROM dml")
+        assert cur.fetchall() == [("a",)]
+
+
+def test_dictionary_expansion_counts_against_the_memory_limit():
+    import adbc_driver_manager
+
+    big = pa.DictionaryArray.from_arrays(pa.array([0] * 1000, pa.int32()), pa.array(["x" * 1_000_000]))
+    reader = pa.RecordBatchReader.from_batches(pa.schema([("v", big.type)]), [pa.record_batch([big], names=["v"])])
+    with adbc_driver_manager.AdbcDatabase(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit",
+                                          **{"quixote.query_memory_limit": str(64 << 20)}) as db, \
+            adbc_driver_manager.AdbcConnection(db) as conn, adbc_driver_manager.AdbcStatement(conn) as stmt:
+        stmt.set_options(**{"adbc.ingest.target_table": "big"})
+        with pytest.raises(adbc_driver_manager.Error, match="memory limit"):
+            stmt.bind_stream(reader)
+
+
+def test_constant_strings_convert_like_literals(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE times (t TIME)")
+        cur.execute("INSERT INTO times VALUES (?)", ("00:00:01",))
+        cur.execute("SELECT from_hex(?) AS b", ("4142",))
+        assert cur.fetchall() == [(b"AB",)]
+        cur.execute("SELECT CAST(t AS TIME) AS t FROM times")
+        assert cur.fetch_arrow_table()["t"].cast(pa.int64()).to_pylist() == [1_000_000]
+
+
+def test_execute_schema_matches_execution(conn):
+    with conn.cursor() as cur:
+        stmt = cur.adbc_statement
+        stmt.set_sql_query("SELECT ? AS v")
+        stmt.bind(pa.record_batch([pa.array([1, None], pa.int32())], names=["p"]))
+        schema_handle = stmt.execute_schema()
+        planned = pa.Schema._import_from_c(schema_handle.address)
+        handle, _ = stmt.execute_query()
+        result = pa.RecordBatchReader._import_from_c(handle.address).read_all()
+        assert planned.field("v").nullable and result.schema.field("v").nullable
+        assert result["v"].to_pylist() == [1, None]
+        with pytest.raises(adbc_dbapi.ProgrammingError, match="does not exist"):
+            cur.adbc_execute_schema("UPDATE never_created SET x = 1")
+
+
+def test_update_reports_rows_changed_with_subquery_predicates(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE u (id INT, v INT)")
+        cur.execute("INSERT INTO u VALUES (1, 10), (2, 20), (3, 30)")
+        cur.execute("CREATE TABLE ref (id INT)")
+        cur.execute("INSERT INTO ref VALUES (1), (3)")
+        cur.execute("UPDATE u SET v = (SELECT max(id) FROM ref) WHERE id IN (SELECT id FROM ref)")
+        assert cur.rowcount == 2
+        cur.execute("DELETE FROM u WHERE id = (SELECT min(id) FROM ref)")
+        assert cur.rowcount == 1
+        cur.execute("SELECT id, v FROM u ORDER BY id")
+        assert cur.fetchall() == [(2, 20), (3, 3)]
+
+
+def test_prepared_insert_follows_the_current_table():
+    with qadbc.connect() as conn, conn.cursor() as cur, conn.cursor() as ddl:
+        stmt = cur.adbc_statement
+        ddl.execute("CREATE TABLE r (v INTEGER)")
+        stmt.set_sql_query("INSERT INTO r SELECT 1.9 UNION ALL SELECT 2.9")
+        stmt.prepare()
+        assert stmt.execute_update() == 2
+        ddl.execute("CREATE OR REPLACE TABLE r (v DOUBLE)")
+        assert stmt.execute_update() == 2  # the prepared statement was not rewritten in place
+        ddl.execute("SELECT v FROM r")
+        assert ddl.fetchall() == [(1.9,), (2.9,)]
+        ddl.execute("CREATE TABLE b (x BLOB)")
+        stmt.set_sql_query("INSERT INTO b VALUES (from_hex(?))")
+        stmt.bind(pa.record_batch([pa.array(["4142"])], names=["p"]))
+        schema_handle = stmt.execute_schema()
+        assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]
+
+
+def test_insert_parameters_take_destination_types(conn):
+    import datetime
+
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE days (d DATE)")
+        assert cur.adbc_prepare("INSERT INTO days SELECT ?").field(0).type == pa.date32()
+        stmt = cur.adbc_statement
+        stmt.set_sql_query("INSERT INTO days VALUES (? + INTERVAL '1' DAY)")
+        stmt.bind(pa.record_batch([pa.array([datetime.date(2024, 1, 1)])], names=["p"]))
+        schema_handle = stmt.execute_schema()
+        assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]
+        assert stmt.execute_update() == 1

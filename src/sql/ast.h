@@ -70,6 +70,8 @@ struct ExprAst {
   std::shared_ptr<QueryAst> subquery;
   // Internal physical column binding set during star expansion or decorrelation.
   std::string physical;
+  // A Cast node built by the planner with its target type already resolved.
+  std::shared_ptr<const Type> resolved_type;
   // Subtree height tracked during parsing to bound recursive traversals and destruction.
   uint32_t ast_depth = 1;
 };
@@ -111,6 +113,8 @@ struct TableRefAst {
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
   uint32_t ast_depth = 1;
+  // Set only by the planner: reads PlannerState::rewrite_source, never a catalog name.
+  bool rewrite_source = false;
 };
 
 struct CteAst {
@@ -177,12 +181,44 @@ struct DropViewAst {
   std::string catalog, schema, name;
 };
 
+// One column of CREATE TABLE name (column type [NULL | NOT NULL], ...).
+struct ColumnDefAst {
+  Position pos{};
+  std::string name;
+  ExprAst type;  // a Cast node whose text and arguments spell the SQL type
+  bool not_null = false;
+};
+
+// CREATE TABLE ... AS query, or CREATE TABLE ... (columns) when query is null.
 struct CreateTableAsAst {
   Position pos{};
   bool or_replace = false;
   bool temporary = false;
   bool if_not_exists = false;
   std::string catalog, schema, name;
+  std::shared_ptr<QueryAst> query;
+  std::vector<ColumnDefAst> columns;
+};
+
+// DELETE FROM name [WHERE condition]
+struct DeleteAst {
+  Position pos{};
+  std::string catalog, schema, name;
+  std::optional<ExprAst> where;
+};
+
+// UPDATE name SET column = value, ... [WHERE condition]
+struct UpdateAst {
+  Position pos{};
+  std::string catalog, schema, name;
+  std::vector<std::pair<std::string, ExprAst>> assignments;
+  std::optional<ExprAst> where;
+};
+
+struct InsertAst {
+  Position pos{};
+  std::string catalog, schema, name;
+  std::vector<std::string> columns;  // empty: every column of the table, in order
   std::shared_ptr<QueryAst> query;
 };
 
@@ -220,7 +256,10 @@ using StatementBody = std::variant<
     DropTableAst,
     CopyAst,
     ShowTablesAst,
-    DescribeAst>;
+    DescribeAst,
+    InsertAst,
+    DeleteAst,
+    UpdateAst>;
 
 struct StatementAst {
   StatementBody body;
@@ -267,5 +306,12 @@ Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfil
 // Unknown/unconstrained placeholders return std::nullopt (mapped to Arrow NullType in ADBC).
 std::vector<std::optional<Type>> InferParameterTypes(const Session& session, const StatementAst& stmt,
                                                      const std::map<std::string, Query>& tables = {});
+// Plans a statement without running it, so errors such as a missing table or column
+// surface; DDL and DML do not take effect.
+// With bound values, plans with them; otherwise infers parameter types from their uses.
+void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params = {});
+std::vector<std::optional<Type>> PlanForTypes(const Session& session, const StatementAst& stmt,
+                                              const std::map<std::string, Query>& tables,
+                                              const std::vector<BoundParam>& params);
 
 }  // namespace quixote::sql

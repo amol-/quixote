@@ -9,7 +9,9 @@
 #include <iostream>
 #include <latch>
 #include <thread>
+#include <string>
 #include <utility>
+#include <vector>
 
 using namespace quixote;
 
@@ -327,7 +329,7 @@ void FailedStreamImportAndClose() {
   ArrowArrayStream stream{}; ProduceStream(&stream, counts);
   const auto original = stream.get_schema;
   stream.get_schema = [](ArrowArrayStream*, ArrowSchema* out) {
-    static const char* unsupported = "w:6";
+    static const char* unsupported = "tiM";  // a month interval
     *out = {unsupported, "s", nullptr, 0, 0, nullptr, nullptr,
             [](ArrowSchema* p) { p->release = nullptr; }, nullptr};
     return 0;
@@ -749,7 +751,152 @@ void TypeValueSemantics() {
   CHECK(target == make_nested(true));
 }
 
+// Foreign layouts that import by conversion: views, dictionaries with unaligned
+// indexes, and malformed references, which must fail without taking the array.
+namespace converted {
+void NoSchemaRelease(ArrowSchema* s) { s->release = nullptr; }
+void NoArrayRelease(ArrowArray* a) { a->release = nullptr; }
+
+std::vector<std::string> Strings(const Batch& batch) {
+  ArrowSchema schema{};
+  ArrowArray array{};
+  ExportArray(batch, &schema, &array);
+  const ArrowArray* column = array.n_children ? array.children[0] : &array;
+  std::vector<std::string> out;
+  const auto* offsets = static_cast<const int32_t*>(column->buffers[1]);
+  const auto* data = static_cast<const char*>(column->buffers[2]);
+  for (int64_t i = 0; i < column->length; ++i) {
+    const int64_t at = column->offset + i;
+    out.emplace_back(data + offsets[at], data + offsets[at + 1]);
+  }
+  array.release(&array);
+  schema.release(&schema);
+  return out;
+}
+
+void ImportsAndRejects() {
+  // string_view: one inline value, one referencing a 20-byte data buffer.
+  static const char payload[] = "twenty bytes of text";
+  alignas(16) uint8_t views[32] = {};
+  const int32_t inline_size = 2, long_size = 20, buffer = 0, offset = 0;
+  std::memcpy(views, &inline_size, 4);
+  std::memcpy(views + 4, "hi", 2);
+  std::memcpy(views + 16, &long_size, 4);
+  std::memcpy(views + 16 + 4, payload, 4);
+  std::memcpy(views + 16 + 8, &buffer, 4);
+  std::memcpy(views + 16 + 12, &offset, 4);
+  int64_t sizes[1] = {20};
+  const void* view_buffers[4] = {nullptr, views, payload, sizes};
+  ArrowSchema view_schema{"vu", "v", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray view_array{2, 0, 0, 4, 0, view_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  CHECK(Strings(ImportArray(&view_schema, &view_array)) == (std::vector<std::string>{"hi", "twenty bytes of text"}));
+
+  // A reference past its buffer fails, and the caller keeps its array.
+  const int32_t bad_offset = 10;
+  std::memcpy(views + 16 + 12, &bad_offset, 4);
+  view_schema.release = NoSchemaRelease;
+  ArrowArray bad_view{2, 0, 0, 4, 0, view_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  bool rejected = false;
+  try { (void)ImportArray(&view_schema, &bad_view); }
+  catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+  CHECK(rejected && bad_view.release);
+
+  // A dictionary whose int32 indexes start at an odd address.
+  static const int32_t value_offsets[3] = {0, 1, 3};
+  static const char value_data[] = "abc";
+  const void* value_buffers[3] = {nullptr, value_offsets, value_data};
+  ArrowArray values{2, 0, 0, 3, 0, value_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  alignas(4) uint8_t raw[1 + 3 * 4];  // indexes start one byte past an int32 boundary
+  const int32_t indexes[3] = {1, 0, 1};
+  std::memcpy(raw + 1, indexes, sizeof(indexes));
+  const void* index_buffers[2] = {nullptr, raw + 1};
+  ArrowSchema value_schema{"u", "", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema dict_schema{"i", "d", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &value_schema, NoSchemaRelease, nullptr};
+  ArrowArray dict{3, 0, 0, 2, 0, index_buffers, nullptr, &values, NoArrayRelease, nullptr};
+  CHECK(Strings(ImportArray(&dict_schema, &dict)) == (std::vector<std::string>{"bc", "a", "bc"}));
+
+  // An index past the dictionary fails.
+  const int32_t past = 2;
+  std::memcpy(raw + 1, &past, 4);
+  dict_schema.release = NoSchemaRelease;
+  value_schema.release = NoSchemaRelease;
+  values.release = NoArrayRelease;
+  ArrowArray bad_dict{3, 0, 0, 2, 0, index_buffers, nullptr, &values, NoArrayRelease, nullptr};
+  rejected = false;
+  try { (void)ImportArray(&dict_schema, &bad_dict); }
+  catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+  CHECK(rejected && bad_dict.release);
+
+  // Dictionary values carrying an extension type are not reinterpreted as storage.
+  std::memcpy(raw + 1, indexes, sizeof(indexes));
+  std::string metadata(4, '\0');
+  const auto put = [&](std::string_view text) {
+    const int32_t n = static_cast<int32_t>(text.size());
+    metadata.append(reinterpret_cast<const char*>(&n), 4);
+    metadata.append(text);
+  };
+  const int32_t pairs = 1;
+  std::memcpy(metadata.data(), &pairs, 4);
+  put("ARROW:extension:name");
+  put("example.ext");
+  ArrowSchema ext_values{"u", "", metadata.data(), 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema ext_dict{"i", "d", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ext_values, NoSchemaRelease, nullptr};
+  values.release = NoArrayRelease;
+  ArrowArray ext_array{3, 0, 0, 2, 0, index_buffers, nullptr, &values, NoArrayRelease, nullptr};
+  rejected = false;
+  try { (void)ImportArray(&ext_dict, &ext_array); }
+  catch (const EngineError& e) { rejected = e.code() == ErrorCode::NotImplemented; }
+  CHECK(rejected && ext_array.release);
+
+  // Malformed foreign input fails with Invalid and leaves the caller its array.
+  const auto rejects = [&](ArrowSchema* schema, ArrowArray* array) {
+    bool invalid = false;
+    try { (void)ImportArray(schema, array); }
+    catch (const EngineError& e) { invalid = e.code() == ErrorCode::Invalid; }
+    return invalid && array->release;
+  };
+  // A struct with a converted float16 column beside a released, unconverted column.
+  static const uint16_t halves[1] = {0x3c00};  // 1.0
+  static const int32_t ints[1] = {5};
+  const void* half_buffers[2] = {nullptr, halves};
+  const void* int_buffers[2] = {nullptr, ints};
+  ArrowSchema half_schema{"e", "h", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema int_schema{"i", "i", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* fields[2] = {&half_schema, &int_schema};
+  ArrowSchema root{"+s", "", nullptr, 0, 2, fields, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray half_array{1, 0, 0, 2, 0, half_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray released_ints{1, 0, 0, 2, 0, int_buffers, nullptr, nullptr, nullptr, nullptr};
+  ArrowArray* columns[2] = {&half_array, &released_ints};
+  static const void* struct_buffers[1] = {nullptr};
+  ArrowArray row{1, 0, 0, 1, 2, struct_buffers, columns, nullptr, NoArrayRelease, nullptr};
+  CHECK(rejects(&root, &row));
+
+  // A struct schema with a null child beside a convertible column.
+  ArrowSchema* holey[2] = {&half_schema, nullptr};
+  ArrowSchema holey_root{"+s", "", nullptr, 0, 2, holey, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray holey_row{1, 0, 0, 1, 2, struct_buffers, columns, nullptr, NoArrayRelease, nullptr};
+  CHECK(rejects(&holey_root, &holey_row));
+
+  // A null count with no validity buffer.
+  ArrowSchema lone_half{"e", "h", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray counted{1, 1, 0, 2, 0, half_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  CHECK(rejects(&lone_half, &counted));
+
+  // Empty strings whose offsets start past zero need no data buffer.
+  static const int32_t empty_offsets[2] = {5, 5};
+  const void* empty_buffers[3] = {nullptr, empty_offsets, nullptr};
+  ArrowArray empty_values{1, 0, 0, 3, 0, empty_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  static const int32_t zero_index[1] = {0};
+  const void* zero_buffers[2] = {nullptr, zero_index};
+  ArrowSchema empty_value_schema{"u", "", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema empty_dict{"i", "d", nullptr, 0, 0, nullptr, &empty_value_schema, NoSchemaRelease, nullptr};
+  ArrowArray empty_dict_array{1, 0, 0, 2, 0, zero_buffers, nullptr, &empty_values, NoArrayRelease, nullptr};
+  CHECK(Strings(ImportArray(&empty_dict, &empty_dict_array)) == (std::vector<std::string>{""}));
+}
+}  // namespace converted
+
 int main() {
+  converted::ImportsAndRejects();
   try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();

@@ -426,14 +426,37 @@ static void BindingAndIngestRules(struct AdbcConnection* conn) {
   OK(driver.StatementRelease(&stmt, &ok_error));
   CHECK(QueryInt64Sum(conn, "SELECT v FROM temp.hidden", &sum) == 1 && sum == 7);
 
-  /* A result set takes at most one row of bound values, and new SQL drops old bindings. */
+  /* A query runs once per bound row, results in row order; new SQL drops old bindings. */
   OK(driver.StatementNew(conn, &stmt, &ok_error));
   OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS v", &ok_error));
   const int64_t pair[2] = {45, 70};
   MakeInt64Batch("p", pair, 2, &schema, &array);
   OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
-  CHECK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &error) == ADBC_STATUS_NOT_IMPLEMENTED);
-  error.release(&error);
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  {
+    struct ArrowArray batch;
+    int64_t seen[2], n = 0;
+    for (;;) {
+      CHECK(stream.get_next(&stream, &batch) == 0);
+      if (!batch.release) break;
+      const int64_t* values = (const int64_t*)batch.children[0]->buffers[1];
+      for (int64_t i = 0; i < batch.length; ++i) {
+        CHECK(n < 2);
+        seen[n++] = values[batch.children[0]->offset + i];
+      }
+      batch.release(&batch);
+    }
+    stream.release(&stream);
+    CHECK(n == 2 && seen[0] == 45 && seen[1] == 70);
+  }
+  /* INSERT runs once per bound row and reports their total Count. */
+  CHECK(Update(conn, "CREATE TABLE many_rows (v BIGINT)", NULL) == ADBC_STATUS_OK);
+  OK(driver.StatementSetSqlQuery(&stmt, "INSERT INTO many_rows VALUES (?)", &ok_error));
+  MakeInt64Batch("p", pair, 2, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  CHECK(ReadInt64Sum(&stream, &sum) == 1 && sum == 2);
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM many_rows", &sum) == 2 && sum == 115);
   OK(driver.StatementSetSqlQuery(&stmt, "SELECT x FROM base", &ok_error));
   OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
   CHECK(ReadInt64Sum(&stream, &sum) == 3);
@@ -619,6 +642,41 @@ static void SmallMemoryLimit(void) {
   OK(driver.StatementRelease(&stmt, &ok_error));
   OK(driver.ConnectionRelease(&conn, &ok_error));
   OK(driver.DatabaseRelease(&db, &ok_error));
+}
+
+/* Replacing a table releases the old data after the driver's locks: a producer's release
+   callback may call back into the same connection. */
+static struct AdbcConnection* reentry_conn;
+static int reentered;
+static void ReenteringRelease(struct ArrowArray* array) {
+  struct ArrowArrayStream objects;
+  struct AdbcError error = ADBC_ERROR_INIT;
+  if (driver.ConnectionGetObjects(reentry_conn, ADBC_OBJECT_DEPTH_TABLES, NULL, NULL, NULL, NULL, NULL, &objects,
+                                  &error) == ADBC_STATUS_OK) {
+    objects.release(&objects);
+    reentered = 1;
+  }
+  if (error.release) error.release(&error);
+  ReleaseArray(array);
+}
+
+static void ReplacedDataReleasesOutsideLocks(struct AdbcConnection* conn) {
+  const int64_t first[2] = {1, 2};
+  struct AdbcStatement stmt = {0};
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  int64_t affected = 0;
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "reentry", &ok_error));
+  MakeInt64Batch("v", first, 2, &schema, &array);
+  array.release = ReenteringRelease;
+  reentry_conn = conn;
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+  OK(driver.StatementRelease(&stmt, &ok_error));
+  CHECK(!reentered);
+  CHECK(IngestRows(conn, "reentry", ADBC_INGEST_OPTION_MODE_REPLACE, first, 1, &affected) == ADBC_STATUS_OK);
+  CHECK(reentered);
 }
 
 static void ReleaseOrder(struct AdbcDatabase* db, struct AdbcConnection* conn) {
@@ -843,7 +901,7 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
     OK(driver.StatementRelease(&stmt, &ok_error));
   }
   {
-    /* 3. Struct schema with n_children=1, children=NULL (reached BoundParamRows before ParamRows). */
+    /* 3. Struct schema with n_children=1, children=NULL: rejected at bind; the caller keeps both. */
     const void* struct_bufs[1] = {NULL};
     struct ArrowArray batch = {1, 0, 0, 1, 1, struct_bufs, NULL, NULL, ReleaseChildArray, NULL};
     struct ArrowSchema schema = {"+s", "", NULL, 0, 1, NULL, NULL, ReleaseChildSchema, NULL};
@@ -851,9 +909,8 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
     struct AdbcError error = ADBC_ERROR_INIT;
     OK(driver.StatementNew(conn, &stmt, &ok_error));
     OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS x", &ok_error));
-    OK(driver.StatementBind(&stmt, &batch, &schema, &ok_error));
-    struct ArrowArrayStream out;
-    CHECK(driver.StatementExecuteQuery(&stmt, &out, NULL, &error) == ADBC_STATUS_INVALID_ARGUMENT);
+    CHECK(driver.StatementBind(&stmt, &batch, &schema, &error) == ADBC_STATUS_INVALID_ARGUMENT);
+    CHECK(batch.release && schema.release);
     error.release(&error);
     OK(driver.StatementRelease(&stmt, &ok_error));
   }
@@ -1004,6 +1061,7 @@ int main(void) {
   FinishedWorkIsNotCancellable(&conn);
   ExplainAnalyzeIsOwnedByItsStatement(&conn);
   SmallMemoryLimit();
+  ReplacedDataReleasesOutsideLocks(&conn);
   InvalidUnalignedAndExtensionParams(&conn);
   SharedDatabaseCatalog(&db);
   ReleaseOrder(&db, &conn);

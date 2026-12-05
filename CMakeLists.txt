@@ -127,7 +127,7 @@ set_target_properties(quixote_nanoarrow PROPERTIES C_VISIBILITY_PRESET hidden)
 target_include_directories(quixote_nanoarrow PRIVATE third_party/nanoarrow/include)
 target_compile_definitions(quixote_nanoarrow PRIVATE NANOARROW_DLL=)
 add_library(quixote_interchange STATIC src/interchange/schema.cc
-  src/interchange/array.cc src/interchange/stream.cc $<TARGET_OBJECTS:quixote_nanoarrow>)
+  src/interchange/array.cc src/interchange/normalize.cc src/interchange/stream.cc $<TARGET_OBJECTS:quixote_nanoarrow>)
 add_library(Quixote::interchange ALIAS quixote_interchange)
 set_target_properties(quixote_interchange PROPERTIES EXPORT_NAME interchange)
 target_include_directories(quixote_interchange PRIVATE src third_party/nanoarrow/include)
@@ -288,7 +288,10 @@ if(QUIXOTE_BUILD_ADBC)
   set_target_properties(quixote_adbc PROPERTIES EXPORT_NAME adbc)
   target_include_directories(quixote_adbc PRIVATE src third_party/nanoarrow/include
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/adbc/include>)
-  target_compile_definitions(quixote_adbc PRIVATE NANOARROW_DLL= QUIXOTE_ADBC_VERSION="${quixote_python_version}")
+  # ADBC tools expect semantic versions: the Python release 0.1.0a1 is reported as 0.1.0-a1.
+  string(REGEX REPLACE "^([0-9]+\\.[0-9]+\\.[0-9]+)([a-z].*)$" "\\1-\\2" quixote_adbc_version
+         "${quixote_python_version}")
+  target_compile_definitions(quixote_adbc PRIVATE NANOARROW_DLL= QUIXOTE_ADBC_VERSION="${quixote_adbc_version}")
   target_link_libraries(quixote_adbc PUBLIC Quixote::interchange)
   if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(quixote_adbc PUBLIC Quixote::parquet)
