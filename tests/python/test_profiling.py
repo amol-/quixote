@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import sys
 
 import pyarrow as pa
 import pytest
@@ -149,6 +150,21 @@ def test_exported_stream_publishes_profile(consume):
         assert profile.total_wall_ms > 0
 
 
+def test_stream_parks_workers_after_eof_with_buffered_output():
+    import time
+
+    # Three 32,768-row slices leave one batch in the channel and two in the
+    # 4-slot ordered buffer after EOF; workers must park instead of spinning.
+    table = pa.table({"x": list(range(65_537))})
+    with qe.Runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        stream = session.from_arrow(table).select((qe.col("x") + 1).alias("y")).stream(profile=True)
+        time.sleep(0.08)
+        assert sum(b.num_rows for b in stream) == 65_537
+        profile = stream.profile
+    assert profile is not None
+    assert profile.total_cpu_ms < profile.total_wall_ms
+
+
 if os.environ.get("QUIXOTE_TEST_PARQUET"):
     @pytest.mark.parametrize("duplicate", [False, True])
     def test_sparse_inner_join_projects_probe_columns(tmp_path, duplicate):
@@ -187,7 +203,8 @@ if os.environ.get("QUIXOTE_TEST_PARQUET"):
 
     def test_parquet_read_write_profile(tmp_path):
         import pyarrow.parquet as pq
-        path = tmp_path / 'profile"\\file.parquet'
+        # Quotes and backslashes must survive the profile; Windows allows neither in a name.
+        path = tmp_path / ("profile file.parquet" if sys.platform == "win32" else 'profile"\\file.parquet')
         with qe.Runtime() as rt, qe.Session(rt) as session:
             q = session.from_arrow(pa.record_batch({"x": range(24)}))
             assert q.sink_parquet(path, row_group_rows=8, page_rows=2) is None

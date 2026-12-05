@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "path_text.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #ifdef QUIXOTE_WITH_PARQUET
@@ -289,6 +290,7 @@ void RegisterErrors(nb::module_& module) {
   if (!state || PyDict_SetItemString(state, "quixote.exception_types", types.ptr()) < 0) throw nb::python_error();
   nb::register_exception_translator([](const std::exception_ptr& error, void* payload) {
     try { std::rethrow_exception(error); }
+    catch (const PythonProducerError& e) { e.Restore(); }
     catch (const EngineError& e) {
       auto* types = static_cast<PyObject*>(payload);
       PyObject* type = PyExc_RuntimeError;
@@ -314,7 +316,7 @@ void Bind(nb::module_& module) {
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
                         const std::string& executor, nb::handle directory, nb::handle max_spill) {
       auto options = RuntimeOptions{Threads(cpu), Threads(io), Bytes(memory)};
-      if (!directory.is_none()) options.spill_directory = FilePath(directory);
+      if (!directory.is_none()) options.spill_directory = detail::PathFromText(FilePath(directory));
       options.max_spill_bytes = Bytes(max_spill, "max_spill_bytes", true);
       WithoutGil unlock;
       if (executor == "thread_pool") new (self) PyRuntime{Runtime::Make(options)};
