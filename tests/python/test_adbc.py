@@ -331,6 +331,93 @@ def test_insert_parameters_take_destination_types(conn):
     with conn.cursor() as cur:
         cur.execute("CREATE TABLE days (d DATE)")
         assert cur.adbc_prepare("INSERT INTO days SELECT ?").field(0).type == pa.date32()
+        # A use inside the source constrains the parameter before the column does.
+        cur.execute("CREATE TABLE s (v VARCHAR)")
+        assert cur.adbc_prepare("INSERT INTO s SELECT $1 WHERE $1 > 0").field(0).type == pa.int64()
+        cur.execute("INSERT INTO s SELECT $1 WHERE $1 > 0", pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 0
+        # Null checks do not claim generic integer defaults over destination types
+        # or typed comparisons.
+        assert cur.adbc_prepare("INSERT INTO days SELECT $1 WHERE $1 IS NULL").field(0).type == pa.date32()
+        cur.execute("INSERT INTO days SELECT $1 WHERE $1 IS NULL", pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 1
+        assert cur.adbc_prepare("INSERT INTO days SELECT $1 WHERE $1 IS NOT NULL").field(0).type == pa.date32()
+        cur.execute("INSERT INTO days SELECT $1 WHERE $1 IS NOT NULL", pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 0
+        or_sql = "INSERT INTO days SELECT $1 WHERE $1 IS NULL OR $1 > DATE '2024-01-01'"
+        assert cur.adbc_prepare(or_sql).field(0).type == pa.date32()
+        cur.execute(or_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 1
+        and_sql = "INSERT INTO days SELECT $1 WHERE $1 IS NULL AND $1 = DATE '2024-01-01'"
+        assert cur.adbc_prepare(and_sql).field(0).type == pa.date32()
+        cur.execute(and_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.rowcount == 0
+        for sql, expected_rows in [
+            ("INSERT INTO days SELECT $1 WHERE COALESCE($1, NULL) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE COALESCE(COALESCE($1, NULL), $1) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE COALESCE($1, COALESCE($1, NULL)) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE CASE WHEN TRUE THEN $1 ELSE NULL END IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE CASE WHEN TRUE THEN COALESCE($1, NULL) ELSE $1 END IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 WHERE $1 IN ($1) OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 WHERE $1 BETWEEN NULL AND NULL OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LAG($1, 1, $1) OVER () AS w) WHERE $1 IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LEAD($1, 1, $1) OVER () AS w) WHERE $1 IS NULL AND $1 = DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT LAG($1, 1, $1) OVER ()", 1),
+            ("INSERT INTO days SELECT x FROM (SELECT $1 AS x) WHERE COALESCE(x, $1) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT x FROM (SELECT $1 AS x) WHERE x > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT x FROM (VALUES ($1)) AS t(x) WHERE COALESCE(x, $1) IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 HAVING MIN($1) = $1 OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT MIN($1)", 1),
+            ("INSERT INTO days SELECT $1 GROUP BY $1 HAVING $1 IS NULL OR $1 > DATE '2024-01-01'", 1),
+            ("INSERT INTO days SELECT $1 UNION ALL SELECT NULL", 2),
+            ("INSERT INTO days SELECT $1 WHERE $1 IN (SELECT $1) AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 WHERE struct_extract(struct_pack(a := $1), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT struct_pack(a := $1) AS s) WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 WHERE struct_extract(COALESCE(struct_pack(a := $1), struct_pack(a := $1)), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (VALUES (struct_pack(a := $1)), (struct_pack(a := $1))) t(s) WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT struct_pack(a := $1) AS s UNION ALL SELECT struct_pack(a := $1)) t WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 HAVING struct_extract(ANY_VALUE(struct_pack(a := $1)), 'a') = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LAG(struct_pack(a := $1)) OVER () AS s) t WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT LAG(struct_pack(a := $1), 1, NULL) OVER () AS s) t WHERE s.a = $1 AND $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k IS NULL OR $1 > DATE '2024-01-01'", 2),
+            ("INSERT INTO days SELECT k FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k IS NULL OR $1 > DATE '2024-01-01'", 2),
+            ("INSERT INTO days SELECT k FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k)", 2),
+            ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k) WHERE k = $1 OR $1 > DATE '2024-01-01'", 0),
+            ("INSERT INTO days SELECT $1 FROM (SELECT $1 AS k) a FULL JOIN (SELECT $1 AS k) b USING (k)", 2),
+            ("INSERT INTO days SELECT $1 WHERE struct_extract(struct_pack(a := $1), 'a') = $1 AND $1 > DATE '2024-01-01' AND COALESCE(struct_pack(a := NULL), struct_pack(a := CAST(NULL AS INTEGER))) IS NULL", 0),
+        ]:
+            assert cur.adbc_prepare(sql).field(0).type == pa.date32()
+            cur.execute(sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+            assert cur.rowcount == expected_rows
+        # Deeply nested COALESCE(x, x) chains deduplicate tracked parameter indices (no O(2^n) blowup).
+        ctes = ["c0 AS (SELECT $1 AS x)"] + [f"c{i} AS (SELECT COALESCE(x, x) AS x FROM c{i - 1})" for i in range(1, 31)]
+        deep_sql = f"INSERT INTO days WITH {', '.join(ctes)} SELECT x FROM c30"
+        assert cur.adbc_prepare(deep_sql).field(0).type == pa.date32()
+        # Unbound execute_schema still validates destination casts after parameter inference.
+        bad_stmt = cur.adbc_statement
+        bad_stmt.set_sql_query("INSERT INTO days SELECT 1 WHERE $1 IS NULL")
+        with pytest.raises(adbc_dbapi.ProgrammingError):
+            bad_stmt.execute_schema()
+        # Real Int32 constraints are preserved and still beat destination defaults.
+        assert cur.adbc_prepare("INSERT INTO s SELECT $1 WHERE $1 = CAST(1 AS INTEGER)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT struct_extract(struct_pack(a := ?), 'a')").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT 1 WHERE $1 IN (SELECT $1)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT COALESCE(?, NULL)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT COALESCE(COALESCE($1, NULL), $1)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT COALESCE(COALESCE($1, NULL), DATE '2024-01-01')").field(0).type == pa.date32()
+        assert cur.adbc_prepare("SELECT LAG(?, 1, ?) OVER ()").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT LAG(DATE '2024-01-01', 1, ?) OVER ()").field(0).type == pa.date32()
+        assert cur.adbc_prepare("SELECT LAG(?, 1, DATE '2024-01-01') OVER ()").field(0).type == pa.date32()
+        assert cur.adbc_prepare("SELECT x FROM (SELECT ? AS x)").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT MIN(?)").field(0).type == pa.int32()
+        # Ordinary query parameter inference still falls back to generic defaults,
+        # while typed comparisons override preceding null checks.
+        assert cur.adbc_prepare("SELECT ?").field(0).type == pa.int32()
+        assert cur.adbc_prepare("SELECT ? IS NULL").field(0).type == pa.int32()
+        sel_sql = "SELECT $1 WHERE $1 IS NULL OR $1 > DATE '2024-01-01'"
+        assert cur.adbc_prepare(sel_sql).field(0).type == pa.date32()
+        cur.execute(sel_sql, pa.record_batch([pa.nulls(1)], names=["p"]))
+        assert cur.fetchall() == [(None,)]
         stmt = cur.adbc_statement
         stmt.set_sql_query("INSERT INTO days VALUES (? + INTERVAL '1' DAY)")
         stmt.bind(pa.record_batch([pa.array([datetime.date(2024, 1, 1)])], names=["p"]))
