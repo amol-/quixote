@@ -1,0 +1,1193 @@
+"""Tests for benchmarks/tpch/pr_smoke.py."""
+from __future__ import annotations
+
+import base64
+import fcntl
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.tpch import pr_smoke
+
+
+def _b64url_decode(segment: str) -> bytes:
+    pad = "=" * ((4 - len(segment) % 4) % 4)
+    return base64.urlsafe_b64decode(segment + pad)
+
+
+def _eval_report(
+    timings_ms: dict[str, float],
+    *,
+    scale: str = "100",
+    peak_bytes: int = 512 * 1024 * 1024,
+    failed_query: str | None = None,
+    simd_ok: bool = True,
+    spilled_query: str | None = None,
+) -> dict[str, Any]:
+    queries = []
+    passed = 0
+    failed = 0
+    for qname, ms in timings_ms.items():
+        if qname == failed_query:
+            failed += 1
+            queries.append({
+                "query": qname,
+                "status": "fail",
+                "median_ms": None,
+                "peak_working_bytes": 0,
+                "total_spilled_bytes": 0,
+                "error": "row mismatch",
+            })
+        else:
+            passed += 1
+            queries.append({
+                "query": qname,
+                "status": "pass",
+                "median_ms": ms,
+                "peak_working_bytes": peak_bytes,
+                "total_spilled_bytes": 4096 if qname == spilled_query else 0,
+                "error": None,
+            })
+    return {
+        "scale": scale,
+        "threads": 16,
+        "summary": {
+            "passed": passed,
+            "failed": failed,
+            "unimplemented": 0,
+            "total": len(queries),
+            "simd_ok": simd_ok,
+            "simd_status": "pass" if simd_ok else "fail",
+        },
+        "simd": {
+            "ok": simd_ok,
+            "status": "pass" if simd_ok else "fail",
+            "symmetry_gaps": [],
+            "errors": [] if simd_ok else ["missing AVX2"],
+        },
+        "queries": queries,
+    }
+
+
+def _make_pr(
+    number: int = 42,
+    head_sha: str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+    *,
+    draft: bool = False,
+    is_fork: bool = False,
+    base_ref: str = "main",
+) -> pr_smoke.PullRequest:
+    return pr_smoke.PullRequest(
+        number=number,
+        head_sha=head_sha,
+        base_ref=base_ref,
+        draft=draft,
+        is_fork=is_fork,
+    )
+
+
+def test_standalone_uv_run_needs_no_project_dependencies(tmp_path: Path) -> None:
+    """PEP 723 inline metadata lets `uv run pr_smoke.py` start without pyarrow or .venv."""
+    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH", "UV_PROJECT_ENVIRONMENT")}
+    proc = subprocess.run(
+        ["uv", "run", str(REPO_ROOT / "benchmarks" / "tpch" / "pr_smoke.py"), "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "compare" in proc.stdout and "poll" in proc.stdout
+
+
+def test_sign_jwt_rs256_produces_verifiable_signature(tmp_path: Path) -> None:
+    priv = tmp_path / "app.pem"
+    pub = tmp_path / "app.pub.pem"
+    subprocess.run(["openssl", "genrsa", "-out", str(priv), "2048"], check=True, capture_output=True)
+    subprocess.run(["openssl", "rsa", "-in", str(priv), "-pubout", "-out", str(pub)], check=True, capture_output=True)
+
+    token = pr_smoke.sign_jwt_rs256("123456", priv, now=1_700_000_000)
+    header_b64, payload_b64, sig_b64 = token.split(".")
+    assert json.loads(_b64url_decode(header_b64)) == {"alg": "RS256", "typ": "JWT"}
+    assert json.loads(_b64url_decode(payload_b64)) == {"iat": 1_699_999_940, "exp": 1_700_000_540, "iss": "123456"}
+
+    sig_file = tmp_path / "sig.bin"
+    sig_file.write_bytes(_b64url_decode(sig_b64))
+    verify = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-verify", str(pub), "-signature", str(sig_file)],
+        input=f"{header_b64}.{payload_b64}".encode("ascii"),
+        capture_output=True,
+        check=False,
+    )
+    assert verify.returncode == 0, verify.stderr.decode()
+
+
+def test_sign_jwt_rs256_rejects_missing_key_and_empty_app_id(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="App ID"):
+        pr_smoke.sign_jwt_rs256("  ", tmp_path / "missing.pem")
+    with pytest.raises(FileNotFoundError):
+        pr_smoke.sign_jwt_rs256("42", tmp_path / "missing.pem")
+
+
+def test_github_client_app_auth_fork_bot_comment_and_errors(tmp_path: Path) -> None:
+    priv = tmp_path / "app.pem"
+    subprocess.run(["openssl", "genrsa", "-out", str(priv), "2048"], check=True, capture_output=True)
+
+    recorded: list[tuple[str, str, str, Any]] = []
+    # Pre-seed a human comment quoting the marker: App client must ignore it and create its own bot comment.
+    comments: list[dict[str, Any]] = [
+        {"id": 100, "body": f"quoting {pr_smoke.COMMENT_MARKER}", "user": {"login": "alice", "type": "User"}}
+    ]
+    next_comment_id = [500]
+    token_mint_count = [0]
+    server_port = [0]
+    fail_patch_500 = [False]
+
+    class FakeGitHub(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+        def _send(self, code: int, payload: Any, headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self) -> Any:
+            n = int(self.headers.get("Content-Length", "0"))
+            return json.loads(self.rfile.read(n).decode("utf-8")) if n else None
+
+        def do_GET(self) -> None:  # noqa: N802
+            auth = self.headers.get("Authorization", "")
+            recorded.append(("GET", self.path, auth, None))
+            if self.path == "/repos/acme/quixote/installation":
+                self._send(200, {"id": 9876})
+                return
+            if self.path == "/repos/acme/quixote/pulls?state=open&per_page=100":
+                host = f"http://127.0.0.1:{server_port[0]}"
+                self._send(
+                    200,
+                    [
+                        {
+                            "number": 10,
+                            "draft": False,
+                            "head": {"sha": "1111" * 10, "repo": {"full_name": "acme/quixote"}},
+                            "base": {"ref": "main", "repo": {"full_name": "acme/quixote"}},
+                        }
+                    ],
+                    headers={"Link": f'<{host}/repos/acme/quixote/pulls?state=open&per_page=100&page=2>; rel="next"'},
+                )
+                return
+            if self.path == "/repos/acme/quixote/pulls?state=open&per_page=100&page=2":
+                self._send(
+                    200,
+                    [
+                        {
+                            "number": 11,
+                            "draft": False,
+                            "head": {"sha": "2222" * 10, "repo": {"full_name": "outsider/quixote"}},
+                            "base": {"ref": "main", "repo": {"full_name": "acme/quixote"}},
+                        },
+                        {
+                            "number": 12,
+                            "draft": False,
+                            "head": {"sha": "3333" * 10, "repo": None},
+                            "base": {"ref": "main", "repo": {"full_name": "acme/quixote"}},
+                        },
+                    ],
+                )
+                return
+            if self.path == "/repos/acme/quixote/issues/10/comments?per_page=100":
+                self._send(200, comments)
+                return
+            if self.path == "/repos/acme/quixote/pulls/99/files?per_page=100":
+                self._send(429, {"message": "secondary limit"}, headers={"Retry-After": "120"})
+                return
+            self._send(404, {"message": f"unexpected GET {self.path}"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            auth = self.headers.get("Authorization", "")
+            body = self._read_body()
+            recorded.append(("POST", self.path, auth, body))
+            if self.path == "/app/installations/9876/access_tokens":
+                token_mint_count[0] += 1
+                self._send(201, {"token": f"ghs_test_token_{token_mint_count[0]}", "expires_at": "2099-01-01T00:00:00Z"})
+                return
+            if self.path == "/repos/acme/quixote/issues/10/comments":
+                cid = next_comment_id[0]
+                next_comment_id[0] += 1
+                rec = {"id": cid, "body": body["body"], "user": {"login": "quixote-smoke[bot]", "type": "Bot"}}
+                comments.append(rec)
+                self._send(201, rec)
+                return
+            self._send(404, {"message": f"unexpected POST {self.path}"})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            auth = self.headers.get("Authorization", "")
+            body = self._read_body()
+            recorded.append(("PATCH", self.path, auth, body))
+            if fail_patch_500[0]:
+                self._send(500, {"message": "server error"})
+                return
+            for rec in comments:
+                if self.path == f"/repos/acme/quixote/issues/comments/{rec['id']}":
+                    rec["body"] = body["body"]
+                    self._send(200, rec)
+                    return
+            self._send(404, {"message": "comment deleted"})
+
+    server = HTTPServer(("127.0.0.1", 0), FakeGitHub)
+    server_port[0] = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = pr_smoke.GitHubClient(
+            api_base=f"http://127.0.0.1:{server.server_port}",
+            app_id="777",
+            private_key_path=priv,
+        )
+        prs = client.list_open_prs("acme/quixote")
+        assert [(p.number, p.is_fork) for p in prs] == [(10, False), (11, True), (12, True)]
+
+        # First upsert ignores human comment 100 and creates bot comment 500.
+        cid1 = client.upsert_sticky_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv1")
+        assert cid1 == 500
+        # Second upsert patches comment 500 in place.
+        cid2 = client.upsert_sticky_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv2", comment_id=cid1)
+        assert cid2 == 500
+        # Stale comment_id (404) falls back to marker lookup and patches bot comment 500 (not human comment 100).
+        cid3 = client.upsert_sticky_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv3", comment_id=99999)
+        assert cid3 == 500
+        assert comments[0]["body"] == f"quoting {pr_smoke.COMMENT_MARKER}"
+        assert comments[1]["body"].endswith("v3")
+
+        # Non-404 PATCH failure propagates instead of creating a duplicate comment.
+        fail_patch_500[0] = True
+        with pytest.raises(pr_smoke.GitHubAPIError) as exc_500:
+            client.upsert_sticky_comment("acme/quixote", 10, f"{pr_smoke.COMMENT_MARKER}\nv4", comment_id=500)
+        assert exc_500.value.status == 500
+        fail_patch_500[0] = False
+
+        # Secondary rate limit (429 + Retry-After) exposes rate_limit_reset.
+        with pytest.raises(pr_smoke.GitHubAPIError) as exc_429:
+            client.list_pr_files("acme/quixote", 99)
+        assert exc_429.value.status == 429 and exc_429.value.rate_limit_reset is not None
+
+        # Verify request contracts in the main test thread.
+        assert token_mint_count[0] == 1
+        inst_reqs = [r for r in recorded if r[1] == "/repos/acme/quixote/installation"]
+        assert len(inst_reqs) == 1 and inst_reqs[0][2].startswith("Bearer ") and inst_reqs[0][2].count(".") == 2
+        token_reqs = [r for r in recorded if r[1] == "/app/installations/9876/access_tokens"]
+        assert len(token_reqs) == 1
+        assert token_reqs[0][3] == {
+            "repositories": ["quixote"],
+            "permissions": {"contents": "read", "pull_requests": "write"},
+        }
+        pr_reqs = [r for r in recorded if r[1].startswith("/repos/acme/quixote/pulls?")]
+        assert all(r[2] == "Bearer ghs_test_token_1" for r in pr_reqs)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_is_docs_only_and_harness_touch_classification() -> None:
+    assert pr_smoke.is_docs_only(["docs/user/sql.md", "README.md", ".github/workflows/ci.yml"]) is True
+    assert pr_smoke.is_docs_only(["LICENSE", "NOTICE"]) is True
+    assert pr_smoke.is_docs_only([]) is False
+    assert pr_smoke.is_docs_only(["docs/user/sql.md", "src/engine/scan.cc"]) is False
+    assert pr_smoke.is_docs_only(["benchmarks/tpch/queries.py"]) is False
+    assert pr_smoke.touches_tpch_harness(["benchmarks/tpch/queries.py"]) is True
+    assert pr_smoke.touches_tpch_harness(["src/engine/scan.cc"]) is False
+
+
+def test_list_pr_files_preserves_rename_origin_and_bearer_sticky_comment_identity() -> None:
+    comments = [
+        {"id": 10, "body": f"{pr_smoke.COMMENT_MARKER}\nspoofed", "user": {"login": "bob", "type": "User"}},
+        {"id": 11, "body": f"discussion quoting {pr_smoke.COMMENT_MARKER}", "user": {"login": "alice", "type": "User"}},
+        {"id": 12, "body": f"{pr_smoke.COMMENT_MARKER}\n### TPC-H smoke", "user": {"login": "alice", "type": "User"}},
+    ]
+
+    class FakeServer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+        def _send(self, code: int, payload: Any) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/user":
+                self._send(200, {"login": "alice"})
+            elif self.path == "/repos/acme/quixote/issues/5/comments?per_page=100":
+                self._send(200, comments)
+            elif self.path == "/repos/acme/quixote/pulls/5/files?per_page=100":
+                self._send(200, [{"filename": "docs/moved.md", "previous_filename": "src/engine/scan.cc"}])
+            elif self.path == "/repos/acme/quixote/pulls/6/files?per_page=100":
+                self._send(200, [{"filename": "docs/new.md", "previous_filename": "docs/old.md"}])
+            else:
+                self._send(404, {"message": self.path})
+
+    server = HTTPServer(("127.0.0.1", 0), FakeServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = pr_smoke.GitHubClient(api_base=f"http://127.0.0.1:{server.server_port}", token="ghp_alice")
+        # Rename from src/ -> docs/ must NOT be treated as docs-only; docs/ -> docs/ IS docs-only.
+        files_moved_src = client.list_pr_files("acme/quixote", 5)
+        assert pr_smoke.is_docs_only(files_moved_src) is False
+        files_moved_docs = client.list_pr_files("acme/quixote", 6)
+        assert pr_smoke.is_docs_only(files_moved_docs) is True
+
+        # Bearer token lookup ignores bob's leading-marker comment (10) and alice's mid-body quote (11), matching only 12.
+        assert client.find_sticky_comment("acme/quixote", 5) == 12
+        # If alice's genuine comment 12 is removed, no discussion comment is overwritten.
+        comments.pop()
+        assert client.find_sticky_comment("acme/quixote", 5) is None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_eligibility_invalidates_cached_decision_when_base_ref_changes() -> None:
+    pr_main = _make_pr(head_sha="sha1", base_ref="main")
+    rec = pr_smoke.PRRecord(
+        last_seen_sha="sha1",
+        sha_first_seen_at=1000.0,
+        last_seen_base_ref="main",
+        last_seen_at=1000.0,
+        last_run_at=1500.0,
+        last_benchmarked_sha="sha1",
+        last_benchmarked_base_ref="main",
+    )
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_main, rec, now=2000.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "already_benchmarked")
+
+    # Retargeting PR to release-0.2 invalidates cached decision, starts settling, and still honors cooldown.
+    pr_rel = _make_pr(head_sha="sha1", base_ref="release-0.2")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=2000.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "settling")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=2400.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "cooldown")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=3400.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (True, "eligible")
+
+    # Docs-only skip is also invalidated when base_ref changes.
+    skip_rec = pr_smoke.PRRecord(
+        last_seen_sha="sha1",
+        sha_first_seen_at=1000.0,
+        last_seen_base_ref="main",
+        last_seen_at=1000.0,
+        last_skipped_sha="sha1",
+        last_skipped_base_ref="main",
+    )
+    ok, reason, _ = pr_smoke.evaluate_pr_eligibility(pr_main, skip_rec, now=2000.0, settle_seconds=0)
+    assert (ok, reason) == (False, "docs_only")
+    ok, reason, _ = pr_smoke.evaluate_pr_eligibility(pr_rel, skip_rec, now=2000.0, settle_seconds=0)
+    assert (ok, reason) == (True, "eligible")
+
+
+def test_head_eval_timeout_comments_as_pr_failure_while_base_eval_timeout_is_infra(tmp_path: Path) -> None:
+    posted: list[tuple[int, str]] = []
+    open_prs = [_make_pr(20, "sha_hang"), _make_pr(21, "sha_base_hang")]
+
+    class StubClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/exec.cc"]
+
+        def upsert_sticky_comment(
+            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
+        ) -> int:
+            posted.append((number, body))
+            return 900 + number
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        side = "head" if head_sha == "sha_hang" else "base"
+        return pr_smoke._failed_result(
+            base_sha=base_sha, head_sha=head_sha, scale="100", host="linux-x86_64",
+            threads=16, rounds=2, pinned=True, side=side, phase="eval_timeout", detail="eval.py timed out",
+        )
+
+    state_path = tmp_path / "state.json"
+    out = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, max_runs=5,
+        compare_fn=fake_compare, fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert {o["pr"]: o["action"] for o in out} == {20: "commented", 21: "infra_failure"}
+    assert [p[0] for p in posted] == [20] and "eval_timeout" in posted[0][1]
+    st = pr_smoke.PollerState.load(state_path)
+    assert st.prs["20"].last_benchmarked_sha == "sha_hang"
+    assert st.prs["21"].last_benchmarked_sha is None
+
+
+def test_compare_rejects_when_workspace_lock_is_held(tmp_path: Path) -> None:
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    lock_path = work_dir / "poller.lock"
+    with lock_path.open("a+") as fd:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc = pr_smoke.main([
+            "compare",
+            "--data-dir", str(tmp_path / "data"),
+            "--work-dir", str(work_dir),
+            "--base", "HEAD",
+            "--head", "HEAD",
+        ])
+    assert rc == 2
+
+
+def test_terminate_process_group_sends_sigterm_before_sigkill_and_sigterm_cleans_children(tmp_path: Path) -> None:
+    # 1. Child that handles SIGTERM cleanly gets a chance to exit before SIGKILL.
+    graceful_marker = tmp_path / "graceful"
+    script = tmp_path / "trap_term.py"
+    script.write_text(
+        "import pathlib, signal, sys, time\n"
+        f"signal.signal(signal.SIGTERM, lambda *_: (pathlib.Path({str(graceful_marker)!r}).write_text('ok'), sys.exit(0)))\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(TimeoutError):
+        pr_smoke._run_checked([sys.executable, str(script)], cwd=tmp_path, timeout=0.3)
+    assert graceful_marker.read_text(encoding="utf-8") == "ok"
+
+    # 2. Sending SIGTERM to the production `pr_smoke.main` entry point (with NO test-installed
+    # signal handler) terminates and reaps the active child session before exit.
+    child_pid_file = tmp_path / "child.pid"
+    wrapper = tmp_path / "sigterm_runner.py"
+    wrapper.write_text(
+        f"import pathlib, subprocess, sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "from benchmarks.tpch import pr_smoke\n"
+        "real_run_checked = pr_smoke._run_checked\n"
+        "def fake_run_checked(cmd, **kwargs):\n"
+        "    if cmd and cmd[0] == 'git':\n"
+        "        return subprocess.CompletedProcess(cmd, 0, 'a' * 40 + '\\n', '')\n"
+        "    return real_run_checked(cmd, **kwargs)\n"
+        "pr_smoke._run_checked = fake_run_checked\n"
+        "def slow_compare(*args, **kwargs):\n"
+        "    real_run_checked([sys.executable, '-c', "
+        f"\"import os, pathlib, time; pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\""
+        f"], cwd=pathlib.Path({str(tmp_path)!r}), timeout=60)\n"
+        "pr_smoke.run_paired_comparison = slow_compare\n"
+        "raise SystemExit(pr_smoke.main([\n"
+        "    'compare',\n"
+        f"    '--repo-dir', {str(tmp_path)!r},\n"
+        f"    '--data-dir', {str(tmp_path / 'data')!r},\n"
+        f"    '--work-dir', {str(tmp_path / 'work')!r},\n"
+        "    '--base', 'HEAD', '--head', 'HEAD', '--pin', 'none', '--no-noise-limit',\n"
+        "]))\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen([sys.executable, str(wrapper)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 5.0
+    while not child_pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert child_pid_file.exists(), proc.stderr.read().decode() if proc.stderr else "child did not start"
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    proc.terminate()
+    proc.wait(timeout=10.0)
+    assert proc.returncode == 143
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_timeout_kills_silent_child_after_wrapper_exits(tmp_path: Path) -> None:
+    """Force-killing the process group catches silent SIGTERM-ignoring descendants after the wrapper exits."""
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_text(
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        "gc = subprocess.Popen(\n"
+        "    [sys.executable, '-c', "
+        f"\"import os, pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\"],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(TimeoutError):
+        pr_smoke._run_checked([sys.executable, str(wrapper)], cwd=tmp_path, timeout=0.4)
+    assert grandchild_pid_file.exists()
+    gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+    # Give the kernel a moment to finish tearing down the SIGKILLed grandchild.
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"silent grandchild {gc_pid} survived wrapper exit"
+
+
+def test_eligibility_settle_cooldown_attempt_backoff_fork_and_draft() -> None:
+    assert pr_smoke.evaluate_pr_eligibility(_make_pr(is_fork=True), None, now=1000.0) == (False, "fork_pr", None)
+    assert pr_smoke.evaluate_pr_eligibility(_make_pr(draft=True), None, now=1000.0) == (False, "draft", None)
+
+    pr = _make_pr(head_sha="sha1")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr, None, now=1000.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "settling")
+    assert rec is not None and rec.sha_first_seen_at == 1000.0
+
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr, rec, now=1299.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "settling")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr, rec, now=1300.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (True, "eligible")
+
+    # A crashed attempt (last_attempt_at set without last_run_at) still enforces cooldown.
+    assert rec is not None
+    rec.last_attempt_at = 1400.0
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr, rec, now=2000.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "cooldown")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr, rec, now=3200.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (True, "eligible")
+
+    # Completing sha1 marks it benchmarked; pushing sha2 resets settle & retry counters, still respects cooldown.
+    assert rec is not None
+    rec.last_run_at = 3300.0
+    rec.last_benchmarked_sha = "sha1"
+    rec.infra_failures = 2
+    pr2 = _make_pr(head_sha="sha2")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr2, rec, now=3400.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "settling")
+    assert rec is not None and rec.infra_failures == 0
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr2, rec, now=3800.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (False, "cooldown")
+    ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr2, rec, now=5100.0, settle_seconds=300, cooldown_seconds=1800)
+    assert (ok, reason) == (True, "eligible")
+
+
+def test_compare_round_reports_paired_consistency_and_validation() -> None:
+    # 2 paired rounds: Q02 has a single-round spike in round 1 (not slower in round 0) -> no false regression.
+    base_2 = [_eval_report({"Q01": 1000.0, "Q02": 500.0}), _eval_report({"Q01": 1000.0, "Q02": 500.0})]
+    head_one_spike = [_eval_report({"Q01": 1000.0, "Q02": 495.0}), _eval_report({"Q01": 1000.0, "Q02": 640.0})]
+    res_spike = pr_smoke.compare_round_reports(
+        base_2, head_one_spike, base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert res_spike.status == "no_regression" and res_spike.regressed_queries == []
+
+    # Slower in BOTH paired rounds (> +5% and > +50 ms) -> slower.
+    head_consistent = [_eval_report({"Q01": 1000.0, "Q02": 570.0}), _eval_report({"Q01": 1000.0, "Q02": 565.0})]
+    res_slow = pr_smoke.compare_round_reports(
+        base_2, head_consistent, base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert res_slow.status == "slower" and res_slow.regressed_queries == ["Q02"]
+
+    # Wrong total query count fails when expected_queries=22.
+    res_count = pr_smoke.compare_round_reports(
+        [_eval_report({"Q01": 1000.0})],
+        [_eval_report({"Q01": 1000.0})],
+        base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=22,
+    )
+    assert res_count.status == "failed" and "expected 22" in (res_count.failure_detail or "")
+
+    # Extra head-only query fails instead of being silently dropped.
+    res_extra = pr_smoke.compare_round_reports(
+        [_eval_report({"Q01": 1000.0})],
+        [_eval_report({"Q01": 1000.0, "Q02": 500.0})],
+        base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert res_extra.status == "failed" and "extra in head: Q02" in (res_extra.failure_detail or "")
+
+    # Failed SIMD or spill fails cleanly.
+    res_simd = pr_smoke.compare_round_reports(
+        [_eval_report({"Q01": 1000.0})],
+        [_eval_report({"Q01": 1000.0}, simd_ok=False)],
+        base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert res_simd.status == "failed" and "SIMD" in (res_simd.failure_detail or "")
+
+    res_spill = pr_smoke.compare_round_reports(
+        [_eval_report({"Q01": 1000.0})],
+        [_eval_report({"Q01": 1000.0}, spilled_query="Q01")],
+        base_sha="b" * 40, head_sha="a" * 40, host="linux-x86_64", threads=16, pinned=True,
+        expected_queries=None,
+    )
+    assert res_spill.status == "failed" and "spilled" in (res_spill.failure_detail or "")
+
+
+def test_run_eval_once_fails_on_nonzero_exit_even_with_valid_json(tmp_path: Path) -> None:
+    """Native crashes at interpreter shutdown after writing JSON must never pass."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    subprocess.run(["uv", "venv", "--quiet", str(wt / ".venv")], check=True)
+    # Plant a sentinel package inside the worktree's .venv to prove --no-project --active sees .venv site-packages.
+    site_pkgs = next((wt / ".venv" / "lib").glob("python*/site-packages"))
+    (site_pkgs / "_smoke_sentinel_pkg.py").write_text("VALUE = 42\n", encoding="utf-8")
+
+    fake_eval = tmp_path / "fake_eval.py"
+    fake_eval.write_text(
+        "import json, sys, _smoke_sentinel_pkg\n"
+        "assert _smoke_sentinel_pkg.VALUE == 42\n"
+        "out = sys.argv[sys.argv.index('--json-out') + 1]\n"
+        "open(out, 'w').write(json.dumps({'scale': '100', 'summary': {'passed': 1, 'failed': 0, 'total': 1, 'simd_ok': True}, 'queries': [{'query': 'Q01', 'status': 'pass', 'median_ms': 10.0}]}))\n"
+        "sys.exit(139)\n",
+        encoding="utf-8",
+    )
+    out_json = tmp_path / "out.json"
+    with pytest.raises(RuntimeError, match="exited with status 139"):
+        pr_smoke._run_eval_once(
+            wt,
+            tmp_path / "bld",
+            tmp_path / "data",
+            out_json,
+            trusted_eval_script=fake_eval,
+            threads=1,
+            io_threads=1,
+            runs_per_round=1,
+            memory_limit="1 GiB",
+            query_memory_limit="1 GiB",
+            pinned_cpus=[],
+            numa_node=0,
+            eval_timeout=30.0,
+        )
+
+
+def test_run_paired_comparison_interleaving_early_abort_and_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
+
+    # 1. Busy host before round 0 defers without building or running eval.
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: 10.0)
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("busy")))
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not build")))
+    res_busy = pr_smoke.run_paired_comparison(
+        tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
+        pin="none", rounds=2, expected_queries=None,
+    )
+    assert res_busy.status == "busy"
+    busy_md = pr_smoke.render_comment(res_busy)
+    assert "deferred (busy host)" in busy_md and "0/0 golden answers" not in busy_md
+
+    # 2. Quiet host: verify AB, BA interleave order.
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
+    call_order: list[str] = []
+
+    def fake_eval(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        side = wt.name
+        call_order.append(side)
+        return _eval_report({"Q01": 100.0}), 0.02
+
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_eval)
+    res_ok = pr_smoke.run_paired_comparison(
+        tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
+        pin="none", rounds=2, expected_queries=None,
+    )
+    assert res_ok.status == "no_regression"
+    assert call_order == ["base", "head", "head", "base"]
+
+    # 3. Noisy first eval aborts immediately without running remaining rounds.
+    noisy_calls: list[str] = []
+
+    def noisy_eval(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
+        noisy_calls.append(wt.name)
+        return _eval_report({"Q01": 100.0}), 0.9
+
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", noisy_eval)
+    res_noisy = pr_smoke.run_paired_comparison(
+        tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
+        pin="none", rounds=2, max_other_cpus=0.5, expected_queries=None,
+    )
+    assert res_noisy.status == "inconclusive"
+    assert noisy_calls == ["base"]
+
+
+def test_run_paired_comparison_pin_physical_fails_without_numactl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
+    monkeypatch.setattr(pr_smoke.sys, "platform", "linux")
+    monkeypatch.setattr(pr_smoke.shutil, "which", lambda name: None if name == "numactl" else "/usr/bin/" + name)
+    with pytest.raises(RuntimeError, match="numactl"):
+        pr_smoke.run_paired_comparison(
+            tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40, pin="physical"
+        )
+
+
+def test_run_paired_comparison_rejects_noise_limit_without_proc_stat_unless_unmonitored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: None)
+    with pytest.raises(RuntimeError, match="--no-noise-limit"):
+        pr_smoke.run_paired_comparison(
+            tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
+            pin="none", max_other_cpus=0.5,
+        )
+
+    # Explicitly opting into unmonitored mode succeeds and labels the comment accordingly.
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", lambda *a, **kw: (_eval_report({"Q01": 100.0}), None))
+    res = pr_smoke.run_paired_comparison(
+        tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
+        pin="none", rounds=2, max_other_cpus=None, expected_queries=None,
+    )
+    assert res.status == "no_regression" and res.max_other_cpus is None
+    assert "bg CPU unmonitored" in pr_smoke.render_comment(res)
+
+
+def test_poll_once_counts_infra_failures_toward_max_runs(tmp_path: Path) -> None:
+    open_prs = [_make_pr(30, "sha_30"), _make_pr(31, "sha_31")]
+    compared: list[str] = []
+
+    class StubClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def upsert_sticky_comment(
+            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
+        ) -> int:
+            raise AssertionError("infra failure should not comment")
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        return pr_smoke._failed_result(
+            base_sha=base_sha, head_sha=head_sha, scale="100", host="linux-x86_64",
+            threads=16, rounds=2, pinned=True, side="base", phase="build", detail="base broke",
+        )
+
+    state_path = tmp_path / "state.json"
+    out = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=0, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1000.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compared == ["sha_30"]
+    assert out == [{"pr": 30, "head_sha": "sha_30", "action": "infra_failure", "detail": "base broke"}]
+    st = pr_smoke.PollerState.load(state_path)
+    assert st.prs["30"].last_attempt_at == 1000.0
+    assert st.prs["31"].last_attempt_at is None
+
+
+def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_without_rebenchmarking(
+    tmp_path: Path,
+) -> None:
+    open_prs = [_make_pr(40, "sha_40"), _make_pr(41, "sha_41")]
+    compared: list[str] = []
+    posted: list[tuple[int, str]] = []
+    fail_publish = [True]
+
+    class FlakyPublishClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def upsert_sticky_comment(
+            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
+        ) -> int:
+            if fail_publish[0]:
+                raise pr_smoke.GitHubAPIError(500, "transient publish error")
+            posted.append((number, body))
+            return 800 + number
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=2, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=32100.0, total_delta_ms=100.0, total_delta_pct=0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    state_path = tmp_path / "state.json"
+    work_dir = tmp_path / "work"
+
+    # Seed both PR #40 (with 2 prior infra failures) and PR #41 as already settled so both are eligible on Tick 1.
+    pr_smoke.PollerState(
+        prs={
+            "40": pr_smoke.PRRecord(
+                last_seen_sha="sha_40",
+                sha_first_seen_at=0.0,
+                last_seen_base_ref="main",
+                last_seen_at=0.0,
+                infra_failures=2,
+            ),
+            "41": pr_smoke.PRRecord(
+                last_seen_sha="sha_41",
+                sha_first_seen_at=0.0,
+                last_seen_base_ref="main",
+                last_seen_at=0.0,
+            ),
+        }
+    ).save(state_path)
+    out1 = pr_smoke.poll_once(
+        FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1000.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compared == ["sha_40"]
+    assert [o["action"] for o in out1] == ["error"]
+    st1 = pr_smoke.PollerState.load(state_path)
+    assert st1.prs["40"].last_run_at == 1000.0
+    assert st1.prs["40"].infra_failures == 2
+    assert st1.prs["40"].last_publish_attempt_at == 1000.0
+    assert st1.prs["40"].pending_comment_file is not None
+    assert Path(st1.prs["40"].pending_comment_file).is_file()
+
+    # Tick 1b (120s later, inside 300s publish backoff): PR #40 waits before retrying publish; PR #41 runs its comparison.
+    fail_publish[0] = False
+    out1b = pr_smoke.poll_once(
+        FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1120.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compared == ["sha_40", "sha_41"]
+    assert {o["pr"]: o["action"] for o in out1b} == {41: "commented"}
+    assert [p[0] for p in posted] == [41]
+
+    # Tick 2 (310s later, past publish backoff but still inside 30m cooldown): PR #40 publishes saved comment without re-running compare_fn!
+    out2 = pr_smoke.poll_once(
+        FlakyPublishClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=1,
+        now_fn=lambda: 1310.0, compare_fn=fake_compare,
+        fetch_fn=lambda *a, **kw: "base_sha", ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert compared == ["sha_40", "sha_41"]
+    assert {o["pr"]: o["action"] for o in out2} == {40: "commented_pending"}
+    assert [p[0] for p in posted] == [41, 40]
+    st2 = pr_smoke.PollerState.load(state_path)
+    assert st2.prs["40"].last_benchmarked_sha == "sha_40"
+    assert st2.prs["40"].pending_comment_file is None
+    assert st2.prs["40"].last_publish_attempt_at is None
+
+
+def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def git(cwd: Path, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=cwd, env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    (repo / "f.txt").write_text("v1\n", encoding="utf-8")
+    git(repo, "add", "f.txt")
+    git(repo, "commit", "-m", "c1")
+    sha1 = git(repo, "rev-parse", "HEAD")
+
+    (repo / "f.txt").write_text("v2\n", encoding="utf-8")
+    git(repo, "commit", "-am", "c2")
+    sha2 = git(repo, "rev-parse", "HEAD")
+
+    wt = tmp_path / "wt"
+    bld = tmp_path / "bld"
+    uv_calls: list[list[str]] = []
+    real_run = pr_smoke._run_checked
+
+    def fake_run(cmd: list[str], *, cwd: Path, env: dict[str, str] | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "uv" or (cmd[0] == "nice" and "uv" in cmd):
+            uv_calls.append(cmd)
+            venv_py = cwd / ".venv" / "bin" / "python"
+            venv_py.parent.mkdir(parents=True, exist_ok=True)
+            venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, cwd=cwd, env=env, timeout=timeout)
+
+    monkeypatch.setattr(pr_smoke, "_run_checked", fake_run)
+
+    # First build at sha1 writes stamp; plant a stale object file in build_dir.
+    pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1)
+    assert len(uv_calls) == 2
+    stale = bld / "CMakeFiles" / "stale.o"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_bytes(b"old-obj")
+
+    # Second call at same sha1 hits stamp cache and skips rebuild.
+    pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1)
+    assert len(uv_calls) == 2 and stale.exists()
+
+    # Switching to sha2 deletes build_dir (removing stale.o) and rebuilds.
+    pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha2)
+    assert len(uv_calls) == 4 and not stale.exists()
+
+
+def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
+    monkeypatch.setenv("QUIXOTE_BENCH_GITHUB_APP_PRIVATE_KEY_FILE", "/secret/key.pem")
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/outer/venv")
+    monkeypatch.setenv("PYTHONPATH", "/outer/src")
+    monkeypatch.setenv("VIRTUAL_ENV", "/outer/venv")
+    monkeypatch.setenv("CCACHE_DIR", "/tmp/ccache")
+    script_bin = str((Path(sys.prefix) / "bin").resolve())
+    monkeypatch.setenv("PATH", f"{script_bin}{os.pathsep}/usr/bin")
+
+    env = pr_smoke._sandboxed_env()
+    for forbidden in ("GITHUB_TOKEN", "QUIXOTE_BENCH_GITHUB_APP_PRIVATE_KEY_FILE", "UV_PROJECT_ENVIRONMENT", "PYTHONPATH", "VIRTUAL_ENV"):
+        assert forbidden not in env
+    assert env["CCACHE_DIR"] == "/tmp/ccache"
+    assert script_bin not in env["PATH"].split(os.pathsep)
+    assert "/usr/bin" in env["PATH"].split(os.pathsep)
+
+
+def test_git_env_with_token_bypasses_host_credential_helper(tmp_path: Path) -> None:
+    """Real `git credential fill` behavior test: hostile global helper must never run."""
+    marker = tmp_path / "host-helper-ran"
+    host_helper = tmp_path / "host-helper.sh"
+    host_helper.write_text(f"#!/bin/sh\ntouch {marker}\nexit 0\n", encoding="utf-8")
+    os.chmod(host_helper, 0o700)
+
+    global_cfg = tmp_path / "gitconfig"
+    global_cfg.write_text(f"[credential]\n\thelper = !{host_helper}\n", encoding="utf-8")
+
+    # Sanity check: without our env, git WOULD invoke the hostile helper.
+    env = pr_smoke._git_env_with_token("ghs_scoped_token", tmp_path)
+    # Even if GIT_CONFIG_GLOBAL were pointed back at global_cfg, GIT_CONFIG_COUNT clears credential.helper.
+    test_env = {**env, "GIT_CONFIG_GLOBAL": str(global_cfg)}
+    proc = subprocess.run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\npath=acme/quixote.git\n\n",
+        env=test_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert not marker.exists(), "host credential.helper should have been cleared"
+    assert "username=x-access-token" in proc.stdout
+    assert "password=ghs_scoped_token" in proc.stdout
+
+
+def test_render_comment_redacts_paths_mentions_and_backticks(tmp_path: Path) -> None:
+    work_dir = tmp_path / "secret-work"
+    work_dir.mkdir()
+    res = pr_smoke._failed_result(
+        base_sha="9f8e7d6c" * 5,
+        head_sha="a1b2c3d4" * 5,
+        scale="100",
+        host="linux-x86_64",
+        threads=16,
+        rounds=2,
+        pinned=True,
+        side="head",
+        phase="build",
+        detail=f"error in {work_dir}/src/foo.cc\n```cpp\nping @alice here\n```",
+    )
+    md = pr_smoke.render_comment(res, redact_paths=[work_dir])
+    assert md.startswith(pr_smoke.COMMENT_MARKER)
+    assert str(work_dir) not in md
+    assert "<path>/src/foo.cc" in md
+    assert "~~~~text" in md
+    assert "@alice" not in md and "@\u200balice" in md
+
+
+def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comment(tmp_path: Path) -> None:
+    clock = [1000.0]
+    open_prs = [
+        _make_pr(1, "sha_broken_fetch"),
+        _make_pr(2, "sha_base_fail"),
+        _make_pr(3, "sha_noisy"),
+        _make_pr(4, "sha_good"),
+    ]
+    posted: list[tuple[int, str, int | None]] = []
+    fail_comment_on_4 = [False]
+    work_dir = tmp_path / "work"
+    state_path = tmp_path / "state.json"
+
+    class StubClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["benchmarks/tpch/queries.py"] if number == 4 else ["src/a.cc"]
+
+        def upsert_sticky_comment(
+            self, repo: str, number: int, body: str, *, comment_id: int | None = None, marker: str = pr_smoke.COMMENT_MARKER
+        ) -> int:
+            # Verify result JSON was already written before posting.
+            sha = next(p.head_sha for p in open_prs if p.number == number)
+            assert (work_dir / "runs" / f"pr-{number}-{sha[:8]}.json").exists()
+            if number == 4 and fail_comment_on_4[0]:
+                raise pr_smoke.GitHubAPIError(500, "boom")
+            posted.append((number, body, comment_id))
+            return comment_id or (700 + number)
+
+    def fake_fetch(repo_dir: Path, *, pr_number: int, **kwargs: Any) -> str:
+        if pr_number == 1:
+            raise RuntimeError("unrelated histories")
+        return "base_sha_1"
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        if head_sha == "sha_base_fail":
+            return pr_smoke._failed_result(
+                base_sha=base_sha, head_sha=head_sha, scale="100", host="linux-x86_64",
+                threads=16, rounds=2, pinned=True, side="base", phase="build", detail="base broke",
+            )
+        if head_sha == "sha_noisy":
+            return pr_smoke.SmokeResult(
+                status="inconclusive", base_sha=base_sha, head_sha=head_sha, scale="100",
+                host="linux-x86_64", threads=16, rounds=1, pinned=True, max_other_cpus=0.95,
+            )
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=2, pinned=True, max_other_cpus=0.02,
+            base_total_ms=40000.0, head_total_ms=40100.0, total_delta_ms=100.0, total_delta_pct=0.25,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    # Tick 1 (t=1000): register PRs as settling.
+    pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=10,
+        max_inconclusive_attempts=2, now_fn=lambda: clock[0],
+        compare_fn=fake_compare, fetch_fn=fake_fetch, ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+
+    # Tick 2 (t=1310): PR #1 errors, PR #2 base-fails (no comment!), PR #3 defers noisy (1/2, no comment!), PR #4 succeeds!
+    clock[0] = 1310.0
+    out2 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=10,
+        max_inconclusive_attempts=2, now_fn=lambda: clock[0],
+        compare_fn=fake_compare, fetch_fn=fake_fetch, ensure_clone_fn=lambda *a, **kw: None,
+    )
+    actions = {o["pr"]: o["action"] for o in out2}
+    assert actions == {1: "error", 2: "infra_failure", 3: "deferred_noisy", 4: "commented"}
+    assert [p[0] for p in posted] == [4]
+    assert "modifies `benchmarks/tpch/`" in posted[0][1]
+
+    # Base failure did NOT mark PR #2 benchmarked.
+    st = pr_smoke.PollerState.load(state_path)
+    assert st.prs["2"].last_benchmarked_sha is None and st.prs["2"].infra_failures == 1
+
+    # Tick 3 (t=3200): cooldown expired; PR #3 hits inconclusive cap (2/2), posts inconclusive once, and marks SHA done.
+    clock[0] = 3200.0
+    out3 = pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=10,
+        max_inconclusive_attempts=2, now_fn=lambda: clock[0],
+        compare_fn=fake_compare, fetch_fn=fake_fetch, ensure_clone_fn=lambda *a, **kw: None,
+    )
+    assert {o["pr"]: o["action"] for o in out3}[3] == "commented"
+    st3 = pr_smoke.PollerState.load(state_path)
+    assert st3.prs["3"].last_benchmarked_sha == "sha_noisy"
+
+    # Tick 4 (8 days later, PR #4 closed): closed PR #4 is pruned from state.
+    open_prs[:] = [p for p in open_prs if p.number != 4]
+    clock[0] = 3200.0 + 8 * 86400
+    pr_smoke.poll_once(
+        StubClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=0,
+        now_fn=lambda: clock[0],
+    )
+    st4 = pr_smoke.PollerState.load(state_path)
+    assert "4" not in st4.prs
+
+
+def test_fetch_pr_commits_verifies_exact_head_sha(tmp_path: Path) -> None:
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, env=git_env, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(remote))
+
+    src = tmp_path / "src"
+    git(tmp_path, "clone", str(remote), str(src))
+    (src / "a.txt").write_text("base\n", encoding="utf-8")
+    git(src, "add", "a.txt")
+    git(src, "commit", "-m", "base")
+    base_sha = git(src, "rev-parse", "HEAD")
+    git(src, "push", "origin", "HEAD:refs/heads/main")
+
+    git(src, "checkout", "-b", "feat")
+    (src / "a.txt").write_text("pr\n", encoding="utf-8")
+    git(src, "commit", "-am", "pr change")
+    pr_sha = git(src, "rev-parse", "HEAD")
+    git(src, "push", "origin", "HEAD:refs/pull/7/head")
+
+    git(src, "checkout", "main")
+    (src / "b.txt").write_text("other\n", encoding="utf-8")
+    git(src, "add", "b.txt")
+    git(src, "commit", "-m", "advance main")
+    git(src, "push", "origin", "HEAD:refs/heads/main")
+
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "--no-checkout", str(remote), str(clone))
+
+    got_base = pr_smoke.fetch_pr_commits(
+        clone, base_ref="main", pr_number=7, expected_head_sha=pr_sha, token=None
+    )
+    assert got_base == base_sha
+
+    with pytest.raises(pr_smoke.HeadMovedError):
+        pr_smoke.fetch_pr_commits(
+            clone, base_ref="main", pr_number=7, expected_head_sha="0" * 40, token=None
+        )
