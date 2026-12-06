@@ -152,15 +152,28 @@ std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& co
 
 namespace {
 
+// File formats with SQL support in an optional component.
+bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }
+
+detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format, Position pos) {
+  auto hooks = detail::CatalogAccess::Get(st.session)->GetFormatHooks(format);
+  if (!hooks.scan) {
+    const auto label = detail::FileFormatLabel(format);
+    Fail(pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
+  }
+  return hooks;
+}
+
 // Thrown only during InferParameterTypes when a table function path parameter has no bound
 // value yet, after recording its expected Utf8 type.
 struct UnboundTableParam {};
 
-std::vector<std::string> ExtractParquetPaths(PlannerState& st, const TableRefAst& ref) {
+std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& ref, std::string_view format) {
+  const std::string fn = "read_" + std::string(format);
   std::vector<std::string> raw;
-  if (ref.func_args.size() != 1) Fail(ref.pos, "read_parquet requires 1 path or list of paths argument");
+  if (ref.func_args.size() != 1) Fail(ref.pos, fn + " requires 1 path or list of paths argument");
   bool unbound = false;
-  auto extract_one = [&](const ExprAst& elem, const char* err_msg) {
+  auto extract_one = [&](const ExprAst& elem, const std::string& err_msg) {
     if (elem.kind == ExprKind::String) {
       raw.push_back(elem.text);
       return;
@@ -175,7 +188,7 @@ std::vector<std::string> ExtractParquetPaths(PlannerState& st, const TableRefAst
             unbound = true;
             return;
           }
-          if (!p.type.is_text()) Fail(elem.pos, "read_parquet path parameter must be a string", ErrorCode::Type);
+          if (!p.type.is_text()) Fail(elem.pos, fn + " path parameter must be a string", ErrorCode::Type);
           raw.push_back(p.text_val);
           return;
         }
@@ -186,8 +199,8 @@ std::vector<std::string> ExtractParquetPaths(PlannerState& st, const TableRefAst
         Fail(elem.pos, "unbound SQL parameter $" + std::to_string(elem.param_index));
       }
       const auto& p = st.params[idx];
-      if (p.is_null) Fail(elem.pos, "read_parquet path parameter cannot be NULL");
-      if (!p.type.is_text()) Fail(elem.pos, "read_parquet path parameter must be a string", ErrorCode::Type);
+      if (p.is_null) Fail(elem.pos, fn + " path parameter cannot be NULL");
+      if (!p.type.is_text()) Fail(elem.pos, fn + " path parameter must be a string", ErrorCode::Type);
       raw.push_back(p.text_val);
       return;
     }
@@ -197,18 +210,18 @@ std::vector<std::string> ExtractParquetPaths(PlannerState& st, const TableRefAst
   const auto& arg = ref.func_args[0];
   if (arg.kind == ExprKind::Call && arg.text == "__list_literal") {
     for (const auto& elem : arg.args) {
-      extract_one(elem, "read_parquet path list entries must be string literals or parameters");
+      extract_one(elem, fn + " path list entries must be string literals or parameters");
     }
   } else {
-    extract_one(arg, "read_parquet requires a string literal, parameter, or list of them");
+    extract_one(arg, fn + " requires a string literal, parameter, or list of them");
   }
   if (unbound) throw UnboundTableParam{};
   std::vector<std::string> expanded;
   for (const auto& p : raw) {
-    auto ex = detail::CatalogAccess::ExpandParquetPath(p);
+    auto ex = detail::CatalogAccess::ExpandFilePath(p, format);
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
-  if (expanded.empty()) Fail(ref.pos, "read_parquet matched no files");
+  if (expanded.empty()) Fail(ref.pos, fn + " matched no files");
   return expanded;
 }
 
@@ -317,11 +330,8 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     Query q = RenameToFresh(st, r->query, std::move(qualifier), cols, col_aliases);
     return {std::move(q), std::move(cols)};
   }
-  if (const auto* p = std::get_if<detail::ParquetCatalogEntry>(&obj.payload)) {
-    auto hooks = detail::CatalogAccess::Get(st.session)->GetParquetHooks();
-    if (!hooks.scan) {
-      Fail(pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
-    }
+  if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
+    const auto hooks = FormatHooks(st, p->format, pos);
     Query q = hooks.scan(st.session, p->paths);
     std::vector<ColumnRef> cols;
     q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
@@ -957,16 +967,14 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
     }
     case TableRefKind::TableFunc: {
       const auto fn = detail::FoldAscii(ref.name);
-      if (fn != "read_parquet") Fail(ref.pos, "unknown table function: " + ref.name, ErrorCode::NotImplemented);
-      auto hooks = detail::CatalogAccess::Get(st.session)->GetParquetHooks();
-      if (!hooks.scan) {
-        Fail(ref.pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
-      }
-      auto paths = ExtractParquetPaths(st, ref);
+      const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
+      if (!KnownFileFormat(format)) Fail(ref.pos, "unknown table function: " + ref.name, ErrorCode::NotImplemented);
+      const auto hooks = FormatHooks(st, format, ref.pos);
+      auto paths = ExtractFilePaths(st, ref, format);
       Query q = hooks.scan(st.session, paths);
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
-      q = RenameToFresh(st, q, ref.alias.empty() ? "read_parquet" : ref.alias, cols, aliases);
+      q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases);
       return {std::move(q), std::move(cols)};
     }
     case TableRefKind::Join: {
@@ -2404,12 +2412,14 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   }
 
   if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
-    if (detail::FoldAscii(cp->format) != "parquet") {
-      Fail(cp->pos, "COPY only supports FORMAT PARQUET", ErrorCode::NotImplemented);
+    const auto format = detail::FoldAscii(cp->format);
+    if (!KnownFileFormat(format)) {
+      Fail(cp->pos, "COPY only supports FORMAT PARQUET or FORMAT VORTEX", ErrorCode::NotImplemented);
     }
-    auto hooks = cat->GetParquetHooks();
+    auto hooks = cat->GetFormatHooks(format);
     if (!hooks.write) {
-      Fail(cp->pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
+      const auto label = detail::FileFormatLabel(format);
+      Fail(cp->pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
     }
     PlannerState st{session, tables, params};
     Query planned = PlanQuery(st, *cp->query).query;
@@ -2506,11 +2516,13 @@ void CollectUnboundExprConstraints(PlannerState& st, const ExprAst& ast,
 
 void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
   switch (ref.kind) {
-    case TableRefKind::TableFunc:
-      if (detail::FoldAscii(ref.name) == "read_parquet") {
+    case TableRefKind::TableFunc: {
+      const auto fn = detail::FoldAscii(ref.name);
+      if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
       }
       break;
+    }
     case TableRefKind::Subquery:
       if (ref.subquery) CollectUnboundQueryConstraints(st, *ref.subquery);
       break;

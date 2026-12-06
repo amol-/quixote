@@ -1662,14 +1662,14 @@ void RegisterExpandedParquet(Session& session, std::string name, std::vector<std
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
   auto schema = ScanExpandedParquet(session, expanded, std::nullopt).schema();
-  detail::CatalogAccess::RegisterParquetEntry(session, std::move(name), std::move(expanded), std::move(schema), false);
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), std::move(schema), false);
 }
 
 }  // namespace
 
 Query ScanParquet(const Session& session, const std::string& path,
     std::optional<std::vector<std::string>> columns) {
-  return ScanExpandedParquet(session, detail::CatalogAccess::ExpandParquetPath(path), std::move(columns));
+  return ScanExpandedParquet(session, detail::CatalogAccess::ExpandFilePath(path, "parquet"), std::move(columns));
 }
 Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
     std::optional<std::vector<std::string>> columns) {
@@ -1677,14 +1677,14 @@ Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
   std::vector<std::string> expanded;
   expanded.reserve(paths.size());
   for (const auto& p : paths) {
-    auto ex = detail::CatalogAccess::ExpandParquetPath(p);
+    auto ex = detail::CatalogAccess::ExpandFilePath(p, "parquet");
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
   return ScanExpandedParquet(session, expanded, std::move(columns));
 }
 
 void EnableParquetSql(Session& session) {
-  detail::ParquetSqlHooks hooks;
+  detail::FileFormatSqlHooks hooks;
   // Catalog entries and read_parquet(...) pass already-expanded file paths; do not
   // re-run glob expansion on them or a deleted literal like file[1].parquet could match file1.parquet.
   hooks.scan = [](const Session& s, const std::vector<std::string>& paths) {
@@ -1705,11 +1705,11 @@ void EnableParquetSql(Session& session) {
     else throw EngineError(ErrorCode::Invalid, "unknown Parquet compression: " + std::string(compression));
     WriteParquet(query, path, wo, options);
   };
-  detail::CatalogAccess::SetParquetHooks(session, std::move(hooks));
+  detail::CatalogAccess::SetFormatHooks(session, "parquet", std::move(hooks));
 }
 
 void RegisterParquet(Session& session, std::string name, const std::string& path) {
-  RegisterExpandedParquet(session, std::move(name), detail::CatalogAccess::ExpandParquetPath(path));
+  RegisterExpandedParquet(session, std::move(name), detail::CatalogAccess::ExpandFilePath(path, "parquet"));
 }
 
 void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths) {
@@ -1717,7 +1717,7 @@ void RegisterParquet(Session& session, std::string name, const std::vector<std::
   std::vector<std::string> expanded;
   expanded.reserve(paths.size());
   for (const auto& p : paths) {
-    auto ex = detail::CatalogAccess::ExpandParquetPath(p);
+    auto ex = detail::CatalogAccess::ExpandFilePath(p, "parquet");
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
   RegisterExpandedParquet(session, std::move(name), std::move(expanded));
