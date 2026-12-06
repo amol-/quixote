@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <array>
+#include <span>
 #include "sql/planner_internal.h"
 #include "expression.h"
 #include "query.h"
@@ -571,15 +572,224 @@ Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
   return plan.schema.fields.front().type;
 }
 
+namespace {
+// Pure scalar expressions built only from constants, which the planner can
+// evaluate once during binding so scans and SIMD range filters see literals.
+bool IsFoldableScalar(const detail::ExprNode& n) {
+  using Op = detail::Op;
+  switch (n.op) {
+    case Op::Literal:
+    case Op::TypedNull:
+      return true;
+    case Op::Add:
+    case Op::Subtract:
+    case Op::Multiply:
+    case Op::Divide:
+    case Op::Modulo:
+    case Op::Negate:
+    case Op::Cast:
+    case Op::Equal:
+    case Op::NotEqual:
+    case Op::Less:
+    case Op::LessEqual:
+    case Op::And:
+    case Op::Or:
+    case Op::Not:
+    case Op::IsNull:
+    case Op::IsNotNull:
+    case Op::IsDistinctFrom:
+    case Op::IfElse:
+    case Op::NullIf:
+    case Op::Between:
+    case Op::InExprs:
+    case Op::SimpleCase:
+    case Op::Coalesce:
+    case Op::IsIn:
+    case Op::Year:
+    case Op::Month:
+    case Op::Day:
+    case Op::Hour:
+    case Op::Minute:
+    case Op::Second:
+    case Op::DateAddDays:
+    case Op::DateDiffDays:
+    case Op::DateTrunc:
+    case Op::StartsWith:
+    case Op::EndsWith:
+    case Op::Contains:
+    case Op::Like:
+    case Op::Substr:
+    case Op::Length:
+    case Op::ByteLength:
+    case Op::Lower:
+    case Op::Upper:
+    case Op::Trim:
+    case Op::LTrim:
+    case Op::RTrim:
+    case Op::Replace:
+    case Op::RegexpLike:
+    case Op::RegexpExtract:
+    case Op::RegexpReplace:
+    case Op::SplitPart:
+    case Op::Concat:
+    case Op::ConcatWs:
+    case Op::Abs:
+    case Op::Floor:
+    case Op::Ceil:
+    case Op::Round:
+    case Op::ParseFloat32:
+    case Op::FormatFloat32:
+    case Op::ParseInteger:
+    case Op::FormatInteger:
+      break;
+    default:
+      return false;
+  }
+  if (n.left && !IsFoldableScalar(*n.left)) return false;
+  if (n.right && !IsFoldableScalar(*n.right)) return false;
+  if (n.otherwise && !IsFoldableScalar(*n.otherwise)) return false;
+  for (const auto& f : n.fields) {
+    if (!IsFoldableScalar(detail::ExprAccess::Get(f.second))) return false;
+  }
+  return true;
+}
+
+BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
+  if ((st.inferred_params && st.params.empty() && val.has_param) || val.is_untyped_null || val.type.is_nested()) {
+    return val;
+  }
+  const auto& node = detail::ExprAccess::Get(val.expr);
+  if (node.op == detail::Op::Literal || node.op == detail::Op::TypedNull || !IsFoldableScalar(node)) return val;
+  if (auto folded = TryFoldConstant(st.session, val.expr, val.type)) val.expr = std::move(*folded);
+  return val;
+}
+
+bool IsSqlIntegerLiteral(const ExprAst* ast) {
+  if (!ast) return false;
+  if (ast->kind == ExprKind::Number && !ast->flag) return true;
+  return ast->kind == ExprKind::Unary && ast->text == "-" && ast->args.size() == 1 &&
+         ast->args[0].kind == ExprKind::Number && !ast->args[0].flag;
+}
+
+// Decimal precision for an integer operand meeting a Decimal128 operand.
+// Bare SQL integer literals (e.g. `1` or `-1` in `1 - l_discount`) use their
+// significant digit count so narrow decimal arithmetic stays within 18 digits;
+// explicit casts, columns, and parameters keep their full integer width.
+std::optional<Type> IntegerOperandAsDecimal(const BoundVal& v) {
+  if (IsSqlIntegerLiteral(v.literal_ast) && v.type.integer_bits()) {
+    const auto& node = detail::ExprAccess::Get(v.expr);
+    if (node.op == detail::Op::Literal) {
+      uint64_t mag = v.type.is_unsigned_integer()
+                         ? static_cast<uint64_t>(node.value)
+                         : (node.value < 0 ? (~static_cast<uint64_t>(node.value) + 1)
+                                           : static_cast<uint64_t>(node.value));
+      int digits = 1;
+      while (mag >= 10) {
+        mag /= 10;
+        ++digits;
+      }
+      return Type::Decimal128(digits, 0);
+    }
+  }
+  return IntegerAsDecimal(v.type);
+}
+// Order-independent common type across CASE arms or COALESCE arguments.
+// When any operand is Decimal128, bare SQL integer literals keep their significant
+// digit count so expressions like CASE ... ELSE 0 or COALESCE(d, 0) stay narrow.
+std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals) {
+  bool any_decimal = false;
+  for (const auto& [v, _] : vals) {
+    if (!v->is_untyped_null && v->type.id() == TypeId::Decimal128) {
+      any_decimal = true;
+      break;
+    }
+  }
+  std::optional<Type> result;
+  for (const auto& [v, pos] : vals) {
+    if (v->is_untyped_null) continue;
+    Type t = v->type;
+    if (any_decimal && IsSqlIntegerLiteral(v->literal_ast)) {
+      if (auto dt = IntegerOperandAsDecimal(*v)) t = *dt;
+    }
+    result = result ? CommonSqlType(*result, t, pos) : t;
+  }
+  return result;
+}
+// True when an untyped-null expression contains no conditions or operands that
+// could throw if discarded (e.g. bare NULL or COALESCE(NULL, NULL)).
+bool IsPureUntypedNullNode(const detail::ExprNode& node) {
+  switch (node.op) {
+    case detail::Op::TypedNull:
+      return true;
+    case detail::Op::Coalesce:
+    case detail::Op::NullIf:
+      return node.left && node.right && IsPureUntypedNullNode(*node.left) && IsPureUntypedNullNode(*node.right);
+    default:
+      return false;
+  }
+}
+
+// Retypes untyped-null result leaves inside compound conditionals while preserving
+// any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
+Expr RewriteUntypedNullExpr(Expr expr, Type target) {
+  const auto& node = detail::ExprAccess::Get(expr);
+  switch (node.op) {
+    case detail::Op::TypedNull:
+      return LitNull(target);
+    case detail::Op::Coalesce:
+      if (node.left && node.right) {
+        return Coalesce({RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.left), target),
+                         RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target)});
+      }
+      return LitNull(target);
+    case detail::Op::IfElse:
+      if (node.left && node.right && node.otherwise) {
+        return IfElse(detail::ExprAccess::Make(*node.left),
+                      RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target),
+                      RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.otherwise), target));
+      }
+      return LitNull(target);
+    case detail::Op::SimpleCase:
+      if (node.left && node.otherwise) {
+        std::vector<Expr> wt;
+        wt.reserve(node.fields.size());
+        for (size_t i = 0; i + 1 < node.fields.size(); i += 2) {
+          wt.push_back(node.fields[i].second);
+          wt.push_back(RewriteUntypedNullExpr(node.fields[i + 1].second, target));
+        }
+        return detail::ExprAccess::SimpleCase(
+            detail::ExprAccess::Make(*node.left), std::move(wt),
+            RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.otherwise), target));
+      }
+      return LitNull(target);
+    case detail::Op::NullIf:
+      if (node.left && node.right) {
+        return NullIf(RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.left), target),
+                      RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target));
+      }
+      return LitNull(target);
+    default:
+      return LitNull(target);
+  }
+}
+}  // namespace
+
+bool IsPureUntypedNullExpr(const Expr& expr) {
+  return IsPureUntypedNullNode(detail::ExprAccess::Get(expr));
+}
+
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   RecordParamType(st, val, target);
   if (val.is_untyped_null) {
-    return {LitNull(target), target, false, val.literal_ast};
+    return FoldConstantVal(
+        st, {RewriteUntypedNullExpr(std::move(val.expr), target), target, false, val.literal_ast, {}, val.has_param});
   }
   if (val.type == target) return val;
   // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
   // so later casts must start from the converted expression.
-  return {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr};
+  return FoldConstantVal(
+      st, {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr, {},
+           val.has_param});
 }
 
 bool HasUntypedParam(const BoundVal& val) {
@@ -589,7 +799,8 @@ bool HasUntypedParam(const BoundVal& val) {
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback) {
   RecordParamDefault(st, val, fallback);
   const Type t = (st.inferred_params && st.params.empty() && HasUntypedParam(val)) ? st.placeholder_type : fallback;
-  return {LitNull(t), t, false, val.literal_ast};
+  return FoldConstantVal(
+      st, {RewriteUntypedNullExpr(std::move(val.expr), t), t, false, val.literal_ast, {}, val.has_param});
 }
 
 void AppendUniqueParam(std::vector<size_t>& out, size_t idx) {
@@ -615,8 +826,8 @@ bool QuotedStringCoercesTo(const Type& t) {
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (a.is_untyped_null && b.is_untyped_null) {
     const Type t = (HasUntypedParam(a) || HasUntypedParam(b)) ? PlaceholderType(st) : Type::Int32;
-    return {{LitNull(t), t, false, a.literal_ast},
-            {LitNull(t), t, false, b.literal_ast}};
+    return {{RewriteUntypedNullExpr(std::move(a.expr), t), t, false, a.literal_ast, {}, a.has_param},
+            {RewriteUntypedNullExpr(std::move(b.expr), t), t, false, b.literal_ast, {}, b.has_param}};
   }
   if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
   if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
@@ -627,6 +838,13 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
   }
   if (b.literal_ast && b.literal_ast->kind == ExprKind::String && QuotedStringCoercesTo(a.type)) {
     return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
+  }
+  // SQL integer literals meeting Decimal128 keep their own digit count (so COALESCE(d, 0)
+  // and CASE ... ELSE 0 stay narrow instead of widening to 19 integer digits).
+  if (a.type.id() == TypeId::Decimal128 && IsSqlIntegerLiteral(b.literal_ast)) {
+    if (auto dt = IntegerOperandAsDecimal(b)) b = CoerceTo(st, std::move(b), *dt, pos);
+  } else if (b.type.id() == TypeId::Decimal128 && IsSqlIntegerLiteral(a.literal_ast)) {
+    if (auto dt = IntegerOperandAsDecimal(a)) a = CoerceTo(st, std::move(a), *dt, pos);
   }
   const Type common = CommonSqlType(a.type, b.type, pos);
   return {CoerceTo(st, std::move(a), common, pos), CoerceTo(st, std::move(b), common, pos)};
@@ -639,9 +857,9 @@ std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, Boun
   if (!a.is_untyped_null && !b.is_untyped_null &&
       (a.type.id() == TypeId::Decimal128 || b.type.id() == TypeId::Decimal128)) {
     if (a.type.id() != TypeId::Decimal128) {
-      if (auto dt = IntegerAsDecimal(a.type)) a = CoerceTo(st, std::move(a), *dt, pos);
+      if (auto dt = IntegerOperandAsDecimal(a)) a = CoerceTo(st, std::move(a), *dt, pos);
     } else if (b.type.id() != TypeId::Decimal128) {
-      if (auto dt = IntegerAsDecimal(b.type)) b = CoerceTo(st, std::move(b), *dt, pos);
+      if (auto dt = IntegerOperandAsDecimal(b)) b = CoerceTo(st, std::move(b), *dt, pos);
     }
     if (a.type.id() == TypeId::Decimal128 && b.type.id() == TypeId::Decimal128) return {std::move(a), std::move(b)};
   }
@@ -656,9 +874,13 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   const std::string sig = AstSignature(ast);
   for (const auto& existing : group_env.aggs) {
     if (existing.key_sig == sig) {
-      if (existing.untyped_null && st.inferred_params && st.params.empty() && expected_type) {
-        RecordParamTypeIndices(st, existing.untyped_params, *expected_type);
-        return {LitNull(*expected_type), *expected_type, false, nullptr};
+      if (existing.untyped_null && st.inferred_params && st.params.empty()) {
+        ++st.param_refs_seen;
+        if (expected_type) {
+          RecordParamTypeIndices(st, existing.untyped_params, *expected_type);
+          return {LitNull(*expected_type), *expected_type, false, nullptr, {}, true};
+        }
+        return {Col(existing.physical), existing.result_type, true, nullptr, existing.untyped_params, true};
       }
       return {Col(existing.physical), existing.result_type, existing.untyped_null, nullptr, existing.untyped_params};
     }
@@ -824,7 +1046,7 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
         const Type t = detail::ExprAccess::Get(lit).type;
         return {std::move(lit), t, false, nullptr};
       }
-      if (auto dt = IntegerAsDecimal(v.type)) return CoerceTo(st, std::move(v), *dt, pos);
+      if (auto dt = IntegerOperandAsDecimal(v)) return CoerceTo(st, std::move(v), *dt, pos);
       Fail(pos, "comparison mixes decimals with " + v.type.ToString(), ErrorCode::Type);
     };
     probe = as_decimal(std::move(probe));
@@ -953,31 +1175,50 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
 
 BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type) {
   if (c.untyped_null && st.inferred_params && st.params.empty()) {
+    ++st.param_refs_seen;
     if (expected_type) {
       RecordParamTypeIndices(st, c.untyped_params, *expected_type);
-      return {LitNull(*expected_type), *expected_type, false, nullptr};
+      return {LitNull(*expected_type), *expected_type, false, nullptr, {}, true};
     }
-    return {Col(c.physical), c.type, true, nullptr, c.untyped_params};
+    return {Col(c.physical), c.type, true, nullptr, c.untyped_params, true};
   }
   return {Col(c.physical), c.type, false, nullptr};
 }
 
 BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
   if (gk.untyped_null && st.inferred_params && st.params.empty()) {
+    ++st.param_refs_seen;
     if (expected_type) {
       RecordParamTypeIndices(st, gk.untyped_params, *expected_type);
-      return {LitNull(*expected_type), *expected_type, false, nullptr};
+      return {LitNull(*expected_type), *expected_type, false, nullptr, {}, true};
     }
-    return {Col(gk.physical), gk.type, true, nullptr, gk.untyped_params};
+    return {Col(gk.physical), gk.type, true, nullptr, gk.untyped_params, true};
   }
   return {Col(gk.physical), gk.type, false, nullptr};
 }
+
+BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                      GroupEnv* group_env, std::vector<WindowBinding>* windows,
+                      std::optional<Type> expected_type);
 
 }  // namespace
 
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                   GroupEnv* group_env, std::vector<WindowBinding>* windows,
                   std::optional<Type> expected_type) {
+  const uint64_t refs_before = st.param_refs_seen;
+  auto val = BindExprNode(st, ast, cols, group_env, windows, expected_type);
+  if (st.inferred_params && st.params.empty() && st.param_refs_seen != refs_before) {
+    val.has_param = true;
+  }
+  return FoldConstantVal(st, std::move(val));
+}
+
+namespace {
+
+BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                      GroupEnv* group_env, std::vector<WindowBinding>* windows,
+                      std::optional<Type> expected_type) {
   // Check GROUP BY key match first when in post-aggregate scope.
   if (group_env && group_env->active && ast.physical.empty()) {
     for (const auto& gk : group_env->keys) {
@@ -1083,12 +1324,13 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
     case ExprKind::Param: {
       const size_t idx = static_cast<size_t>(ast.param_index - 1);
       if (st.inferred_params && st.params.empty()) {
+        ++st.param_refs_seen;
         if (expected_type) {
           RecordParamType(st, &ast, *expected_type);
-          return {LitNull(*expected_type), *expected_type, false, &ast};
+          return {LitNull(*expected_type), *expected_type, false, &ast, {}, true};
         }
         const Type t = PlaceholderType(st);
-        return {LitNull(t), t, true, &ast};
+        return {LitNull(t), t, true, &ast, {}, true};
       }
       if (idx >= st.params.size()) {
         Fail(ast.pos, "unbound SQL parameter $" + std::to_string(ast.param_index));
@@ -1106,7 +1348,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       if (ast.text == "-") {
         // Handle -9223372036854775808 (INT64_MIN) and negative decimal literals directly.
         if (ast.args[0].kind == ExprKind::Number && !ast.args[0].flag) {
-          return {Lit(ParseSqlInt64("-" + ast.args[0].text, ast.pos)), Type::Int64, false, nullptr};
+          return {Lit(ParseSqlInt64("-" + ast.args[0].text, ast.pos)), Type::Int64, false, &ast};
         }
         if (ast.args[0].kind == ExprKind::Number && ast.args[0].flag && ast.args[0].flag2) {
           auto expr = LitDecimal("-" + ast.args[0].text);
@@ -1115,8 +1357,11 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         }
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
         if (v.is_untyped_null) {
-          const Type t = expected_type.value_or(Type::Int64);
-          return {LitNull(t), t, false, nullptr};
+          if (IsPureUntypedNullExpr(v.expr)) {
+            const Type t = expected_type.value_or(Type::Int64);
+            return {LitNull(t), t, false, nullptr};
+          }
+          v = CoerceTo(st, std::move(v), Type::Int64, ast.pos);
         }
         if (v.type.is_unsigned_integer()) {
           v = CoerceTo(st, std::move(v), Type::Int64, ast.pos);
@@ -1181,8 +1426,12 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       // and keep exact decimal precision/scale rules from Quixote's Bind().
       if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
         if (l.is_untyped_null && r.is_untyped_null) {
-          const Type t = expected_type.value_or(Type::Int64);
-          return {LitNull(t), t, false, nullptr};
+          if (IsPureUntypedNullExpr(l.expr) && IsPureUntypedNullExpr(r.expr)) {
+            const Type t = expected_type.value_or(Type::Int64);
+            return {LitNull(t), t, false, nullptr};
+          }
+          l = CoerceTo(st, std::move(l), Type::Int64, ast.pos);
+          r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         }
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
@@ -1203,9 +1452,9 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         // Integer operands of decimal arithmetic become Decimal128(p, 0), so decimal(15,2) * int keeps scale 2.
         if (op == "+" || op == "-" || op == "*") {
           if (l.type.id() == TypeId::Decimal128 && r.type.id() != TypeId::Decimal128) {
-            if (auto dt = IntegerAsDecimal(r.type)) r = CoerceTo(st, std::move(r), *dt, ast.pos);
+            if (auto dt = IntegerOperandAsDecimal(r)) r = CoerceTo(st, std::move(r), *dt, ast.pos);
           } else if (r.type.id() == TypeId::Decimal128 && l.type.id() != TypeId::Decimal128) {
-            if (auto dt = IntegerAsDecimal(l.type)) l = CoerceTo(st, std::move(l), *dt, ast.pos);
+            if (auto dt = IntegerOperandAsDecimal(l)) l = CoerceTo(st, std::move(l), *dt, ast.pos);
           }
         }
         if (l.type.id() == TypeId::Decimal128 && r.type.id() == TypeId::Decimal128 && (op == "+" || op == "-" || op == "*")) {
@@ -1407,25 +1656,20 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
           const auto& w_ast = ast.args[idx++];
           const auto& t_ast = ast.args[idx++];
           when_vals.push_back(BindExpr(st, w_ast, cols, group_env, windows, when_hint));
-          then_vals.push_back(BindExpr(st, t_ast, cols, group_env, windows, expected_type));
+          then_vals.push_back(BindExpr(st, t_ast, cols, group_env, windows));
           then_pos.push_back(t_ast.pos);
         }
-        auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows, expected_type);
+        auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows);
         (void)UnifyComparisonList(st, operand, when_vals, ast.pos);
 
-        std::optional<Type> result_type;
-        for (size_t i = 0; i < then_vals.size(); ++i) {
-          if (!then_vals[i].is_untyped_null) {
-            result_type = result_type ? CommonSqlType(*result_type, then_vals[i].type, then_pos[i]) : then_vals[i].type;
-          }
-        }
-        if (!else_val.is_untyped_null) {
-          result_type = result_type ? CommonSqlType(*result_type, else_val.type, ast.args.back().pos) : else_val.type;
-        }
+        std::vector<std::pair<const BoundVal*, Position>> result_vals;
+        result_vals.reserve(then_vals.size() + 1);
+        for (size_t i = 0; i < then_vals.size(); ++i) result_vals.emplace_back(&then_vals[i], then_pos[i]);
+        result_vals.emplace_back(&else_val, ast.args.back().pos);
+        std::optional<Type> result_type = CommonResultType(result_vals);
         const bool has_type = result_type.has_value() || expected_type.has_value();
         std::vector<size_t> untyped_params;
-        const bool defer_type = !has_type && st.inferred_params && st.params.empty();
-        if (defer_type) {
+        if (!has_type && st.inferred_params && st.params.empty()) {
           for (const auto& tv : then_vals) CollectUntypedParams(tv, untyped_params);
           CollectUntypedParams(else_val, untyped_params);
         }
@@ -1436,16 +1680,18 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         for (size_t i = 0; i < when_vals.size(); ++i) {
           if (!has_type) RecordParamDefault(st, then_vals[i], Type::Int32);
           auto tv = has_type ? CoerceTo(st, std::move(then_vals[i]), target, then_pos[i])
-                             : BoundVal{LitNull(target), target, false, then_vals[i].literal_ast};
+                             : BoundVal{RewriteUntypedNullExpr(std::move(then_vals[i].expr), target), target, false,
+                                        then_vals[i].literal_ast};
           when_then.push_back(std::move(when_vals[i].expr));
           when_then.push_back(std::move(tv.expr));
         }
         if (!has_type) RecordParamDefault(st, else_val, Type::Int32);
         Expr else_expr = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
-                                   : BoundVal{LitNull(target), target, false, else_val.literal_ast})
+                                   : BoundVal{RewriteUntypedNullExpr(std::move(else_val.expr), target), target, false,
+                                              else_val.literal_ast})
                              .expr;
         return {detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr)),
-                target, defer_type, nullptr, std::move(untyped_params)};
+                target, !has_type, nullptr, std::move(untyped_params)};
       }
 
       struct Arm { Expr cond; BoundVal then_val; Position pos; };
@@ -1454,23 +1700,18 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         const auto& w_ast = ast.args[idx++];
         const auto& t_ast = ast.args[idx++];
         auto cv = CoerceTo(st, BindExpr(st, w_ast, cols, group_env, windows, Type::Boolean), Type::Boolean, w_ast.pos);
-        arms.push_back({std::move(cv.expr), BindExpr(st, t_ast, cols, group_env, windows, expected_type), t_ast.pos});
+        arms.push_back({std::move(cv.expr), BindExpr(st, t_ast, cols, group_env, windows), t_ast.pos});
       }
-      auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows, expected_type);
+      auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows);
 
-      std::optional<Type> result_type;
-      for (const auto& a : arms) {
-        if (!a.then_val.is_untyped_null) {
-          result_type = result_type ? CommonSqlType(*result_type, a.then_val.type, a.pos) : a.then_val.type;
-        }
-      }
-      if (!else_val.is_untyped_null) {
-        result_type = result_type ? CommonSqlType(*result_type, else_val.type, ast.args.back().pos) : else_val.type;
-      }
+      std::vector<std::pair<const BoundVal*, Position>> result_vals;
+      result_vals.reserve(arms.size() + 1);
+      for (const auto& a : arms) result_vals.emplace_back(&a.then_val, a.pos);
+      result_vals.emplace_back(&else_val, ast.args.back().pos);
+      std::optional<Type> result_type = CommonResultType(result_vals);
       const bool has_type = result_type.has_value() || expected_type.has_value();
       std::vector<size_t> untyped_params;
-      const bool defer_type = !has_type && st.inferred_params && st.params.empty();
-      if (defer_type) {
+      if (!has_type && st.inferred_params && st.params.empty()) {
         CollectUntypedParams(else_val, untyped_params);
         for (size_t i = arms.size(); i > 0; --i) CollectUntypedParams(arms[i - 1].then_val, untyped_params);
       }
@@ -1478,21 +1719,27 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
           expected_type.value_or(!untyped_params.empty() ? PlaceholderType(st) : Type::Int32));
       if (!has_type) RecordParamDefault(st, else_val, Type::Int32);
       Expr cur = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
-                           : BoundVal{LitNull(target), target, false, else_val.literal_ast})
+                           : BoundVal{RewriteUntypedNullExpr(std::move(else_val.expr), target), target, false,
+                                      else_val.literal_ast})
                      .expr;
       for (size_t i = arms.size(); i > 0; --i) {
         if (!has_type) RecordParamDefault(st, arms[i - 1].then_val, Type::Int32);
         auto tv = has_type ? CoerceTo(st, std::move(arms[i - 1].then_val), target, arms[i - 1].pos)
-                           : BoundVal{LitNull(target), target, false, arms[i - 1].then_val.literal_ast};
+                           : BoundVal{RewriteUntypedNullExpr(std::move(arms[i - 1].then_val.expr), target), target,
+                                      false, arms[i - 1].then_val.literal_ast};
         cur = IfElse(std::move(arms[i - 1].cond), std::move(tv.expr), std::move(cur));
       }
-      return {std::move(cur), target, defer_type, nullptr, std::move(untyped_params)};
+      return {std::move(cur), target, !has_type, nullptr, std::move(untyped_params)};
     }
 
     case ExprKind::Cast: {
       const Type target = ParseSqlType(ast);
       auto inner = BindExpr(st, ast.args[0], cols, group_env, windows, target);
-      return CoerceTo(st, std::move(inner), target, ast.pos);
+      auto out = CoerceTo(st, std::move(inner), target, ast.pos);
+      // An explicit CAST fixes the value's SQL type, even when it matches the literal's
+      // default type (e.g. CAST(1 AS BIGINT) or CAST('1' AS VARCHAR)).
+      out.literal_ast = nullptr;
+      return out;
     }
 
     case ExprKind::Subscript: {
@@ -1532,16 +1779,17 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       if (fn == "coalesce") {
         if (ast.args.empty()) Fail(ast.pos, "COALESCE requires at least 1 argument");
         std::vector<BoundVal> vals;
-        std::optional<Type> unified;
+        vals.reserve(ast.args.size());
         for (const auto& a : ast.args) {
-          auto bv = BindExpr(st, a, cols, group_env, windows, unified ? unified : expected_type);
-          if (!bv.is_untyped_null) unified = unified ? CommonSqlType(*unified, bv.type, a.pos) : bv.type;
-          vals.push_back(std::move(bv));
+          vals.push_back(BindExpr(st, a, cols, group_env, windows));
         }
+        std::vector<std::pair<const BoundVal*, Position>> val_refs;
+        val_refs.reserve(vals.size());
+        for (size_t i = 0; i < vals.size(); ++i) val_refs.emplace_back(&vals[i], ast.args[i].pos);
+        std::optional<Type> unified = CommonResultType(val_refs);
         const bool has_type = unified.has_value() || expected_type.has_value();
         std::vector<size_t> untyped_params;
-        const bool defer_type = !has_type && st.inferred_params && st.params.empty();
-        if (defer_type) {
+        if (!has_type && st.inferred_params && st.params.empty()) {
           for (const auto& bv : vals) CollectUntypedParams(bv, untyped_params);
         }
         const Type target = unified.value_or(
@@ -1551,44 +1799,53 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         for (auto& bv : vals) {
           if (!has_type) RecordParamDefault(st, bv, Type::Int32);
           auto cv = has_type ? CoerceTo(st, std::move(bv), target, ast.pos)
-                             : BoundVal{LitNull(target), target, false, bv.literal_ast};
+                             : BoundVal{RewriteUntypedNullExpr(std::move(bv.expr), target), target, false,
+                                        bv.literal_ast};
           exprs.push_back(std::move(cv.expr));
         }
-        if (exprs.size() == 1) return {std::move(exprs[0]), target, defer_type, nullptr, std::move(untyped_params)};
-        return {Coalesce(std::move(exprs)), target, defer_type, nullptr, std::move(untyped_params)};
+        if (exprs.size() == 1) return {std::move(exprs[0]), target, !has_type, nullptr, std::move(untyped_params)};
+        return {Coalesce(std::move(exprs)), target, !has_type, nullptr, std::move(untyped_params)};
       }
       if (fn == "nullif") {
         if (ast.args.size() != 2) Fail(ast.pos, "NULLIF requires 2 arguments");
-        auto a = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
-        auto b = BindExpr(st, ast.args[1], cols, group_env, windows, a.is_untyped_null ? expected_type : std::optional<Type>(a.type));
-        const bool defer_type = a.is_untyped_null && b.is_untyped_null && !expected_type &&
-            st.inferred_params && st.params.empty();
+        auto a = BindExpr(st, ast.args[0], cols, group_env, windows);
+        auto b = BindExpr(st, ast.args[1], cols, group_env, windows);
+        const bool all_untyped = a.is_untyped_null && b.is_untyped_null;
+        const bool untyped = all_untyped && !expected_type;
         std::vector<size_t> untyped_params;
-        if (defer_type) {
+        if (untyped && st.inferred_params && st.params.empty()) {
           CollectUntypedParams(a, untyped_params);
           CollectUntypedParams(b, untyped_params);
           RecordParamDefault(st, a, Type::Int32);
           RecordParamDefault(st, b, Type::Int32);
         }
+        if (all_untyped && expected_type) {
+          a = CoerceTo(st, std::move(a), *expected_type, ast.args[0].pos);
+          b = CoerceTo(st, std::move(b), *expected_type, ast.args[1].pos);
+        }
         auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
-        return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, defer_type, nullptr, std::move(untyped_params)};
+        return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
       }
       if (fn == "if") {
         if (ast.args.size() != 3) Fail(ast.pos, "IF requires 3 arguments");
         auto c = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Boolean), Type::Boolean, ast.pos);
-        auto t = BindExpr(st, ast.args[1], cols, group_env, windows, expected_type);
-        auto e = BindExpr(st, ast.args[2], cols, group_env, windows, expected_type);
-        const bool defer_type = t.is_untyped_null && e.is_untyped_null && !expected_type &&
-            st.inferred_params && st.params.empty();
+        auto t = BindExpr(st, ast.args[1], cols, group_env, windows);
+        auto e = BindExpr(st, ast.args[2], cols, group_env, windows);
+        const bool all_untyped = t.is_untyped_null && e.is_untyped_null;
+        const bool untyped = all_untyped && !expected_type;
         std::vector<size_t> untyped_params;
-        if (defer_type) {
+        if (untyped && st.inferred_params && st.params.empty()) {
           CollectUntypedParams(t, untyped_params);
           CollectUntypedParams(e, untyped_params);
           RecordParamDefault(st, t, Type::Int32);
           RecordParamDefault(st, e, Type::Int32);
         }
+        if (all_untyped && expected_type) {
+          t = CoerceTo(st, std::move(t), *expected_type, ast.args[1].pos);
+          e = CoerceTo(st, std::move(e), *expected_type, ast.args[2].pos);
+        }
         auto [tu, eu] = UnifyPair(st, std::move(t), std::move(e), ast.pos);
-        return {IfElse(std::move(c.expr), std::move(tu.expr), std::move(eu.expr)), tu.type, defer_type, nullptr, std::move(untyped_params)};
+        return {IfElse(std::move(c.expr), std::move(tu.expr), std::move(eu.expr)), tu.type, untyped, nullptr, std::move(untyped_params)};
       }
 
       // Math functions
@@ -1889,6 +2146,8 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
   }
   Fail(ast.pos, "unsupported expression");
 }
+
+}  // namespace
 
 // ============================================================================
 // Subquery Decorrelation

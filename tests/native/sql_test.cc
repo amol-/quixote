@@ -11,6 +11,7 @@
 #include "quixote/parquet.h"
 #endif
 
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -927,12 +928,211 @@ void ReviewRegressionTests() {
   }
 }
 
+void ConstantFoldingAndDecimalLiteralTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+  s.RegisterTable("t", TwoIntTable("id", "x", {1, 2}, {-5, 0}));
+  s.RegisterTable("empty_t", TwoIntTable("id", "x", {}, {}));
+
+  // Integer literals meeting Decimal128 keep their significant digit count so narrow
+  // decimal arithmetic stays within 18 digits; explicit casts and bound parameters
+  // keep their full integer width.
+  {
+    auto q1 = s.Sql("SELECT 1 - CAST(0.05 AS DECIMAL(15, 2)) AS a,"
+                    " -1 - CAST(0.05 AS DECIMAL(15, 2)) AS b,"
+                    " 00001 - CAST(0.05 AS DECIMAL(15, 2)) AS c,"
+                    " 1000 * CAST(0.05 AS DECIMAL(10, 2)) AS d,"
+                    " CAST(1 AS BIGINT) - CAST(0.05 AS DECIMAL(15, 2)) AS e,"
+                    " COALESCE(CAST(0.05 AS DECIMAL(38, 25)), 0) AS f");
+    const auto& fields = q1.schema().fields;
+    CHECK(fields[0].type == Type::Decimal128(16, 2));
+    CHECK(fields[1].type == Type::Decimal128(16, 2));
+    CHECK(fields[2].type == Type::Decimal128(16, 2));
+    CHECK(fields[3].type == Type::Decimal128(15, 2));
+    CHECK(fields[4].type == Type::Decimal128(22, 2));
+    CHECK(fields[5].type == Type::Decimal128(38, 25));
+    auto res = q1.Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{95}));
+    CHECK(IntValues(res, 1) == (std::vector<std::optional<int64_t>>{-105}));
+    CHECK(IntValues(res, 2) == (std::vector<std::optional<int64_t>>{95}));
+    CHECK(IntValues(res, 3) == (std::vector<std::optional<int64_t>>{5000}));
+    CHECK(IntValues(res, 4) == (std::vector<std::optional<int64_t>>{95}));
+  }
+
+  // Bound integer parameters must not change the output decimal schema based on value.
+  {
+    auto stmt = sql::ParseStatement("SELECT $1 - CAST(0.05 AS DECIMAL(15, 2)) AS r");
+    sql::BoundParam p_small{.type = Type::Int64, .is_null = false, .int_val = 1};
+    sql::BoundParam p_large{.type = Type::Int64, .is_null = false, .int_val = 1000000};
+    auto q_small = sql::PlanStatement(s, stmt, {}, {p_small});
+    auto q_large = sql::PlanStatement(s, stmt, {}, {p_large});
+    CHECK(q_small.schema().fields[0].type == Type::Decimal128(22, 2));
+    CHECK(q_large.schema().fields[0].type == Type::Decimal128(22, 2));
+    CHECK(IntValues(q_small.Collect(), 0) == (std::vector<std::optional<int64_t>>{95}));
+    CHECK(IntValues(q_large.Collect(), 0) == (std::vector<std::optional<int64_t>>{99999995}));
+  }
+
+  // COALESCE and CASE must keep uncast NULL and unconstrained parameters untyped until
+  // the common type across all arguments is resolved, independent of argument order,
+  // while preserving declared column types, explicit casts, and bound parameter widths.
+  {
+    const std::string dec_hi = "CAST(0.05 AS DECIMAL(38, 25))";
+    const std::vector<std::array<std::string, 3>> perms = {
+        {"0", "NULL", dec_hi}, {"0", dec_hi, "NULL"}, {"NULL", "0", dec_hi},
+        {"NULL", dec_hi, "0"}, {dec_hi, "0", "NULL"}, {dec_hi, "NULL", "0"},
+    };
+    for (const auto& [a, b, c] : perms) {
+      auto q = s.Sql("SELECT COALESCE(" + a + ", " + b + ", " + c + ") AS r");
+      CHECK(q.schema().fields[0].type == Type::Decimal128(38, 25));
+      (void)q.Collect();
+      auto q_cast = s.Sql("SELECT CAST(COALESCE(" + a + ", " + b + ", " + c + ") AS BIGINT) AS r");
+      CHECK(q_cast.schema().fields[0].type == Type::Int64);
+      (void)q_cast.Collect();
+      auto q_case = s.Sql("SELECT CASE WHEN id = 1 THEN " + a + " WHEN id = 2 THEN " + b + " ELSE " + c + " END AS r FROM t");
+      CHECK(q_case.schema().fields[0].type == Type::Decimal128(38, 25));
+      (void)q_case.Collect();
+      auto q_case_cast = s.Sql("SELECT CAST(CASE WHEN id = 1 THEN " + a + " WHEN id = 2 THEN " + b + " ELSE " + c + " END AS BIGINT) AS r FROM t");
+      CHECK(q_case_cast.schema().fields[0].type == Type::Int64);
+      (void)q_case_cast.Collect();
+    }
+
+    // Parameter type inference across all orderings of (0, $1, DECIMAL(38, 25)).
+    const std::vector<std::array<std::string, 3>> param_perms = {
+        {"0", "$1", dec_hi}, {"0", dec_hi, "$1"}, {"$1", "0", dec_hi},
+        {"$1", dec_hi, "0"}, {dec_hi, "0", "$1"}, {dec_hi, "$1", "0"},
+    };
+    for (const auto& [a, b, c] : param_perms) {
+      auto stmt = sql::ParseStatement("SELECT COALESCE(" + a + ", " + b + ", " + c + ") AS r");
+      auto inferred = sql::InferParameterTypes(s, stmt);
+      CHECK(inferred.size() == 1);
+      CHECK(inferred[0].has_value() && *inferred[0] == Type::Decimal128(38, 25));
+      // Bound Int64 parameter keeps its 19-digit width (19 + 25 > 38 -> error).
+      sql::BoundParam p_i64{.type = Type::Int64, .is_null = false, .int_val = 0};
+      ExpectThrows([&] { (void)sql::PlanStatement(s, stmt, {}, {p_i64}); }, ErrorCode::Type, "38 decimal digits");
+      // Bound Int16 parameter keeps its 5-digit width (max(5, 13) + 25 == 38 -> fits).
+      sql::BoundParam p_i16{.type = Type::Int16, .is_null = false, .int_val = 0};
+      auto q_i16 = sql::PlanStatement(s, stmt, {}, {p_i16});
+      CHECK(q_i16.schema().fields[0].type == Type::Decimal128(38, 25));
+    }
+
+    // Outer expected_type still types all-untyped COALESCE / CASE parameters.
+    {
+      auto stmt1 = sql::ParseStatement("SELECT CAST(COALESCE(NULL, $1) AS VARCHAR) AS r");
+      auto inf1 = sql::InferParameterTypes(s, stmt1);
+      CHECK(inf1.size() == 1 && inf1[0] == Type::Utf8);
+      auto stmt2 = sql::ParseStatement("SELECT CAST(CASE WHEN true THEN NULL ELSE $1 END AS VARCHAR) AS r");
+      auto inf2 = sql::InferParameterTypes(s, stmt2);
+      CHECK(inf2.size() == 1 && inf2[0] == Type::Utf8);
+    }
+
+    // Explicit casts and declared columns preserve their integer widths.
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE(0, CAST(0 AS BIGINT), " + dec_hi + ") AS r");
+    }, ErrorCode::Type, "38 decimal digits");
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE(0, x, " + dec_hi + ") AS r FROM t");
+    }, ErrorCode::Type, "38 decimal digits");
+    auto q_small_cast = s.Sql("SELECT COALESCE(NULL, CAST(0 AS SMALLINT), " + dec_hi + ") AS r");
+    CHECK(q_small_cast.schema().fields[0].type == Type::Decimal128(38, 25));
+
+    // Nested all-untyped-NULL compound expressions stay unresolved until an outer expression
+    // supplies a type, in any argument order, while explicit NULL casts keep their type and
+    // side-effecting/throwing conditions are not discarded.
+    for (const std::string& inner_null : {
+             std::string("COALESCE(NULL, NULL)"),
+             std::string("CASE WHEN true THEN NULL ELSE NULL END"),
+             std::string("CASE 1 WHEN 1 THEN NULL ELSE NULL END"),
+             std::string("IF(true, NULL, NULL)"),
+             std::string("NULLIF(NULL, NULL)"),
+         }) {
+      auto r_a = s.Sql("SELECT COALESCE('ok', " + inner_null + ") AS r").Collect();
+      CHECK(StringValues(r_a, 0) == (std::vector<std::optional<std::string>>{"ok"}));
+      auto r_b = s.Sql("SELECT COALESCE(" + inner_null + ", 'ok') AS r").Collect();
+      CHECK(StringValues(r_b, 0) == (std::vector<std::optional<std::string>>{"ok"}));
+      auto r_c = s.Sql("SELECT CASE WHEN false THEN " + inner_null + " ELSE 'ok' END AS r").Collect();
+      CHECK(StringValues(r_c, 0) == (std::vector<std::optional<std::string>>{"ok"}));
+    }
+    for (const auto& [a, b, c] : std::vector<std::array<std::string, 3>>{
+             {"0", "COALESCE(NULL, NULL)", dec_hi}, {"0", dec_hi, "COALESCE(NULL, NULL)"},
+             {"COALESCE(NULL, NULL)", "0", dec_hi}, {"COALESCE(NULL, NULL)", dec_hi, "0"},
+             {dec_hi, "0", "COALESCE(NULL, NULL)"}, {dec_hi, "COALESCE(NULL, NULL)", "0"},
+         }) {
+      auto q = s.Sql("SELECT COALESCE(" + a + ", " + b + ", " + c + ") AS r");
+      CHECK(q.schema().fields[0].type == Type::Decimal128(38, 25));
+      (void)q.Collect();
+    }
+    auto r_union = s.Sql("SELECT COALESCE(NULL, NULL) AS a UNION ALL SELECT 'ok' AS a").Collect();
+    CHECK(StringValues(r_union, 0) == (std::vector<std::optional<std::string>>{std::nullopt, "ok"}));
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE('ok', COALESCE(CAST(NULL AS INT), NULL)) AS r");
+    }, ErrorCode::Type);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE('ok', CASE WHEN true THEN CAST(NULL AS INT) ELSE NULL END) AS r");
+    }, ErrorCode::Type);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END AS r").Collect();
+    }, ErrorCode::Invalid);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT COALESCE(CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END, 'ok') AS r").Collect();
+    }, ErrorCode::Invalid);
+    auto r_empty_cond = s.Sql("SELECT COALESCE(CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END, 'ok') AS r FROM empty_t").Collect();
+    CHECK(r_empty_cond.num_rows() == 0 && r_empty_cond.schema().fields[0].type == Type::Utf8);
+
+    // Same-type VARCHAR casts still allow subsequent explicit casts to Boolean, Decimal128
+    // (preserving half-away-from-zero rounding), Float64, Float32, and Date32.
+    auto r_vcast = s.Sql(
+        "SELECT CAST(CAST('true' AS VARCHAR) AS BOOLEAN) AS b,"
+        " CAST(CAST('0.9' AS VARCHAR) AS DECIMAL(4, 0)) AS d,"
+        " CAST(CAST('1.25' AS VARCHAR) AS DOUBLE) AS f64,"
+        " CAST(CAST('1.25' AS VARCHAR) AS REAL) AS f32,"
+        " CAST(CAST('2024-05-01' AS VARCHAR) AS DATE) AS dt").Collect();
+    CHECK(BoolValues(r_vcast, 0) == (std::vector<std::optional<bool>>{true}));
+    CHECK(IntValues(r_vcast, 1) == (std::vector<std::optional<int64_t>>{1}));
+    CHECK(r_vcast.schema().fields[2].type == Type::Float64);
+    CHECK(std::abs(Load<double>(detail::Columns(r_vcast.batches()[0])[2], 0) - 1.25) < 1e-12);
+    CHECK(r_vcast.schema().fields[3].type == Type::Float32);
+    CHECK(std::abs(Load<float>(detail::Columns(r_vcast.batches()[0])[3], 0) - 1.25f) < 1e-6f);
+    CHECK(r_vcast.schema().fields[4].type == Type::Date32);
+  }
+
+  // Folding must leave failing constant expressions deferred until a row evaluates them.
+  {
+    auto empty_mod = s.Sql("SELECT 1 % 0 AS r FROM empty_t").Collect();
+    CHECK(empty_mod.num_rows() == 0);
+    auto empty_ovf = s.Sql("SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM empty_t").Collect();
+    CHECK(empty_ovf.num_rows() == 0);
+    auto empty_cast = s.Sql("SELECT CAST('abc' AS INT) AS r FROM empty_t").Collect();
+    CHECK(empty_cast.num_rows() == 0);
+    auto safe_branch = s.Sql("SELECT CASE WHEN x > 0 THEN 1 % 0 ELSE x END AS r FROM t ORDER BY id").Collect();
+    CHECK(IntValues(safe_branch, 0) == (std::vector<std::optional<int64_t>>{-5, 0}));
+    auto short_circuit = s.Sql("SELECT CASE WHEN false THEN 1 % 0 ELSE 42 END AS r").Collect();
+    CHECK(IntValues(short_circuit, 0) == (std::vector<std::optional<int64_t>>{42}));
+    ExpectThrows([&] { (void)s.Sql("SELECT 1 % 0 AS r FROM t").Collect(); }, ErrorCode::Invalid);
+    ExpectThrows([&] { (void)s.Sql("SELECT CAST(1000 AS DECIMAL(2, 0)) AS r FROM t").Collect(); }, ErrorCode::Invalid);
+    ExpectThrows([&] { (void)s.Sql("SELECT CAST('abc' AS INT) AS r FROM t").Collect(); }, ErrorCode::Invalid);
+  }
+
+  // Constant folding handles NULL results and all scalar types, including large text/binary.
+  {
+    auto null_res = s.Sql("SELECT 1 + CAST(NULL AS INT) AS a, NULLIF(5, 5) AS b, NULLIF(5, 6) AS c").Collect();
+    CHECK(IntValues(null_res, 0) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+    CHECK(IntValues(null_res, 1) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+    CHECK(IntValues(null_res, 2) == (std::vector<std::optional<int64_t>>{5}));
+
+    auto text_res = s.Sql("SELECT LOWER(CAST('HELLO' AS VARCHAR)) AS a, UPPER('ab' || 'cd') AS b").Collect();
+    CHECK(StringValues(text_res, 0) == (std::vector<std::optional<std::string>>{"hello"}));
+    CHECK(StringValues(text_res, 1) == (std::vector<std::optional<std::string>>{"ABCD"}));
+  }
+}
+
 #ifdef QUIXOTE_TEST_PARQUET
 void ParquetSqlTests() {
   auto rt = MakeTestRuntime({2, 1, 16 << 20});
   Session s(rt, 4 << 20);
   const auto tmp = std::filesystem::temp_directory_path() / "quixote_sql_parquet_test.parquet";
+  const auto tmp_rg = std::filesystem::temp_directory_path() / "quixote_sql_parquet_fold_test.parquet";
   std::filesystem::remove(tmp);
+  std::filesystem::remove(tmp_rg);
 
   // Without EnableParquetSql, read_parquet and COPY fail cleanly with NotImplemented
   ExpectThrows([&] { (void)s.Sql("SELECT * FROM read_parquet('" + tmp.string() + "')"); }, ErrorCode::NotImplemented);
@@ -950,7 +1150,32 @@ void ParquetSqlTests() {
   auto r2 = s.Sql("SELECT id FROM pq_tbl WHERE v >= 20 ORDER BY id").Collect();
   CHECK(IntValues(r2, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
 
+  // Constant-folded filter expressions must prune Parquet row groups.
+  s.RegisterTable("rg_src", TwoIntTable("id", "v", {1, 2, 3, 4}, {10, 20, 100, 110}));
+  WriteParquet(s.Sql("SELECT id, CAST(v AS SMALLINT) AS s FROM rg_src ORDER BY id"), tmp_rg.string(),
+               {.row_group_rows = 2, .page_rows = 2, .overwrite = true});
+  RegisterParquet(s, "pq_rg", tmp_rg.string());
+  auto stream = s.Sql("SELECT id FROM pq_rg WHERE s >= 50 + 50 ORDER BY id").Stream({.profile = true});
+  std::vector<int64_t> ids;
+  while (auto batch = stream.Next()) {
+    const auto& data = detail::Columns(*batch)[0];
+    for (uint64_t r = 0; r < batch->num_rows(); ++r) ids.push_back(Load<int64_t>(data, data.offset + r));
+  }
+  CHECK(ids == (std::vector<int64_t>{3, 4}));
+  auto prof = stream.profile();
+  CHECK(prof.has_value());
+  bool found_scan = false;
+  for (const auto& op : prof->operators) {
+    if (op.name == "ParquetScan") {
+      found_scan = true;
+      CHECK(op.row_groups_total == 2);
+      CHECK(op.row_groups_pruned == 1);
+    }
+  }
+  CHECK(found_scan);
+
   std::filesystem::remove(tmp);
+  std::filesystem::remove(tmp_rg);
 }
 #endif
 
@@ -965,6 +1190,7 @@ int main() {
   CatalogConsistencyTests();
   FailedRegistrationTests();
   ReviewRegressionTests();
+  ConstantFoldingAndDecimalLiteralTests();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetSqlTests();
 #endif
