@@ -158,8 +158,11 @@ struct GroupContext {
   std::optional<size_t> range_begin;
   size_t readers = 0;
   bool last_slice_claimed = false;
-  // Dense counts that were merged into another context's and can be freed.
+  // Set when these groups were merged into another context's and wait to be
+  // freed: dense counts, or the input of a parallel merge.
   bool release = false;
+  // Set while a context frees the input of a parallel merge outside the lock.
+  bool releasing = false;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
     state.emplace(resource, plan, &key_storage.emplace(resource));
@@ -676,6 +679,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         groups_[index].Reset();
         lock.lock();
       }
+      if (parallel_merge_ && merged_) return ReleaseMergeInputs(query, lock);
       if (parallel_output_ && !finished_) {
         remaining = 0;
         return PublishGroupSlice(query, index, lock);
@@ -1576,7 +1580,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     } else if (to_merge >= 32768) {
       // Size destinations independently of the 32K scheduling quantum. A
       // moderate merge can already keep several destination workers busy.
-      const auto partitions = std::min<size_t>({8, groups_.size(), 1 + to_merge / 8192});
+      const auto partitions = std::min<size_t>(groups_.size(), 1 + to_merge / 8192);
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, nullptr);
     }
   }
@@ -1607,14 +1611,43 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     merge.next_partition[index] += groups_.size();
     if (++merge.targets_done == merge.targets.size()) {
       groups_.swap(merge.targets);
-      parallel_merge_.reset();
+      // merge.targets now holds the inputs, with every context's keys and
+      // sums. Freeing them here, on one context under the lock, took longer
+      // than the merge. ReleaseMergeInputs frees them on every context.
+      for (auto& input : merge.targets) input.release = true;
+      merge.sources.clear();
+      // The count states were moved into their targets. Drop what is left of
+      // them here, as before, while the targets' key storage is alive.
+      merge.counts.clear();
       merge_target_ = 0;
       for (size_t i = groups_.size(); i-- > 0;)
         group_slices_.push_back({i, 0, groups_[i].state->size(), true});
-      parallel_output_ = true;
       merged_ = true;
       query.Wake();
     }
+    return InvokeResult::Ready;
+  }
+
+  // Called with mutex_ held after a parallel merge, until its inputs are
+  // freed. Each call frees one outside the lock. Output starts only when none
+  // are left, so the operator never emits or ends while it still holds them.
+  InvokeResult ReleaseMergeInputs(QueryState& query, std::unique_lock<std::mutex>& lock) {
+    ProfileScope phase(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
+    auto& inputs = parallel_merge_->targets;
+    const auto next = std::ranges::find(inputs, true, &GroupContext::release);
+    if (next != inputs.end()) {
+      next->release = false;
+      next->releasing = true;
+      lock.unlock();
+      next->Reset();
+      lock.lock();
+      next->releasing = false;
+    }
+    if (std::ranges::any_of(inputs, [](const GroupContext& input) { return input.release || input.releasing; }))
+      return next != inputs.end() ? InvokeResult::Ready : InvokeResult::Waiting;
+    parallel_merge_.reset();
+    parallel_output_ = true;
+    query.Wake();
     return InvokeResult::Ready;
   }
 
