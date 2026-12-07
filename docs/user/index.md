@@ -19,16 +19,19 @@ SQL or by chaining methods such as <code>filter</code>, <code>join</code> and
 </div>
 
 <div class="qx-chart" markdown>
-![TPC-H SF 100 total time from 1 to 64 cores: Quixote and Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-light.svg#only-light)
-![TPC-H SF 100 total time from 1 to 64 cores: Quixote and Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-dark.svg#only-dark)
+![TPC-H SF 100 total time from 1 to 64 cores: Quixote, Polars 2.2.0 and Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-light.svg#only-light)
+![TPC-H SF 100 total time from 1 to 64 cores: Quixote, Polars 2.2.0 and Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL)](assets/tpch-sf100-scaling-dark.svg#only-dark)
 
 <p class="qx-chart-note">
 <strong>Not an apples-to-apples SQL benchmark.</strong> All 22 TPC-H queries on
 23 GiB of Parquet across 1 to 64 pinned physical cores on one AMD EPYC 7763
-socket. Quixote and Acero run hand-written physical plans (fixing join order,
-build sides and projections), while DuckDB and DataFusion plan unmodified SQL
-themselves. Quixote's own SQL frontend is currently much slower.
-<a href="benchmarks/#why-hand-written-plans-are-not-a-fair-sql-benchmark">Read the caveats and full tables</a>.
+socket. Quixote and Acero run hand-written physical plans and Polars runs
+hand-written <code>LazyFrame</code> queries (fixing join order and subquery
+structure while still running Polars' lazy optimizer), whereas DuckDB and
+DataFusion plan unmodified SQL themselves. In a 64-core SF 100 diagnostic snapshot at <code>6337f6b</code>
+(before recent SQL optimizer PRs), Quixote's SQL frontend passed all 22 queries
+in 201.41 s (52.4 GiB peak) vs. 12.52 s (2.5 GiB peak) hand-written.
+<a href="benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores">Compare hand-written plans vs. SQL per query</a>.
 </p>
 </div>
 
@@ -81,8 +84,8 @@ filter rules out. The writer supports Zstd, Snappy, LZ4 and Gzip.
 **Runs SQL and speaks ADBC.** Write PostgreSQL-style queries, views, in-memory
 tables and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect
 from external tools through the bundled [ADBC 1.1 driver](adbc.md). The SQL
-optimizer is still early (correctness-first, without join reordering or column
-pruning through joins yet; see [current planner limits](sql.md#current-planner-limits)).
+optimizer is still actively being built out (see
+[current planner limits](sql.md#current-planner-limits)).
 
 **Runs the usual query operations.** Filters, computed columns, every join type,
 grouped aggregates, window functions, set operations, sorting and top-K. The
@@ -104,8 +107,7 @@ agent at an open problem. See [Contribute with your agent](contribute.md).
 ## Status
 
 Quixote is an alpha release, `0.2.0`. The Python, C++ and SQL interfaces will
-change, and the SQL query planner still lacks core optimizations such as join
-reordering and column pruning through joins (see
+change, and the SQL query optimizer is still maturing (see
 [SQL planner limits](sql.md#current-planner-limits)). It runs on a single
 machine.
 

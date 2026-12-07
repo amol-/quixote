@@ -25,11 +25,12 @@ The open question is how far that process can go. You can help answer it by
 pointing your own coding agent at one of the
 [open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
 and spending your tokens on it. The largest gap right now is the SQL planner.
-The SQL frontend gets every TPC-H answer right and now folds constants during
-binding, but it still lacks join reordering, column pruning through joins and
-full predicate pushdown, so it is many times slower than the hand-written plans
-the benchmarks use. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to get
-started.
+The SQL frontend gets every TPC-H answer right and now has whole-plan column
+pruning, cost-based join ordering, and `OR`/subquery pushdown passes landing,
+though broader optimizer tuning is still underway (a pre-optimizer 64-core
+SF 100 diagnostic snapshot at `6337f6b` took 201.41 s / 52.4 GiB peak vs.
+12.52 s / 2.5 GiB peak for the 22 hand-written plans).
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to get started.
 
 ## Execution benchmarks (hand-written plans)
 
@@ -38,34 +39,36 @@ physical plans we wrote by hand, not end-to-end SQL performance. DuckDB and
 DataFusion take unmodified SQL and must parse it, estimate cardinalities, choose
 join orders and build sides, and place filters themselves. Hand-coding the plan
 bypasses one of the hardest parts of a query engine and gives Quixote a large
-advantage. Quixote's own SQL frontend is currently much slower than these
-hand-written plans and runs out of memory on several SF 100 queries. Treat this
-as a test of the execution operators and Parquet reader once a good plan is
-known, not a head-to-head comparison of SQL engines.
+advantage. Quixote's own SQL frontend passes all 22 SF 100 queries on 64 cores,
+and in a pre-optimizer diagnostic snapshot at `6337f6b` took 201.41 s
+(52.4 GiB peak) vs. 12.52 s (2.5 GiB peak) for these hand-written plans. Treat
+this as a test of the execution operators and Parquet reader once a good plan
+is known, not a head-to-head comparison of SQL engines.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="https://quixote.sh/assets/tpch-sf100-scaling-light.svg">
-  <img alt="TPC-H SF 100 total time from 1 to 64 cores: Quixote and Arrow Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL) on AMD EPYC 7763" src="https://quixote.sh/assets/tpch-sf100-scaling-light.svg" width="760">
+  <img alt="TPC-H SF 100 total time from 1 to 64 cores: Quixote, Polars 2.2.0 and Arrow Acero (hand-written plans) vs DuckDB 2.0.1 and DataFusion 55.0.0 (SQL) on AMD EPYC 7763" src="https://quixote.sh/assets/tpch-sf100-scaling-light.svg" width="760">
 </picture>
 
 Total median time for all 22 TPC-H queries at SF 100 (23 GiB of Zstd Parquet),
 pinned to 1 through 64 physical cores on one AMD EPYC 7763 socket, with every
 answer checked against reference results (`other_cpu <= 0.24%`).
 
-| Cores | Quixote (plans) | DuckDB 2.0.1 (SQL) | Acero 26.0.0 (plans) | DataFusion 55.0.0 (SQL) |
-| ---: | ---: | ---: | ---: | ---: |
-| 64 | 12.52 s | 30.15 s | 100.32 s | 52.11 s |
-| 32 | 16.78 s | 37.69 s | 106.18 s | 57.26 s |
-| 16 | 28.57 s | 58.30 s | 131.85 s | 91.49 s |
-| 8 | 50.35 s | 98.98 s | 189.47 s | 160.86 s |
-| 4 | 97.80 s | 179.84 s | 300.14 s | 283.60 s |
-| 2 | 192.31 s | 343.63 s | 535.96 s | timed out (90 min) |
-| 1 | 382.69 s | 648.16 s | 1,015.55 s | not run |
+| Cores | Quixote (plans) | Polars 2.2.0 (plans) | DuckDB 2.0.1 (SQL) | DataFusion 55.0 (SQL) | Acero 26.0 (plans) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 12.52 s | 15.92 s | 30.15 s | 52.11 s | 100.32 s |
+| 32 | 16.78 s | 22.83 s | 37.69 s | 57.26 s | 106.18 s |
+| 16 | 28.57 s | 41.58 s | 58.30 s | 91.49 s | 131.85 s |
+| 8 | 50.35 s | 78.21 s | 98.98 s | 160.86 s | 189.47 s |
+| 4 | 97.80 s | 147.45 s | 179.84 s | 283.60 s | 300.14 s |
+| 2 | 192.31 s | 282.10 s | 343.63 s | timed out (90 min) | 535.96 s |
+| 1 | 382.69 s | 543.98 s | 648.16 s | not run | 1,015.55 s |
 
-The [benchmarks page](https://quixote.sh/benchmarks/) covers the full caveats,
-64-core per-query times, 8-thread Linux workstation and Apple M4 laptop numbers
-(SF 1 through SF 100), and how to run the same comparison on your own machine.
+The [benchmarks page](https://quixote.sh/benchmarks/) includes the per-query
+[hand-written plans vs. SQL comparison](https://quixote.sh/benchmarks/#hand-written-plans-vs-sql-sf-100-64-cores),
+8-thread Linux workstation and Apple M4 laptop numbers (SF 1 through SF 100),
+and how to run the same comparison on your own machine.
 
 ## Quickstart
 
@@ -105,8 +108,7 @@ and the C++20 SDK.
 - **Runs SQL and speaks ADBC.** Call `session.sql()` or `session.execute()` for
   PostgreSQL-style queries, views, in-memory tables and `COPY ... TO` Parquet,
   or connect from external tools through the bundled ADBC 1.1 driver. The SQL
-  frontend is correctness-first and its optimizer is still early (no join
-  reordering or column pruning through joins yet); see
+  optimizer is under active development; see
   [SQL planner limits](https://quixote.sh/sql/#current-planner-limits).
 - **Runs the usual query operations.** Filters, computed columns, every join
   type, grouped aggregates, window functions, set operations, sorting and

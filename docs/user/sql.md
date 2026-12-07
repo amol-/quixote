@@ -104,26 +104,31 @@ They raise `NotImplementedError` or `ValueError`.
 
 ## Current planner limits
 
-The SQL frontend focuses on correctness first, and its optimizer is still early.
-It passes DuckDB's unmodified TPC-H Q01 through Q22 for correctness, folds
-constant scalar expressions during binding (with bare integer literals sized by
-their significant digits in decimal arithmetic), pushes `BETWEEN` predicates
-into Parquet row-group pruning and SIMD range selection, and fuses
-`ORDER BY ... LIMIT` into top-K even when sort keys are not selected. Several
-core planner passes are not built yet:
+The SQL frontend focuses on correctness first, and its optimizer is under
+active development. It passes DuckDB's unmodified TPC-H Q01 through Q22 for
+correctness, folds constant scalar expressions during binding (with bare
+integer literals sized by their significant digits in decimal arithmetic),
+prunes unused columns top-down across joins and stages, pushes `BETWEEN` and
+per-leaf `OR` predicates into Parquet pruning and SIMD range selection, runs
+metadata-only cardinality estimation with DPccp cost-based join ordering and
+build-side flipping, scopes correlated aggregate subqueries to outer keys when
+the outer side is smaller, and fuses `ORDER BY ... LIMIT` into top-K even when
+sort keys are not selected. Remaining limits include:
 
-- **No cost-based join reordering.** Multi-table joins run in the order tables
-  appear in `FROM`, rather than choosing a cheaper join order or build side
-  from table sizes and filter selectivity.
-- **No column pruning through joins.** Unused columns are still carried through
-  multi-join plans instead of being dropped at the scans.
-- **Limited cross-table predicate and subquery pushdown.** Complex `OR`
-  predicates across tables do not split per scan yet, and correlated subqueries
-  can materialize more intermediate rows than the hand-written plans.
-- **Large-scale SQL performance and memory.** On TPC-H SF 100 (64 cores), five
-  queries (**Q05, Q08, Q09, Q18 and Q21**) still exceed a 64 GiB query budget,
-  and the other 17 take 148.5 s in total compared with about 15 s for all 22
-  hand-written plans on the same machine. Tracked in issues
+- **Early cardinality estimates and optimizer coverage.** Cost-based join
+  ordering currently relies on Parquet row-group metadata without column
+  histograms or distinct-value sketches, and complex multi-subquery plans can
+  still lag hand-written physical plans.
+- **Large-scale SQL performance and memory.** In a 64-core SF 100 diagnostic
+  snapshot at commit `6337f6b` (`eval.py --frontend sql`, 128 GiB budget,
+  measured before [#139](https://github.com/kenn-io/quixote/pull/139),
+  [#143](https://github.com/kenn-io/quixote/pull/143), and
+  [#144](https://github.com/kenn-io/quixote/pull/144) landed), all 22 queries
+  passed in 201.41 s total with 52.4 GiB peak working memory (Q17), compared
+  with 12.52 s and 2.5 GiB peak for the 22 hand-written plans. See the
+  [hand-written plans vs. SQL table](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores);
+  we will publish an updated SF 100 SQL sweep once the remaining SQL optimizer
+  PRs land. Tracked in issues
   [#118](https://github.com/kenn-io/quixote/issues/118) and
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
