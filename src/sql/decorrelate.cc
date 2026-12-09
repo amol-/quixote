@@ -1453,8 +1453,26 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           l = CoerceTo(st, std::move(l), Type::Int64, ast.pos);
           r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         }
+        // A NULL or a parameter added to a date, or subtracted from one, is a number of days, as in DuckDB.
+        // Only a date can have a date subtracted from it, so that one is left to take the date's type below.
+        if (op == "+" && l.is_untyped_null && r.type.is_date()) l = CoerceTo(st, std::move(l), Type::Int64, ast.pos);
+        if ((op == "+" || op == "-") && r.is_untyped_null && l.type.is_date())
+          r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
+        // DATE - DATE is a number of days. DATE plus or minus an integer is the
+        // date that many days away; an integer minus a date has no meaning.
+        if ((op == "+" || op == "-") && (l.type.is_date() || r.type.is_date())) {
+          if (op == "-" && l.type.is_date() && r.type.is_date())
+            return {l.expr.DateDiffDays(r.expr), Type::Int64, false, nullptr};
+          const bool date_left = l.type.is_date();
+          auto& date = date_left ? l : r;
+          auto& days = date_left ? r : l;
+          if (days.type.integer_bits() && (date_left || op == "+")) {
+            auto count = CoerceTo(st, std::move(days), Type::Int64, ast.pos);
+            return {date.expr.DateAddDays(op == "-" ? count.expr.Negate() : count.expr), date.type, false, nullptr};
+          }
+        }
         if (op == "/" && (l.type != Type::Float32 || r.type != Type::Float32)) {
           // Quixote Divide returns Float64 (except Float32/Float32 -> Float32), and promotes numeric operands.
           if (l.type.id() == TypeId::Decimal128 || r.type.id() == TypeId::Decimal128) {
