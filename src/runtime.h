@@ -50,6 +50,7 @@ class QueryState {
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
   bool HasOutstandingIO(std::size_t context) const;
+  bool IsForkedChild() const noexcept;
   void Cancel() noexcept;
   void Fail(std::exception_ptr error) noexcept;
   // The complete result was handed off; drain without resuming producers.
@@ -107,6 +108,7 @@ struct RuntimeAccess {
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
       std::unique_ptr<Executor> (*make_cpu)(std::size_t));
   static SessionBinding Bind(const Session& session);
+  static void CheckProcess(const SessionBinding& binding);
   static void CheckExternal(const SessionBinding& binding);
   static std::size_t IoCapacity(const SessionBinding&);
   static std::size_t CpuCapacity(const SessionBinding& binding);
