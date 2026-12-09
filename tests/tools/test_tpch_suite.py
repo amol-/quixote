@@ -502,7 +502,7 @@ def test_the_chart_names_the_scale_and_engines_that_were_measured(tmp_path: Path
     _rewrite(small / "suite.json", lambda m: m.update(data_scale="10"))
     svg = charts.render_scaling_svg(charts.load_scaling(small), "light")
     assert "TPC-H SF 10 total time by core count" in svg and "SF 100" not in svg
-    assert 'aria-label="TPC-H SF 10 total time from 4 to 8 cores for Quixote and DuckDB"' in svg
+    assert 'aria-label="TPC-H SF 10 total time from 4 to 8 cores for Quixote plans and DuckDB"' in svg
 
 
 def test_one_line_cannot_mix_engine_versions(tmp_path: Path):
@@ -836,3 +836,200 @@ def test_polars_ungrouped_aggregates_return_sql_null_on_empty_qualifying_input(t
     q19_out = builders[19]().collect(engine="auto").to_arrow()
     # Part 1 Brand#23 qty=19 (in 10..20): 200*0.94=188; Part 2 Brand#12 qty=5 (in 1..11): 50*0.95=47.5
     assert q19_out.column("revenue").to_pylist() == [Decimal("235.5000")]
+
+
+def test_render_headline_and_per_query_comparison_svgs(tmp_path: Path, monkeypatch):
+    import render_benchmark_charts as charts
+
+    competitors = _scaling_dir(
+        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("duckdb", 64, 30.0), ("datafusion", 64, 52.0), ("acero", 64, 100.0)],
+    )
+    polars_sweep = _scaling_dir(
+        tmp_path, "polars", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("polars", 64, 16.0)],
+    )
+    _edit_report(polars_sweep, "polars-64t.json", lambda r: r.update(version="2.2.0"))
+    primary = _scaling_dir(
+        tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 64, 12.0), ("quixote-sql", 64, 18.0)],
+    )
+    # Give Q10 a slower SQL time than DuckDB so the "all except Q10" note is exercised.
+    def _bump_q10(report: dict) -> None:
+        for q in report["queries"]:
+            if q["query"] == "Q10":
+                q["median_ms"] = 2000.0
+                q["peak_working_bytes"] = 5 * 1024**3
+            else:
+                q["median_ms"] = 761.9047619
+                q["peak_working_bytes"] = 512 * 1024**2
+        report["total_median_ms"] = sum(q["median_ms"] for q in report["queries"])
+
+    _edit_report(primary, "quixote-sql-64t.json", _bump_q10)
+    _edit_report(
+        primary,
+        "quixote-64t.json",
+        lambda r: [q.update(peak_working_bytes=2 * 1024**3) for q in r["queries"]],
+    )
+
+    out_dir = tmp_path / "assets"
+    monkeypatch.setattr(sys, "argv", [
+        "render_benchmark_charts.py", "--scaling-dir", str(primary),
+        "--baseline-dir", str(polars_sweep),
+        "--baseline-dir", str(competitors),
+        "--out-dir", str(out_dir),
+    ])
+    charts.main()
+
+    import xml.etree.ElementTree as ET
+
+    for mode in ("light", "dark"):
+        summary = (out_dir / f"tpch-64c-summary-{mode}.svg").read_text()
+        ET.fromstring(summary)
+        assert "UNMODIFIED SQL" in summary and "HAND-WRITTEN PLANS" in summary
+        assert "Quixote SQL" in summary and "5.0 GiB peak" in summary
+        assert "Quixote plans" in summary and "2.0 GiB peak" in summary
+        assert "Polars 2.2.0" in summary and "DuckDB" in summary
+
+        queries = (out_dir / f"tpch-64c-queries-{mode}.svg").read_text()
+        ET.fromstring(queries)
+        assert "plans vs. SQL (64 cores)" in queries
+        assert "beats DuckDB on 21/22 queries (all except Q10)" in queries
+        for i in range(1, 23):
+            assert f">Q{i:02d}<" in queries
+
+    # Missing quixote-sql raises clearly when calling per-query comparison directly.
+    only_plans = charts.load_scaling(
+        _scaling_dir(tmp_path, "plans_only", "d" * 40, "AMD EPYC 7763 64-Core Processor", [("quixote", 8, 12.0)])
+    )
+    with pytest.raises(ValueError, match="quixote, quixote-sql, and duckdb"):
+        charts.render_per_query_comparison_svg(only_plans, "light")
+
+
+def test_chdb_suite_command_and_exclude_engine_rendering(tmp_path: Path, monkeypatch, capsys):
+    import argparse
+    import xml.etree.ElementTree as ET
+    from benchmarks.tpch import run as bench_run
+    from benchmarks.tpch import suite
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    args = argparse.Namespace(
+        data_dir=tmp_path / "data",
+        runs=3,
+        io_threads=8,
+        memory_limit="16 GiB",
+        query_memory_limit="8 GiB",
+        build_dir=tmp_path / "build",
+    )
+    out = tmp_path / "chdb-8t.json"
+    cmd, env = suite.engine_command("chdb", args, 8, out)
+    assert "benchmarks/tpch/bench_chdb.py" in cmd
+    assert env == {}
+
+    competitors = _scaling_dir(
+        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("duckdb", 64, 30.0), ("datafusion", 64, 52.0), ("acero", 64, 100.0)],
+    )
+    chdb_sweep = _scaling_dir(
+        tmp_path, "chdb_sweep", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("chdb", 64, 54.0)],
+    )
+    _edit_report(chdb_sweep, "chdb-64t.json", lambda r: r.update(version="4.5.1"))
+    polars_sweep = _scaling_dir(
+        tmp_path, "polars_sweep", "c" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("polars", 64, 16.0)],
+    )
+    _edit_report(polars_sweep, "polars-64t.json", lambda r: r.update(version="2.2.0"))
+    primary = _scaling_dir(
+        tmp_path, "primary", "d" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 64, 12.0), ("quixote-sql", 64, 16.2)],
+    )
+
+    out_dir = tmp_path / "assets"
+    monkeypatch.setattr(sys, "argv", [
+        "render_benchmark_charts.py", "--scaling-dir", str(primary),
+        "--baseline-dir", str(polars_sweep),
+        "--baseline-dir", str(chdb_sweep),
+        "--baseline-dir", str(competitors),
+        "--exclude-engine", "acero",
+        "--out-dir", str(out_dir),
+    ])
+    charts.main()
+
+    for mode in ("light", "dark"):
+        scaling = (out_dir / f"tpch-scaling-{mode}.svg").read_text()
+        ET.fromstring(scaling)
+        assert "chDB" in scaling and "chDB 4.5.1" in scaling and "54.0s" in scaling
+        assert "Acero" not in scaling
+
+        summary = (out_dir / f"tpch-64c-summary-{mode}.svg").read_text()
+        ET.fromstring(summary)
+        assert "chDB 4.5.1" in summary and "54.00 s" in summary
+        assert "Acero" not in summary
+
+    # run.summarize includes the chDB column when present.
+    _rewrite(chdb_sweep / "suite.json", lambda m: m.update(data_scale="100"))
+    summary_md = bench_run.summarize(chdb_sweep)
+    assert "| Threads | chDB |" in summary_md
+    assert "| 64 | 54.00 |" in summary_md
+
+    # --exclude-engine requires --scaling-dir.
+    monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--exclude-engine", "acero"])
+    with pytest.raises(SystemExit) as exc:
+        charts.main()
+    assert exc.value.code == 2
+    assert "--exclude-engine requires --scaling-dir" in capsys.readouterr().err
+
+
+def test_headline_and_per_query_captions_reflect_recorded_pinning_and_memory_budget(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    # Unpinned run with non-default query memory limit (32 GiB): must neither claim
+    # pinned physical cores nor hardcode an 8 GiB/query budget.
+    unpinned = _scaling_dir(
+        tmp_path, "unpinned", "a" * 40, "Apple M4",
+        [("quixote", 8, 12.0), ("quixote-sql", 8, 16.0), ("duckdb", 8, 30.0)],
+    )
+    _rewrite(unpinned / "suite.json", lambda m: m.update(pin="none"))
+    for name in ("quixote-8t.json", "quixote-sql-8t.json"):
+        _edit_report(unpinned, name, lambda r: r.update(query_memory_limit="32 GiB"))
+
+    data = charts.load_scaling(unpinned)
+    summary_svg = charts.render_headline_bar_svg(data, "light", threads=8)
+    queries_svg = charts.render_per_query_comparison_svg(data, "light", threads=8)
+    ET.fromstring(summary_svg)
+    ET.fromstring(queries_svg)
+
+    assert "pinned physical core" not in summary_svg
+    assert "8 GiB/query budget" not in summary_svg
+    assert "(32 GiB/query budget)" in summary_svg
+
+    assert "pinned physical cores" not in queries_svg
+    assert "8 threads" in queries_svg
+    assert "8 GiB/query budget" not in queries_svg
+    assert "(32 GiB/query budget)" in queries_svg
+
+    # Missing query_memory_limit omits any budget claim instead of fabricating one.
+    no_budget = _scaling_dir(
+        tmp_path, "no_budget", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 12.0), ("quixote-sql", 8, 16.0), ("duckdb", 8, 30.0)],
+    )
+    nb_data = charts.load_scaling(no_budget)
+    nb_summary = charts.render_headline_bar_svg(nb_data, "dark", threads=8)
+    nb_queries = charts.render_per_query_comparison_svg(nb_data, "dark", threads=8)
+    ET.fromstring(nb_summary)
+    ET.fromstring(nb_queries)
+    assert "budget" not in nb_summary and "one thread per pinned physical core" in nb_summary
+    assert "budget" not in nb_queries and "8 pinned physical cores" in nb_queries
+
+    # Distinct budgets across plans and SQL are reported separately.
+    _edit_report(no_budget, "quixote-8t.json", lambda r: r.update(query_memory_limit="8 GiB"))
+    _edit_report(no_budget, "quixote-sql-8t.json", lambda r: r.update(query_memory_limit="16 GiB"))
+    split_data = charts.load_scaling(no_budget)
+    assert "(plans 8 GiB, SQL 16 GiB/query budget)" in charts.render_headline_bar_svg(split_data, "light", threads=8)
+    assert "(plans 8 GiB, SQL 16 GiB/query budget)" in charts.render_per_query_comparison_svg(split_data, "light", threads=8)

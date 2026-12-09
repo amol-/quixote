@@ -17,16 +17,15 @@ Open problems are GitHub issues labeled
 Each one states what is wrong, how it was measured and what counts as done.
 The two largest areas right now are below.
 
-- **The SQL frontend is much slower than the hand-written plans.** Quixote runs
-  DuckDB's unmodified TPC-H SQL with correct answers, and constant folding plus
-  tighter decimal literal sizing recently landed (#125). At scale factor 100,
-  five queries still exceed a 64 GiB budget (#118) and the rest are many times
-  slower than the plans in `benchmarks/tpch/` (#119). Closing that gap means
-  building join reordering, column pruning through joins, stronger filter
-  pushdown and tighter subquery planning.
-- **Quixote stops scaling somewhere past 32 cores.**
-  [docs/development-progress.md](docs/development-progress.md) lists the
-  queries that still leave cores idle and what has been measured so far.
+- **Closing the remaining SQL gap to hand-written plans.** Quixote runs
+  DuckDB's unmodified TPC-H SQL with correct answers and finishes all 22 SF 100
+  queries inside the 8 GiB per-query budget in 16.15 s at 64 cores (2.7 GiB
+  peak), compared with 11.97 s (2.5 GiB peak) for the hand-written plans in
+  `benchmarks/tpch/` (#119). The largest remaining gaps are Q18, Q21, Q17, and
+  Q20, along with general multi-key `GROUP BY` performance (#148).
+- **Scaling past 32 cores.**
+  [docs/development-progress.md](docs/development-progress.md) and open issues
+  (#120, #121, #151) list the queries and waits that still leave cores idle.
 
 Comment on an issue before you start, so two agents don't spend tokens on the
 same thing.

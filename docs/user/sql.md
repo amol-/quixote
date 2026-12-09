@@ -155,42 +155,60 @@ correlation, and an aggregate in a correlated subquery that reads a column of
 the outer query, such as `sum(o2.amount * customer.rate)`.
 They raise `NotImplementedError` or `ValueError`.
 
-## Current planner limits
+## Query optimizer
 
-The SQL frontend focuses on correctness first, and its optimizer is under
-active development. It passes DuckDB's unmodified TPC-H Q01 through Q22 for
-correctness, folds constant scalar expressions during binding (with bare
-integer literals sized by their significant digits in decimal arithmetic),
-prunes unused columns top-down across joins and stages, pushes `BETWEEN` and
-per-leaf `OR` predicates into Parquet pruning and SIMD range selection, runs
-metadata-only cardinality estimation with DPccp cost-based join ordering and
-build-side flipping, scopes correlated aggregate subqueries to outer keys when
-the outer side is smaller, and fuses `ORDER BY ... LIMIT` into top-K even when
-sort keys are not selected. Remaining limits include:
+The SQL frontend runs six main optimization passes:
 
-- **Early cardinality estimates and optimizer coverage.** Cost-based join
-  ordering currently relies on Parquet row-group metadata without column
-  histograms or distinct-value sketches, and complex multi-subquery plans can
-  still lag hand-written physical plans.
-- **Large-scale SQL performance and memory.** In a 64-core SF 100 diagnostic
-  snapshot at commit `6337f6b` (`eval.py --frontend sql`, 128 GiB budget,
-  measured before [#139](https://github.com/kenn-io/quixote/pull/139),
-  [#143](https://github.com/kenn-io/quixote/pull/143), and
-  [#144](https://github.com/kenn-io/quixote/pull/144) landed), all 22 queries
-  passed in 201.41 s total with 52.4 GiB peak working memory (Q17), compared
-  with 12.52 s and 2.5 GiB peak for the 22 hand-written plans. See the
-  [hand-written plans vs. SQL table](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores);
-  we will publish an updated SF 100 SQL sweep once the remaining SQL optimizer
-  PRs land. Tracked in issues
-  [#118](https://github.com/kenn-io/quixote/issues/118) and
+- **Cost-based join ordering and build-side selection.** Estimates input sizes
+  from Parquet row-group metadata and runs DPccp join enumeration to pick the
+  join tree and hash-join build sides.
+- **Whole-plan column pruning.** Drops unused columns top-down across scans,
+  joins, aggregates, and subqueries.
+- **Predicate pushdown and constant folding.** Folds constant scalar expressions
+  during binding (sizing bare integer literals by their significant digits in
+  decimal arithmetic) and pushes `BETWEEN` and per-leaf `OR` predicates into
+  Parquet pruning and SIMD range selection.
+- **Correlated subquery scoping and self-group rewrites.** Scopes correlated
+  aggregate subqueries to matching outer keys when the outer side is smaller,
+  and answers a subquery about a row's own group from the outer rows.
+- **Primary-key `GROUP BY` reduction and group-below-join.** Drops functionally
+  determined `GROUP BY` keys when a table declares a primary key, and pushes
+  grouping below key-lookup joins.
+- **Top-K fusion.** Fuses `ORDER BY ... LIMIT` into a bounded top-K operator
+  even when sort keys are not selected.
+
+In the verified SF 100 `suite.py` sweep at commit `483c304` (64 cores, default
+8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries in
+**16.15 s** (2.7 GiB peak on Q13). That is 1.87x faster than DuckDB 2.0.1
+(30.15 s), 3.23x faster than DataFusion 55.0 (52.11 s), and 3.35x faster than
+chDB 4.5.1 (54.04 s), beating all three on every query, with 18 of 22 queries
+within 1.5x of Quixote's hand-written plans (11.97 s, 2.5 GiB peak).
+
+<div class="qx-chart" markdown>
+![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-light.svg#only-light)
+![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-dark.svg#only-dark)
+</div>
+
+See the [benchmarks page](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores)
+for the per-query numbers and 1 to 64 core scaling.
+
+## Known limits
+
+- **Metadata-only cardinality estimates.** Cost-based join ordering currently
+  uses Parquet row-group metadata without column histograms or distinct-value
+  sketches.
+- **Remaining 1.35x gap to hand-written plans.** Two TPC-H queries remain 2x or
+  slower through SQL than hand-written plans at SF 100: Q18 (0.87 s vs. 0.35 s)
+  and Q21 (2.12 s vs. 1.03 s), with Q17 and Q20 at 1.6x, tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
 - **Thread stack depth.** Deeply nested SQL queries need about 1.5 MiB of
   stack, which exceeds the default stack size of secondary threads on macOS
   (512 KiB) and default threads on Windows (1 MiB).
 
-If you need predictable speed or tight memory bounds on large joins today,
-build the plan with the [Python](python.md) or [C++](cpp.md) API directly.
+SQL handles large multi-join workloads inside tight memory budgets. Drop down
+to the [Python](python.md) or [C++](cpp.md) plan API when you want manual
+control over join order or operator layout.
 
 ## C++
 
