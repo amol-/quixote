@@ -26,6 +26,9 @@ published to PyPI.
   normalization so nested Polars columns such as `list[str]`, structs with
   strings, `list[Categorical]` and maps with string views or dictionary keys
   import cleanly.
+- `ORDER BY` and window functions over a Parquet table are faster when the
+  rows carry a decimal column of up to 18 digits: sorting 15 million orders
+  with their total price takes about 1.8 seconds where it took about 3.2.
 - String hashing on Windows now uses a word-at-a-time 64-bit hash across
   grouping, joins, string deduplication, and spill files, and spill staging
   buffers scale to match sort frame sizes to cut spill I/O system calls.
