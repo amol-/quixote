@@ -198,8 +198,9 @@ struct ConnectionState {
   std::atomic<int64_t> statements{0};
   std::mutex mutex;  // serializes statement work and metadata on this connection
   uint64_t query_memory_limit = 0;  // also caps data buffered by BindStream
-  // Advanced by ConnectionCancel; operations started earlier observe the change.
-  std::atomic<uint64_t> cancel_epoch{0};
+  // Advanced by ConnectionCancel; operations and streams started earlier observe the change.
+  // Shared with streams, which can outlive the connection.
+  std::shared_ptr<std::atomic<uint64_t>> cancel_epoch = std::make_shared<std::atomic<uint64_t>>(0);
   // Running operations plus unfinished result streams; ConnectionCancel needs one.
   // Shared with streams, which can outlive the connection.
   std::shared_ptr<std::atomic<int64_t>> busy = std::make_shared<std::atomic<int64_t>>(0);
@@ -231,6 +232,10 @@ struct Execution {
     invalidated = true;
     if (cancel) cancel();
     Finish();
+  }
+  void CloseStream() noexcept {
+    std::lock_guard lock(mutex);
+    stream.reset();
   }
 };
 
@@ -270,9 +275,10 @@ struct StatementState {
   // Leaf lock because Apple libc++ does not implement std::atomic<std::shared_ptr<T>>.
   mutable std::mutex active_mutex;
   std::shared_ptr<Execution> active;
+  std::atomic<bool> executing{false};         // StatementExecuteQuery loop in progress
   std::atomic<bool> ddl_running{false};       // cancelled through the session
   std::atomic<bool> binding{false};           // BindStream or ingest in progress
-  std::atomic<bool> cancel_requested{false};  // checked by binding and ingest
+  std::atomic<bool> cancel_requested{false};  // checked by binding, ingest, and script execution
 
   std::shared_ptr<Execution> LoadActive() const noexcept {
     std::lock_guard lock(active_mutex);
@@ -301,7 +307,7 @@ struct Operation {
   // The epoch is read before busy is raised, so a ConnectionCancel that sees this
   // operation also advances the epoch past it.
   Operation(StatementState& st, std::atomic<bool>& flag)
-      : st(st), flag(flag), epoch(st.connection->cancel_epoch.load()) {
+      : st(st), flag(flag), epoch(st.connection->cancel_epoch->load()) {
     st.cancel_requested = false;
     flag = true;
     ++*st.connection->busy;
@@ -311,10 +317,16 @@ struct Operation {
     --*st.connection->busy;
   }
   // StatementCancel, or ConnectionCancel since this operation started.
-  bool Cancelled() const { return st.cancel_requested || st.connection->cancel_epoch.load() != epoch; }
+  bool Cancelled() const { return st.cancel_requested || st.connection->cancel_epoch->load() != epoch; }
   StatementState& st;
   std::atomic<bool>& flag;
   uint64_t epoch;
+};
+
+struct ScopedFlag {
+  explicit ScopedFlag(std::atomic<bool>& flag) : flag(flag) { flag = true; }
+  ~ScopedFlag() { flag = false; }
+  std::atomic<bool>& flag;
 };
 
 template <class T>
@@ -475,15 +487,16 @@ void ExportMaterialized(ArrowArrayStream inner, Schema schema, StatementState& s
   out->private_data = state.release();
 }
 
-std::shared_ptr<Execution> StartStream(const Query& query, const std::shared_ptr<std::atomic<int64_t>>& busy,
+std::shared_ptr<Execution> StartStream(const Query& query, const ConnectionState& conn, uint64_t cancel_epoch,
                                        ExecutionOptions options = {}) {
   auto execution = std::make_shared<Execution>();
   execution->schema = query.schema();
-  auto stream = query.Stream(options);
+  auto stream = detail::QueryAccess::StartStream(
+      query, options, [epoch = conn.cancel_epoch, cancel_epoch] { return epoch->load() != cancel_epoch; });
   execution->cancel = detail::QueryAccess::CancelHandle(stream);
   execution->stream.emplace(std::move(stream));
-  execution->busy = busy;
-  ++*busy;
+  execution->busy = conn.busy;
+  ++*conn.busy;
   return execution;
 }
 
@@ -496,7 +509,10 @@ void Drain(Execution& execution) {
   } done{execution};
   std::lock_guard lock(execution.mutex);
   while (!execution.invalidated && execution.stream && execution.stream->Next()) {}
-  if (execution.invalidated) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+  if (execution.invalidated) {
+    execution.stream.reset();
+    Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -1022,77 +1038,106 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     return;
   }
   auto& session = *st.connection->session;
-  const auto& statements = Parsed(st);
-  const auto param_rows = BoundParamRows(st, statements.back());
-  if (param_rows.empty()) {
-    if (out) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound parameters have no rows");
-    if (rows_affected) *rows_affected = 0;
-    return;
-  }
-  if (out && param_rows.size() > 1 && std::holds_alternative<sql::ExplainAst>(statements.back().body))
-    Fail(ADBC_STATUS_NOT_IMPLEMENTED, "EXPLAIN cannot run for several rows of bound parameters");
-  if (out && param_rows.size() > 1 && ProducesRows(statements.back())) {
-    // A query runs once per bound row; its results arrive in row order as one stream.
-    if (statements.size() != 1)
-      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a script cannot return a result set for several rows of bound parameters");
-    std::vector<Query> parts;
-    parts.reserve(param_rows.size());
-    for (const auto& params : param_rows) parts.push_back(sql::PlanStatement(session, statements.front(), {}, params));
-    auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), st.connection->busy);
-    st.SetActive(execution);
-    ExportExecution(st.LoadActive(), out);
-    return;
-  }
-
   int64_t affected = 0;
   bool any_count = false;
+  size_t param_row_count = 0;
   // The last statement's result when it is not a query stream: built here, so that
   // nothing can fail after a DDL statement has taken effect.
   std::optional<Table> plan;
   std::optional<std::optional<int64_t>> count;
   const std::map<std::string, Query> no_tables;
-  for (const auto& params : param_rows) {
-    for (size_t i = 0; i < statements.size(); ++i) {
-      const auto& stmt = statements[i];
-      const bool last = i + 1 == statements.size();
-      if (ProducesRows(stmt)) {
-        // Queries run as this statement's own stream, so StatementCancel stops only them.
-        auto execution = StartStream(sql::PlanStatement(session, stmt, no_tables, params), st.connection->busy);
-        st.SetActive(execution);
-        if (!(last && out)) Drain(*execution);
-        continue;
+  {
+    Operation execution_op(st, st.executing);
+    auto cancelled = [&] { return execution_op.Cancelled(); };
+    if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+    const auto& statements = Parsed(st);
+    if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+    const auto param_rows = BoundParamRows(st, statements.back());
+    if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+    param_row_count = param_rows.size();
+    if (param_rows.empty()) {
+      if (out) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound parameters have no rows");
+      if (rows_affected) *rows_affected = 0;
+      return;
+    }
+    if (out && param_rows.size() > 1 && std::holds_alternative<sql::ExplainAst>(statements.back().body))
+      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "EXPLAIN cannot run for several rows of bound parameters");
+    if (out && param_rows.size() > 1 && ProducesRows(statements.back())) {
+      // A query runs once per bound row; its results arrive in row order as one stream.
+      if (statements.size() != 1)
+        Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a script cannot return a result set for several rows of bound parameters");
+      std::vector<Query> parts;
+      parts.reserve(param_rows.size());
+      for (const auto& params : param_rows) {
+        if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+        parts.push_back(sql::PlanStatement(session, statements.front(), {}, params));
       }
-      if (const auto* explain = std::get_if<sql::ExplainAst>(&stmt.body); explain && explain->analyze) {
-        // The profiled query is this statement's own stream too.
-        const Query planned = sql::PlanExplained(session, stmt, no_tables, params);
-        ExecutionOptions options;
-        options.profile = true;
-        auto execution = StartStream(planned, st.connection->busy, options);
-        st.SetActive(execution);
-        Drain(*execution);
-        if (last && out) plan = sql::ExplainAnalyzeResult(planned, execution->stream->profile());
-        continue;
+      if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+      auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), *st.connection, execution_op.epoch);
+      st.SetActive(execution);
+      if (cancelled()) {
+        st.InvalidateActive();
+        execution->CloseStream();
+        Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
       }
-      SqlExecutionResult result;
-      {
-        // DDL collects inside the SQL layer; StatementCancel reaches it via both the
-        // session and the operation cancellation token checked during planning and publication.
-        Operation operation(st, st.ddl_running);
-        result = sql::ExecuteStatement(session, stmt, no_tables, {}, params,
-                                       [&] { return operation.Cancelled(); });
-        if (!last && operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+    } else {
+      for (const auto& params : param_rows) {
+        for (size_t i = 0; i < statements.size(); ++i) {
+          if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+          const auto& stmt = statements[i];
+          const bool last = i + 1 == statements.size();
+          if (ProducesRows(stmt)) {
+            // Queries run as this statement's own stream, so StatementCancel stops only them.
+            const Query planned = sql::PlanStatement(session, stmt, no_tables, params);
+            if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+            auto execution = StartStream(planned, *st.connection, execution_op.epoch);
+            st.SetActive(execution);
+            if (cancelled()) {
+              st.InvalidateActive();
+              execution->CloseStream();
+              Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+            }
+            if (!(last && out)) Drain(*execution);
+            continue;
+          }
+          if (const auto* explain = std::get_if<sql::ExplainAst>(&stmt.body); explain && explain->analyze) {
+            // The profiled query is this statement's own stream too.
+            const Query planned = sql::PlanExplained(session, stmt, no_tables, params);
+            if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+            ExecutionOptions options;
+            options.profile = true;
+            auto execution = StartStream(planned, *st.connection, execution_op.epoch, options);
+            st.SetActive(execution);
+            if (cancelled()) {
+              st.InvalidateActive();
+              execution->CloseStream();
+              Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+            }
+            Drain(*execution);
+            if (last && out) plan = sql::ExplainAnalyzeResult(planned, execution->stream->profile());
+            continue;
+          }
+          SqlExecutionResult result;
+          {
+            // DDL collects inside the SQL layer; StatementCancel reaches it via both the
+            // session and the operation cancellation token checked during planning,
+            // collection startup, and publication.
+            ScopedFlag ddl(st.ddl_running);
+            result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled);
+          }
+          if (result.rows_affected >= 0) {
+            affected += result.rows_affected;
+            any_count = true;
+          }
+          // As DuckDB does, a statement without result rows returns a Count column: one
+          // row with the affected row count when known (CREATE TABLE AS), else none.
+          if (last && out) count = result.rows_affected >= 0 ? std::optional<int64_t>(result.rows_affected) : std::nullopt;
+        }
       }
-      if (result.rows_affected >= 0) {
-        affected += result.rows_affected;
-        any_count = true;
-      }
-      // As DuckDB does, a statement without result rows returns a Count column: one
-      // row with the affected row count when known (CREATE TABLE AS), else none.
-      if (last && out) count = result.rows_affected >= 0 ? std::optional<int64_t>(result.rows_affected) : std::nullopt;
     }
   }
   // Several bound rows (INSERT ... VALUES (?, ?)) report one Count: their total.
-  if (count && param_rows.size() > 1) count = any_count ? std::optional<int64_t>(affected) : std::nullopt;
+  if (count && param_row_count > 1) count = any_count ? std::optional<int64_t>(affected) : std::nullopt;
   if (out) {
     if (plan) {
       ArrowArrayStream inner{};
@@ -1304,6 +1349,7 @@ AdbcStatusCode QxConnectionRelease(AdbcConnection* connection, AdbcError* error)
     auto* conn = Get<ConnectionState>(connection ? connection->private_data : nullptr, "connection");
     if (conn->statements.load() > 0) Fail(ADBC_STATUS_INVALID_STATE, "connection still has open statements");
     if (conn->session) {
+      ++*conn->cancel_epoch;
       conn->session->Cancel();
       conn->session->Close();
       conn->session.reset();
@@ -1318,7 +1364,7 @@ AdbcStatusCode QxConnectionCancel(AdbcConnection* connection, AdbcError* error) 
   return Guard(error, [&] {
     auto* conn = Live(connection);
     if (conn->busy->load() == 0) Fail(ADBC_STATUS_INVALID_STATE, "connection has no operation to cancel");
-    ++conn->cancel_epoch;  // stops binding and ingest, which run outside the session
+    ++*conn->cancel_epoch;  // stops binding, ingest, and stream retries outside the session
     conn->session->Cancel();
   });
 }
@@ -1674,6 +1720,12 @@ AdbcStatusCode QxStatementCancel(AdbcStatement* statement, AdbcError* error) {
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
     bool cancelled = false;
+    // Set cancel_requested before inspecting active/ddl_running so ExecuteQuery
+    // cannot publish a new stream or start a DDL collection without seeing it.
+    if (st->executing) {
+      st->cancel_requested = true;
+      cancelled = true;
+    }
     // An unfinished result stream (or synchronous query) of this statement only.
     if (auto active = st->LoadActive(); active && !active->done) {
       active->Invalidate();
