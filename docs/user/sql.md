@@ -164,7 +164,12 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 
 ### Numbers and casts
 
-- `/` returns a floating-point result.
+- `/` returns a floating-point result. `//` performs truncating integer division
+  on integers (raising on zero or signed-minimum overflow) and floating-point
+  division with a zero check on floats and decimals, matching DuckDB.
+- One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
+  `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
+  `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
 - `SUM` of signed integers returns `int64`, not a decimal.
 - `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
