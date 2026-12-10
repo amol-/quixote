@@ -162,23 +162,6 @@ struct ShortStringSet {
   }
 };
 
-// March-based Gregorian eras have 146097 days. Use wide day arithmetic
-// because Date32 extends beyond std::chrono::year's representable range.
-struct CivilDate { int64_t year, month, day; };
-
-CivilDate GregorianDate(int64_t days) {
-  const auto z = days + 719468;
-  const auto era = (z >= 0 ? z : z - 146096) / 146097;
-  // The day within a 400-year era is always in [0, 146096].
-  const auto day = static_cast<uint32_t>(z - era * 146097);
-  const auto year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
-  const auto ordinal = day - (365 * year + year / 4 - year / 100);
-  const auto march_month = (5 * ordinal + 2) / 153;
-  return {era * 400 + year + (ordinal >= 306),
-          static_cast<int>(march_month) + (march_month < 10 ? 3 : -9),
-          ordinal - (153 * march_month + 2) / 5 + 1};
-}
-
 // From January 1901 through December 2100 the starts of successive
 // years follow a four-year cycle. The omitted leap day in 2100 changes
 // the start of 2101, which is outside this interval.
@@ -214,10 +197,6 @@ void ExtractYears(const Vector& dates, std::span<int64_t> years) {
 }
 
 constexpr int64_t day_us = 86400LL * 1000000;
-
-int64_t FloorQuotient(int64_t value, int64_t divisor) {
-  return value / divisor - (value % divisor < 0);
-}
 
 // Ticks per day of a Timestamp, Date64 or Date32 value.
 int64_t TicksPerDay(const Type& type) {
@@ -518,6 +497,18 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           float value{};
           failed = !ParseFloat32(text_at(row), out.building, value);
           out.values[row] = std::bit_cast<int32_t>(value);
+          break;
+        }
+        case Op::FormatTemporal: {
+          char buf[96];
+          const size_t n = FormatTemporal(static_cast<int64_t>(ReadLane(left, row)), expr.left->type, buf);
+          out.strings[row] = out.built.Copy({buf, n});
+          break;
+        }
+        case Op::ParseTemporal: {
+          int64_t val = 0;
+          failed = !ParseTemporal(text_at(row), expr.type, val);
+          if (!failed) out.values[row] = val;
           break;
         }
         case Op::Year: case Op::Month: case Op::Day: {

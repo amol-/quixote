@@ -79,6 +79,8 @@ enum class Op {
   FormatFloat32,
   ParseInteger,
   FormatInteger,
+  ParseTemporal,
+  FormatTemporal,
   CountDistinct,
   StddevSamp,
   StddevPop,
@@ -109,6 +111,7 @@ inline bool OwnsStringBytes(Op op) {
     case Op::RegexpReplace:
     case Op::FormatInteger:
     case Op::FormatFloat32:
+    case Op::FormatTemporal:
     case Op::Lower:
     case Op::Upper:
     case Op::Concat:
@@ -123,6 +126,7 @@ inline bool CanFailOnARow(Op op) {
   switch (op) {
     case Op::ParseInteger:
     case Op::ParseFloat32:
+    case Op::ParseTemporal:
     case Op::DateAddDays:
     case Op::DateTrunc:
     case Op::Abs:
