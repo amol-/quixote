@@ -1661,6 +1661,13 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         return;
       }
       if (ast.kind == ExprKind::Column && ast.physical.empty()) {
+        if (ast.qualifier.empty() && !ast.flag) {
+          const auto folded = detail::FoldAscii(ast.text);
+          if ((folded == "current_date" || folded == "current_timestamp") &&
+              !ResolveColumn(pre_cols, "", ast.text, ast.pos, true)) {
+            return;
+          }
+        }
         Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
                           "' must appear in the GROUP BY clause or be used in an aggregate function");
       }
@@ -2013,9 +2020,11 @@ TableResolver CachedResolver(const TableResolver& resolver) {
 Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
                     const std::vector<BoundParam>& params,
-                    const TableResolver& resolver) {
+                    const TableResolver& resolver,
+                    std::optional<int64_t> statement_time_us) {
   const auto cached = CachedResolver(resolver);
   PlannerState st{session, tables, params};
+  if (statement_time_us) st.statement_time_us = *statement_time_us;
   st.table_resolver = cached ? &cached : nullptr;
   if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
     return PlanQuery(st, *q).query;
@@ -2562,7 +2571,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     ExecutionOptions options,
                                     const std::vector<BoundParam>& params,
                                     const std::function<bool()>& cancelled,
-                                    const TableResolver& resolver) {
+                                    const TableResolver& resolver,
+                                    std::optional<int64_t> statement_time_us) {
   auto check_cancelled = [&] {
     if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
   };
@@ -2580,7 +2590,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   if (std::holds_alternative<QueryAst>(stmt.body) ||
       std::holds_alternative<ShowTablesAst>(stmt.body) ||
       std::holds_alternative<DescribeAst>(stmt.body)) {
-    Query q = PlanStatement(session, stmt, tables, params, resolver);
+    Query q = PlanStatement(session, stmt, tables, params, resolver, statement_time_us);
     return {collect(q, options), -1};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
@@ -2647,6 +2657,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     std::optional<Table> table;
     if (ct->query) {
       PlannerState st{session, tables, params};
+      if (statement_time_us) st.statement_time_us = *statement_time_us;
       st.table_resolver = active_resolver;
       Query planned = PlanQuery(st, *ct->query).query;
       table = collect(planned, options);
@@ -2681,6 +2692,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     const Query numbered = session.FromTable(collect(PlanQuery(number_state, prepared.numbered).query, options));
     int64_t affected = static_cast<int64_t>(read.num_rows());  // UPDATE without WHERE changes every row
     PlannerState st{session, tables, params};
+    if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
     st.rewrite_source = numbered;
     Query planned = PlanQuery(st, prepared.rows).query;
@@ -2711,6 +2723,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 
   if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
     PlannerState st{session, tables, params};
+    if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
     PreparedInsert prepared = PrepareInsert(*cat, st, *ins);
     std::optional<Table> rows;
@@ -2757,6 +2770,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
       Fail(cp->pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
     }
     PlannerState st{session, tables, params};
+    if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
     Query planned = PlanQuery(st, *cp->query).query;
     check_cancelled();

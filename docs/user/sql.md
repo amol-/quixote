@@ -182,6 +182,18 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   timestamps). Casting a zoned timestamp to `VARCHAR` formats in UTC with `+00`.
   Comparing a `DATE` or `TIMESTAMP` column with a `VARCHAR` column requires an
   explicit `CAST` (quoted string literals still coerce directly).
+- `current_date` (`today()`, `current_date()`) returns the UTC `DATE` and
+  `current_timestamp` (`now()`) returns the UTC `TIMESTAMPTZ` (microseconds).
+  The instant is captured once when a statement is planned, so every call in
+  one statement returns the same value and collecting the same `Query` object
+  again repeats it (querying a `VIEW` or calling `sql()` again captures a fresh
+  instant). Unquoted `current_date` and `current_timestamp` resolve to a column
+  or alias of that name when one is in scope, matching DuckDB.
+
+Not supported yet: unquoted columns or aliases named `current_date` or
+`current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
+post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
+so they never fall back to the clock).
 
 ### Strings and patterns
 

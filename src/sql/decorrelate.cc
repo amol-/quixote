@@ -129,10 +129,32 @@ int64_t NegateIntervalCount(int64_t cnt, Position pos) {
   return -cnt;
 }
 
-bool TryExtractConstDate(const ExprAst& ast, std::chrono::sys_days& out) {
+bool IsNiladicCurrentDate(const ExprAst& ast) {
+  return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty() && !ast.flag &&
+         detail::FoldAscii(ast.text) == "current_date";
+}
+
+bool IsNiladicCurrentTimestamp(const ExprAst& ast) {
+  return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty() && !ast.flag &&
+         detail::FoldAscii(ast.text) == "current_timestamp";
+}
+
+bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& cols,
+                         const ExprAst& ast, std::chrono::sys_days& out) {
   if (ast.kind == ExprKind::Date) {
     out = ParseIsoDate(ast.text, ast.pos);
     return true;
+  }
+  if (IsNiladicCurrentDate(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
+    out = st.StatementDate();
+    return true;
+  }
+  if (ast.kind == ExprKind::Call && ast.args.empty()) {
+    const auto fn = detail::FoldAscii(ast.text);
+    if (fn == "current_date" || fn == "today") {
+      out = st.StatementDate();
+      return true;
+    }
   }
   if (ast.kind == ExprKind::Cast && ast.args.size() == 1) {
     const auto tn = detail::FoldAscii(ast.text);
@@ -143,13 +165,13 @@ bool TryExtractConstDate(const ExprAst& ast, std::chrono::sys_days& out) {
   }
   if (ast.kind == ExprKind::Binary && (ast.text == "+" || ast.text == "-") && ast.args.size() == 2) {
     std::chrono::sys_days base;
-    if (TryExtractConstDate(ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
+    if (TryExtractConstDate(st, cols, ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
       int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
       if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
       out = AddIntervalToDate(base, cnt, ast.args[1].text, ast.pos);
       return true;
     }
-    if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstDate(ast.args[1], base)) {
+    if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstDate(st, cols, ast.args[1], base)) {
       const int64_t cnt = ParseSqlInt64(ast.args[0].extra, ast.args[0].pos);
       out = AddIntervalToDate(base, cnt, ast.args[0].text, ast.pos);
       return true;
@@ -167,7 +189,8 @@ struct ConstTimestamp {
 
 // A constant timestamp expression (literal, cast string or +/- INTERVAL) folded at plan
 // time. Literals with more than six fraction digits keep their nanoseconds in `extra`.
-bool TryExtractConstTimestamp(const ExprAst& ast, ConstTimestamp& out) {
+bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRef>& cols,
+                              const ExprAst& ast, ConstTimestamp& out) {
   const auto literal = [&](std::string_view text, Position pos, bool utc, bool naive) {
     const auto parts = ParseIsoTimestampParts(text, pos);
     const int64_t seconds = naive ? parts.seconds + parts.offset_seconds : parts.seconds;
@@ -180,6 +203,14 @@ bool TryExtractConstTimestamp(const ExprAst& ast, ConstTimestamp& out) {
   };
   if (ast.kind == ExprKind::Timestamp) {
     literal(ast.text, ast.pos, ast.flag, ast.flag2);
+    return true;
+  }
+  if (IsNiladicCurrentTimestamp(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
+    out = ConstTimestamp{TimestampValue{st.statement_time_us, true}};
+    return true;
+  }
+  if (ast.kind == ExprKind::Call && ast.args.empty() && detail::FoldAscii(ast.text) == "now") {
+    out = ConstTimestamp{TimestampValue{st.statement_time_us, true}};
     return true;
   }
   if (ast.kind == ExprKind::Cast && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
@@ -213,14 +244,14 @@ bool TryExtractConstTimestamp(const ExprAst& ast, ConstTimestamp& out) {
   }
   if (ast.kind == ExprKind::Binary && (ast.text == "+" || ast.text == "-") && ast.args.size() == 2) {
     ConstTimestamp base;
-    if (TryExtractConstTimestamp(ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
+    if (TryExtractConstTimestamp(st, cols, ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
       int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
       if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
       out = base;
       out.value = AddIntervalToTimestamp(base.value, cnt, ast.args[1].text, ast.pos);
       return true;
     }
-    if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstTimestamp(ast.args[1], base)) {
+    if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstTimestamp(st, cols, ast.args[1], base)) {
       const int64_t cnt = ParseSqlInt64(ast.args[0].extra, ast.args[0].pos);
       out = base;
       out.value = AddIntervalToTimestamp(base.value, cnt, ast.args[0].text, ast.pos);
@@ -521,7 +552,8 @@ bool ContainsSubquery(const ExprAst& ast) {
 }
 
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
-  if (a.kind != b.kind || a.flag != b.flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
+  const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
+  if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra) {
     return false;
   }
@@ -1273,6 +1305,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
               }
             }
           }
+        } else {
+          if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
+          if (IsNiladicCurrentTimestamp(ast))
+            return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
         }
         Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
                           "' must appear in the GROUP BY clause or be used in an aggregate function");
@@ -1293,6 +1329,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
       }
       if (!c) {
+        if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
+        if (IsNiladicCurrentTimestamp(ast))
+          return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
         // Trigger exact diagnostic (ambiguous vs unknown).
         (void)ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, false);
       }
@@ -1417,9 +1456,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if ((op == "+" || op == "-") &&
           (ast.args[0].kind == ExprKind::Interval || ast.args[1].kind == ExprKind::Interval)) {
         std::chrono::sys_days cdate;
-        if (TryExtractConstDate(ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
+        if (TryExtractConstDate(st, cols, ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
         ConstTimestamp cts;
-        if (TryExtractConstTimestamp(ast, cts)) return ConstTimestampValue(cts, ast.pos);
+        if (TryExtractConstTimestamp(st, cols, ast, cts)) return ConstTimestampValue(cts, ast.pos);
         const bool lhs_intv = ast.args[0].kind == ExprKind::Interval;
         if (lhs_intv && op == "-") Fail(ast.pos, "cannot subtract DATE from INTERVAL");
         const auto& intv = lhs_intv ? ast.args[0] : ast.args[1];
@@ -1439,9 +1478,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       // Check folded constant DATE/TIMESTAMP +/- INTERVAL even if nested
       if (op == "+" || op == "-") {
         std::chrono::sys_days cdate;
-        if (TryExtractConstDate(ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
+        if (TryExtractConstDate(st, cols, ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
         ConstTimestamp cts;
-        if (TryExtractConstTimestamp(ast, cts)) return ConstTimestampValue(cts, ast.pos);
+        if (TryExtractConstTimestamp(st, cols, ast, cts)) return ConstTimestampValue(cts, ast.pos);
       }
 
       auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
@@ -1925,6 +1964,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
 
       // Date / time functions
+      if (fn == "current_date" || fn == "today") {
+        if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
+        return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
+      }
+      if (fn == "now") {
+        if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
+        return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+      }
       if (fn == "year" || fn == "month" || fn == "day" || fn == "hour" || fn == "minute" || fn == "second") {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         const Type def_t = (fn == "hour" || fn == "minute" || fn == "second") ? Type::TimestampUs() : Type::Date32;

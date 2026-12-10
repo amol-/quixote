@@ -1615,6 +1615,7 @@ class Parser {
       col.kind = ExprKind::Column;
       col.pos = p;
       col.text = name;
+      col.flag = quoted;
       return col;
     }
     Fail(p, "unexpected token in expression: " + Describe(t));

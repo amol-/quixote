@@ -348,3 +348,156 @@ def test_temporal_casts_and_comparisons_match_duckdb():
             got_c = pa.table(session.sql(cast_sql).collect())
             assert got_c["v"].type == want_type, cast_sql
             assert got_c["v"].to_pylist() == [want_val], cast_sql
+
+
+def test_current_date_and_timestamp():
+    import datetime
+    import duckdb
+
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.execute("SET TimeZone = 'UTC'")
+        before = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) - datetime.timedelta(seconds=1)
+        out = pa.table(session.sql(
+            "SELECT current_date AS cd, today() AS td, current_date() AS cd2,"
+            " current_timestamp AS ct, now() AS nw,"
+            " current_date = today() AS d_eq, current_timestamp = now() AS ts_eq"
+        ).collect())
+        after = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=1)
+
+        duck_types = db.sql(
+            "SELECT current_date AS cd, today() AS td, current_date() AS cd2,"
+            " current_timestamp AS ct, now() AS nw"
+        ).to_arrow_table().schema.types
+        assert out.schema.types[:5] == duck_types
+        row = out.to_pylist()[0]
+        assert row["d_eq"] is True and row["ts_eq"] is True
+        assert row["cd"] == row["td"] == row["cd2"] == row["ct"].date()
+        assert row["ct"] == row["nw"]
+        assert before <= row["ct"] <= after
+
+        # Statement consistency across batches, CTEs, subqueries, UNION, and views.
+        b1 = pa.record_batch({"k": pa.array([1, 2, 3], pa.int32())})
+        b2 = pa.record_batch({"k": pa.array([4, 5, 6], pa.int32())})
+        session.register("nums", pa.Table.from_batches([b1, b2]))
+        session.execute("CREATE VIEW v_now AS SELECT now() AS ts, current_date AS d")
+        cons = pa.table(session.sql("""
+            WITH c AS (SELECT now() AS cts, current_date AS cd)
+            SELECT
+                count(DISTINCT now()) AS distinct_now,
+                count(DISTINCT current_date) AS distinct_cd,
+                sum(CASE WHEN now() = current_timestamp THEN 1 ELSE 0 END) AS all_ts_eq,
+                sum(CASE WHEN current_date = today() THEN 1 ELSE 0 END) AS all_d_eq,
+                sum(CASE WHEN now() = c.cts THEN 1 ELSE 0 END) AS cte_eq,
+                sum(CASE WHEN now() = v_now.ts THEN 1 ELSE 0 END) AS view_ts_eq,
+                sum(CASE WHEN current_date = v_now.d THEN 1 ELSE 0 END) AS view_d_eq,
+                sum(CASE WHEN year(now()) = year(current_date)
+                              AND month(now()) = month(current_date)
+                              AND day(now()) = day(current_date) THEN 1 ELSE 0 END) AS utc_parts_eq
+            FROM nums CROSS JOIN c CROSS JOIN v_now
+        """).collect()).to_pylist()[0]
+        assert cons == {
+            "distinct_now": 1,
+            "distinct_cd": 1,
+            "all_ts_eq": 6,
+            "all_d_eq": 6,
+            "cte_eq": 6,
+            "view_ts_eq": 6,
+            "view_d_eq": 6,
+            "utc_parts_eq": 6,
+        }
+        # Scalar subquery and UNION ALL also see the exact same statement instant.
+        sub_eq = pa.table(session.sql(
+            "SELECT now() = (SELECT now()) AS sq_eq,"
+            " (SELECT count(DISTINCT ts) FROM (SELECT now() AS ts UNION ALL SELECT current_timestamp AS ts) u) AS u_cnt"
+        ).collect()).to_pylist()[0]
+        assert sub_eq == {"sq_eq": True, "u_cnt": 1}
+
+        # Works with intervals (including month/year folding), arithmetic, aggregates, and empty input.
+        arith = pa.table(session.sql(
+            "SELECT (current_date + INTERVAL '1' MONTH) AS next_m,"
+            " (INTERVAL '1' YEAR + today()) AS next_y,"
+            " (current_date + 7) - today() AS int_delta,"
+            " (now() + INTERVAL '1' HOUR) - INTERVAL '1' HOUR = current_timestamp AS ts_rt,"
+            " count(*) AS cnt, current_date AS cd, now() AS nw FROM nums"
+        ).collect()).to_pylist()[0]
+        expected_m = db.sql(f"SELECT CAST(DATE '{arith['cd']}' + INTERVAL '1' MONTH AS DATE)").fetchall()[0][0]
+        expected_y = db.sql(f"SELECT CAST(DATE '{arith['cd']}' + INTERVAL '1' YEAR AS DATE)").fetchall()[0][0]
+        assert arith["next_m"] == expected_m
+        assert arith["next_y"] == expected_y
+        assert arith["int_delta"] == 7
+        assert arith["ts_rt"] is True
+        assert arith["cnt"] == 6
+
+        session.register("empty_nums", pa.table({"k": pa.array([], pa.int32())}))
+        empty_out = pa.table(session.sql("SELECT current_date AS d, now() AS ts FROM empty_nums").collect())
+        assert empty_out.num_rows == 0
+        assert empty_out.schema.types == [pa.date32(), pa.timestamp("us", tz="UTC")]
+
+        # Columns and aliases named current_date / current_timestamp take precedence over niladic functions, matching DuckDB.
+        shadow_tbl = pa.table({
+            "current_date": pa.array([42], pa.int64()),
+            "current_timestamp": pa.array([99], pa.int64()),
+        })
+        order_tbl = pa.table({"a": pa.array([3, 1, 2], pa.int64())})
+        session.register("shadow", shadow_tbl)
+        session.register("ord_t", order_tbl)
+        db.register("shadow", shadow_tbl)
+        db.register("ord_t", order_tbl)
+        for sql in [
+            "SELECT current_date, current_timestamp FROM shadow",
+            "SELECT current_date + 1 AS v FROM shadow",
+            "SELECT current_date FROM shadow WHERE current_date = 42",
+            "SELECT current_date FROM (SELECT CAST(5 AS BIGINT) AS current_date) sub",
+            "SELECT a AS current_date FROM ord_t ORDER BY current_date",
+            "SELECT a % 2 AS current_date, count(*) AS c FROM ord_t GROUP BY current_date ORDER BY current_date",
+        ]:
+            got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+
+        # Quoted "current_date" never falls back to the niladic function when no column exists.
+        with pytest.raises(ValueError, match="unknown"):
+            session.sql('SELECT "current_date" FROM ord_t').collect()
+
+        # DML (CREATE TABLE AS, INSERT, UPDATE, DELETE), EXPLAIN, DESCRIBE, and repeated Query.collect().
+        session.execute("CREATE TABLE log (id INT, d DATE, ts TIMESTAMPTZ)")
+        session.execute("INSERT INTO log VALUES (1, current_date, now()), (2, today(), current_timestamp)")
+        session.execute("UPDATE log SET d = current_date, ts = now() WHERE id = 2")
+        session.execute("DELETE FROM log WHERE d > current_date")
+        logged = pa.table(session.sql("SELECT id, d, ts FROM log ORDER BY id").collect()).to_pylist()
+        assert len(logged) == 2
+        assert logged[0]["d"] == logged[0]["ts"].date() and logged[1]["d"] == logged[1]["ts"].date()
+        assert logged[1]["ts"] >= logged[0]["ts"]
+        session.execute("CREATE TABLE snap AS SELECT current_date AS d, now() AS ts FROM nums")
+        assert pa.table(session.sql("SELECT count(DISTINCT ts) AS n FROM snap").collect())["n"].to_pylist() == [1]
+        assert pa.table(session.sql("EXPLAIN SELECT current_date, now()").collect()).num_rows >= 1
+        assert pa.table(session.sql("DESCRIBE snap").collect()).num_rows == 2
+
+        lazy_q = session.sql("SELECT now() AS ts")
+        assert pa.table(lazy_q.collect())["ts"].to_pylist() == pa.table(lazy_q.collect())["ts"].to_pylist()
+
+        # Quoted vs unquoted ordinary columns remain structurally equal in GROUP BY and DISTINCT ORDER BY.
+        for eq_sql in [
+            'SELECT a + 1 AS v FROM ord_t GROUP BY "a" + 1 ORDER BY 1',
+            'SELECT DISTINCT a + 1 AS v FROM ord_t ORDER BY "a" + 1',
+        ]:
+            got_e, want_e = pa.table(session.sql(eq_sql).collect()), db.sql(eq_sql).to_arrow_table()
+            assert got_e.schema.types == want_e.schema.types, eq_sql
+            assert got_e.to_pylist() == want_e.to_pylist(), eq_sql
+
+        # Multi-row ADBC bound INSERT shares one statement timestamp across all bound rows.
+        adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+        import quixote.adbc as qadbc
+        _ = adbc_dbapi
+        with qadbc.connect(db_kwargs={"quixote.cpu_threads": "2"}) as conn, conn.cursor() as cur:
+            cur.execute("CREATE TABLE adbc_log (id INT, ts TIMESTAMPTZ)")
+            cur.executemany("INSERT INTO adbc_log VALUES (?, now())", [(i,) for i in range(50)])
+            cur.execute("SELECT count(DISTINCT ts) AS n, count(*) AS c FROM adbc_log")
+            assert cur.fetch_arrow_table().to_pydict() == {"n": [1], "c": [50]}
+
+        # Passing arguments or calling current_timestamp() with parens is rejected (matches DuckDB).
+        for bad in ["SELECT now(1)", "SELECT today(1)", "SELECT current_date(1)"]:
+            with pytest.raises(ValueError):
+                session.sql(bad).collect()
+        with pytest.raises(NotImplementedError):
+            session.sql("SELECT current_timestamp()").collect()
