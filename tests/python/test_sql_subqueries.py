@@ -437,3 +437,371 @@ def test_quantified_any_all_subqueries_match_duckdb():
         three_all = s.sql(three_all_sql)
         assert three_all.explain().count("join (") == 3
         assert pa.table(three_all.collect()).to_pylist() == db.sql(three_all_sql).to_arrow_table().to_pylist()
+
+
+def test_tuple_in_subqueries_and_lists_match_duckdb():
+    import duckdb
+
+    sales = pa.table({
+        "id": pa.array([1, 2, 3, 4, 5, 6, 7, 8], pa.int64()),
+        "qty": pa.array([20, 10, 2, 5, 1, 18, 10, 4], pa.int64()),
+        "region": pa.array(["north", "north", "south", "north", None, None, "south", "east"], pa.string()),
+        "rep": pa.array(["alice", "bob", "carol", None, "alice", None, None, "dave"], pa.string()),
+        "team": pa.array(["a", "a", "b", "a", "a", "c", "b", "d"], pa.string()),
+    })
+    reps = pa.table({
+        "rep": pa.array(["alice", "alice", "carol", "erin"], pa.string()),
+        "region": pa.array(["north", "north", "south", "north"], pa.string()),
+        "team": pa.array(["a", "a", "b", "b"], pa.string()),
+        "quota": pa.array([75, 120, 100, 50], pa.int64()),
+    })
+    reps_partial_null = pa.table({
+        "rep": pa.array(["alice", None, "carol", None], pa.string()),
+        "region": pa.array(["north", "north", None, None], pa.string()),
+        "team": pa.array(["a", "a", "b", "c"], pa.string()),
+        "quota": pa.array([75, 120, 100, 50], pa.int64()),
+    })
+    reps_one_null_coord = pa.table({
+        "rep": pa.array([None], pa.string()),
+        "region": pa.array(["north"], pa.string()),
+    })
+    empty_reps = pa.table({
+        "rep": pa.array([], pa.string()),
+        "region": pa.array([], pa.string()),
+        "team": pa.array([], pa.string()),
+        "quota": pa.array([], pa.int64()),
+    })
+    empty_sales = sales.slice(0, 0)
+
+    queries = [
+        # Core example: top-level WHERE tuple IN subquery.
+        "SELECT count(*) AS n FROM sales WHERE (region, rep) IN (SELECT 'north', rep FROM reps)",
+        "SELECT id FROM sales WHERE (region, rep) IN (SELECT region, rep FROM reps) ORDER BY id",
+        "SELECT id FROM sales WHERE (region, rep) NOT IN (SELECT region, rep FROM reps) ORDER BY id",
+        # Partial-NULL 3VL hazards:
+        #   ('south', 'carol') vs ('north', NULL) -> FALSE (first coord disagrees -> NOT IN is TRUE!)
+        #   ('north', 'bob') vs ('north', NULL) -> NULL (first coord matches, second is NULL -> NOT IN is NULL!)
+        #   ('east', NULL) vs ('north', 'alice') -> FALSE (first coord disagrees -> NOT IN is TRUE!)
+        #   ('north', NULL) vs ('north', 'alice') -> NULL (first coord matches, second is NULL!)
+        "SELECT id, (region, rep) IN (SELECT region, rep FROM reps) AS m, "
+        "(region, rep) NOT IN (SELECT region, rep FROM reps) AS nm FROM sales ORDER BY id",
+        "SELECT id, (region, rep) IN (SELECT region, rep FROM reps_one_null_coord) AS m, "
+        "(region, rep) NOT IN (SELECT region, rep FROM reps_one_null_coord) AS nm FROM sales ORDER BY id",
+        "SELECT id, (region, rep) IN (SELECT region, rep FROM reps_partial_null) AS m, "
+        "(region, rep) NOT IN (SELECT region, rep FROM reps_partial_null) AS nm FROM sales ORDER BY id",
+        "SELECT id FROM sales WHERE (region, rep) NOT IN (SELECT region, rep FROM reps_one_null_coord) ORDER BY id",
+        "SELECT id FROM sales WHERE (region, rep) NOT IN (SELECT region, rep FROM reps_partial_null) ORDER BY id",
+        # Empty subquery: (NULL, NULL) IN empty is FALSE, NOT IN empty is TRUE.
+        "SELECT id, (region, rep) IN (SELECT region, rep FROM empty_reps) AS m, "
+        "(region, rep) NOT IN (SELECT region, rep FROM empty_reps) AS nm FROM sales ORDER BY id",
+        "SELECT id FROM sales WHERE (region, rep) NOT IN (SELECT region, rep FROM empty_reps) ORDER BY id",
+        # Untyped NULL in subquery column.
+        "SELECT id, (region, rep) IN (SELECT 'north', NULL FROM reps) AS m, "
+        "(region, rep) NOT IN (SELECT 'north', NULL FROM reps) AS nm FROM sales ORDER BY id",
+        # Tuple IN inside OR, NOT, CASE, SELECT.
+        "SELECT id FROM sales WHERE qty > 15 OR (region, rep) IN (SELECT 'north', rep FROM reps) ORDER BY id",
+        "SELECT id FROM sales WHERE NOT (qty > 15 OR (region, rep) IN (SELECT region, rep FROM reps_one_null_coord)) "
+        "ORDER BY id",
+        "SELECT id, CASE WHEN (region, rep) IN (SELECT region, rep FROM reps_one_null_coord) THEN 'yes' "
+        "WHEN (region, rep) NOT IN (SELECT region, rep FROM reps_one_null_coord) THEN 'no' ELSE 'null' END AS tag "
+        "FROM sales ORDER BY id",
+        # 3-element tuple IN / NOT IN with partial NULLs.
+        "SELECT id, (region, rep, team) IN (SELECT region, rep, team FROM reps_partial_null) AS m, "
+        "(region, rep, team) NOT IN (SELECT region, rep, team FROM reps_partial_null) AS nm FROM sales ORDER BY id",
+        # HAVING, GROUP BY, aggregate probes, aggregate arguments, empty outer table.
+        "SELECT team, sum(qty) AS total FROM sales GROUP BY team "
+        "HAVING (team, sum(qty)) IN (SELECT team, quota FROM reps) OR count(*) > 2 ORDER BY team NULLS LAST",
+        "SELECT team, (team, count(*)) IN (SELECT team, 2 FROM reps) AS hit FROM sales GROUP BY team "
+        "ORDER BY team NULLS LAST",
+        "SELECT sum(CASE WHEN (region, rep) IN (SELECT region, rep FROM reps) THEN qty ELSE 0 END) AS s FROM sales",
+        "SELECT id, (region, rep) IN (SELECT region, rep FROM reps) AS m FROM empty_sales ORDER BY id",
+    ]
+
+    # DuckDB 2.0.1 does not implement correlated multi-column IN; compare Quixote's correlated
+    # tuple IN / NOT IN against DuckDB evaluating the SQL-standard 3VL definition via EXISTS.
+    correlated_pairs = [
+        # Tuple IN value list uses PostgreSQL / SQL-standard 3VL (matching IN (SELECT ...)),
+        # whereas DuckDB compares tuple value lists as structs with IS NOT DISTINCT FROM on nulls.
+        (
+            "SELECT id, (region, rep) IN (('north', 'alice'), ('south', NULL)) AS m, "
+            "(region, rep) NOT IN (('north', 'alice'), ('south', NULL)) AS nm FROM sales ORDER BY id",
+            "SELECT id, (region, rep) IN (SELECT 'north', 'alice' UNION ALL SELECT 'south', NULL) AS m, "
+            "(region, rep) NOT IN (SELECT 'north', 'alice' UNION ALL SELECT 'south', NULL) AS nm FROM sales ORDER BY id",
+        ),
+        (
+            "SELECT id FROM sales s WHERE (s.region, s.rep) IN "
+            "(SELECT r.region, r.rep FROM reps r WHERE r.team = s.team) ORDER BY id",
+            "SELECT id FROM sales s WHERE EXISTS "
+            "(SELECT 1 FROM reps r WHERE r.team = s.team AND s.region = r.region AND s.rep = r.rep) ORDER BY id",
+        ),
+        (
+            "SELECT id FROM sales s WHERE (s.region, s.rep) NOT IN "
+            "(SELECT r.region, r.rep FROM reps_partial_null r WHERE r.team = s.team) ORDER BY id",
+            "SELECT id FROM sales s WHERE NOT EXISTS "
+            "(SELECT 1 FROM reps_partial_null r WHERE r.team = s.team "
+            "AND (s.region IS NULL OR r.region IS NULL OR s.region = r.region) "
+            "AND (s.rep IS NULL OR r.rep IS NULL OR s.rep = r.rep)) ORDER BY id",
+        ),
+        (
+            "SELECT id, (s.region, s.rep) IN (SELECT r.region, r.rep FROM reps_partial_null r WHERE r.team = s.team) AS m, "
+            "(s.region, s.rep) NOT IN (SELECT r.region, r.rep FROM reps_partial_null r WHERE r.team = s.team) AS nm "
+            "FROM sales s ORDER BY id",
+            "SELECT id, "
+            "CASE WHEN EXISTS (SELECT 1 FROM reps_partial_null r WHERE r.team = s.team AND s.region = r.region AND s.rep = r.rep) THEN TRUE "
+            "WHEN EXISTS (SELECT 1 FROM reps_partial_null r WHERE r.team = s.team "
+            "AND (s.region IS NULL OR r.region IS NULL OR s.region = r.region) "
+            "AND (s.rep IS NULL OR r.rep IS NULL OR s.rep = r.rep)) THEN NULL ELSE FALSE END AS m, "
+            "NOT (CASE WHEN EXISTS (SELECT 1 FROM reps_partial_null r WHERE r.team = s.team AND s.region = r.region AND s.rep = r.rep) THEN TRUE "
+            "WHEN EXISTS (SELECT 1 FROM reps_partial_null r WHERE r.team = s.team "
+            "AND (s.region IS NULL OR r.region IS NULL OR s.region = r.region) "
+            "AND (s.rep IS NULL OR r.rep IS NULL OR s.rep = r.rep)) THEN NULL ELSE FALSE END) AS nm "
+            "FROM sales s ORDER BY id",
+        ),
+        (
+            "SELECT id, (s.region, s.rep) IN "
+            "(SELECT r.region, r.rep FROM reps_partial_null r WHERE r.team = s.team AND r.quota > s.qty * 5) AS m, "
+            "(s.region, s.rep) NOT IN "
+            "(SELECT r.region, r.rep FROM reps_partial_null r WHERE r.team = s.team AND r.quota > s.qty * 5) AS nm "
+            "FROM sales s ORDER BY id",
+            "SELECT id, "
+            "CASE WHEN EXISTS (SELECT 1 FROM reps_partial_null r WHERE r.team = s.team AND r.quota > s.qty * 5 AND s.region = r.region AND s.rep = r.rep) THEN TRUE "
+            "WHEN EXISTS (SELECT 1 FROM reps_partial_null r WHERE r.team = s.team AND r.quota > s.qty * 5 "
+            "AND (s.region IS NULL OR r.region IS NULL OR s.region = r.region) "
+            "AND (s.rep IS NULL OR r.rep IS NULL OR s.rep = r.rep)) THEN NULL ELSE FALSE END AS m, "
+            "NOT (CASE WHEN EXISTS (SELECT 1 FROM reps_partial_null r WHERE r.team = s.team AND r.quota > s.qty * 5 AND s.region = r.region AND s.rep = r.rep) THEN TRUE "
+            "WHEN EXISTS (SELECT 1 FROM reps_partial_null r WHERE r.team = s.team AND r.quota > s.qty * 5 "
+            "AND (s.region IS NULL OR r.region IS NULL OR s.region = r.region) "
+            "AND (s.rep IS NULL OR r.rep IS NULL OR s.rep = r.rep)) THEN NULL ELSE FALSE END) AS nm "
+            "FROM sales s ORDER BY id",
+        ),
+        (
+            "SELECT id FROM sales s WHERE qty > 15 OR (s.region, s.rep) IN "
+            "(SELECT r.region, r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.qty * 5) ORDER BY id",
+            "SELECT id FROM sales s WHERE qty > 15 OR EXISTS "
+            "(SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.qty * 5 AND s.region = r.region AND s.rep = r.rep) ORDER BY id",
+        ),
+    ]
+
+    with make_runtime(cpu_threads=2, io_threads=1) as rt, qe.Session(rt) as s, duckdb.connect() as db:
+        for name, tbl in [("sales", sales), ("reps", reps), ("reps_partial_null", reps_partial_null),
+                          ("reps_one_null_coord", reps_one_null_coord), ("empty_reps", empty_reps),
+                          ("empty_sales", empty_sales)]:
+            s.register(name, tbl)
+            db.register(name, tbl)
+        for sql in queries:
+            got = pa.table(s.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert got.to_pylist() == want.to_pylist(), f"mismatch on: {sql}"
+        for q_sql, ref_sql in correlated_pairs:
+            got = pa.table(s.sql(q_sql).collect())
+            want = db.sql(ref_sql).to_arrow_table()
+            assert got.to_pylist() == want.to_pylist(), f"correlated mismatch on: {q_sql}"
+
+        # Tuple equality/inequality follows PostgreSQL / SQL-standard 3VL: (a, b) = (c, d) is (a = c) AND (b = d).
+        tup_eq = pa.table(s.sql(
+            "SELECT (1, NULL) = (1, 2) AS a, (9, NULL) = (1, 2) AS b, (1, 2) = (1, 2) AS c, "
+            "(1, NULL) = (1, NULL) AS d, (1, NULL) != (1, 2) AS e, (9, NULL) != (1, 2) AS f"
+        ).collect()).to_pylist()
+        assert tup_eq == [{"a": None, "b": False, "c": True, "d": None, "e": None, "f": True}]
+
+        # Tuple equality expands to element-wise AND so join/correlation key extraction works everywhere.
+        tup_join_queries = [
+            (
+                "SELECT s.id, r.quota FROM sales s, reps r WHERE (s.region, s.rep) = (r.region, r.rep) "
+                "ORDER BY s.id, r.quota",
+                "SELECT s.id, r.quota FROM sales s, reps r WHERE s.region = r.region AND s.rep = r.rep "
+                "ORDER BY s.id, r.quota",
+            ),
+            (
+                "SELECT s.id, r.quota FROM sales s JOIN reps r ON (s.region, s.rep) = (r.region, r.rep) "
+                "ORDER BY s.id, r.quota",
+                "SELECT s.id, r.quota FROM sales s JOIN reps r ON s.region = r.region AND s.rep = r.rep "
+                "ORDER BY s.id, r.quota",
+            ),
+            (
+                "SELECT s.id, r.quota FROM sales s LEFT JOIN reps r ON (s.region, s.rep) = (r.region, r.rep) "
+                "ORDER BY s.id, r.quota NULLS LAST",
+                "SELECT s.id, r.quota FROM sales s LEFT JOIN reps r ON s.region = r.region AND s.rep = r.rep "
+                "ORDER BY s.id, r.quota NULLS LAST",
+            ),
+            (
+                "SELECT s.id FROM sales s WHERE EXISTS "
+                "(SELECT 1 FROM reps r WHERE (r.region, r.rep) = (s.region, s.rep)) ORDER BY s.id",
+                "SELECT s.id FROM sales s WHERE EXISTS "
+                "(SELECT 1 FROM reps r WHERE r.region = s.region AND r.rep = s.rep) ORDER BY s.id",
+            ),
+            (
+                "SELECT s.id, (SELECT max(r.quota) FROM reps r WHERE (r.region, r.rep) = (s.region, s.rep)) AS mq "
+                "FROM sales s ORDER BY s.id",
+                "SELECT s.id, (SELECT max(r.quota) FROM reps r WHERE r.region = s.region AND r.rep = s.rep) AS mq "
+                "FROM sales s ORDER BY s.id",
+            ),
+            (
+                "SELECT s.id FROM sales s WHERE (s.region, s.rep) IN "
+                "(SELECT r.region, r.rep FROM reps r WHERE (r.team, r.region) = (s.team, s.region)) ORDER BY s.id",
+                "SELECT s.id FROM sales s WHERE EXISTS "
+                "(SELECT 1 FROM reps r WHERE r.team = s.team AND r.region = s.region "
+                "AND s.region = r.region AND s.rep = r.rep) ORDER BY s.id",
+            ),
+        ]
+        for q_sql, ref_sql in tup_join_queries:
+            q_plan = s.sql(q_sql)
+            assert "cross join" not in q_plan.explain().lower(), f"unexpected cross join for: {q_sql}"
+            assert pa.table(q_plan.collect()).to_pylist() == db.sql(ref_sql).to_arrow_table().to_pylist(), (
+                f"tuple join mismatch on: {q_sql}"
+            )
+
+        # Tuple whose first element is a scalar subquery, parenthesized expressions starting with
+        # scalar subqueries, IN-lists of scalar subqueries, and parenthesized UNION queries.
+        paren_subq_queries = [
+            "SELECT id FROM sales WHERE ((SELECT max(region) FROM reps), rep) IN (SELECT region, rep FROM reps) ORDER BY id",
+            "SELECT ((SELECT 1) + 2) AS v",
+            "SELECT id FROM sales WHERE id IN ((SELECT 1), (SELECT 3)) ORDER BY id",
+            "SELECT id FROM sales WHERE region IN ((SELECT 'north') UNION (SELECT 'south')) ORDER BY id",
+        ]
+        for sql in paren_subq_queries:
+            assert pa.table(s.sql(sql).collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), (
+                f"paren subquery mismatch on: {sql}"
+            )
+        assert pa.table(s.sql(
+            "SELECT id FROM sales WHERE ((SELECT 'north'), rep) IN (('north', 'alice'), ('south', 'carol')) ORDER BY id"
+        ).collect()).to_pylist() == [{"id": 1}, {"id": 5}]
+
+        # Swapped-join paths (small outer vs larger inner) for tuple IN / NOT IN.
+        small_outer = pa.table({
+            "id": pa.array([1, 2, 3], pa.int64()),
+            "region": pa.array(["north", "south", None], pa.string()),
+            "rep": pa.array(["r1", None, "r99"], pa.string()),
+            "team": pa.array(["a", "b", "c"], pa.string()),
+        })
+        large_inner = pa.table({
+            "region": pa.array(["north" if i % 2 == 0 else None for i in range(30)], pa.string()),
+            "rep": pa.array([f"r{i}" if i % 5 != 0 else None for i in range(30)], pa.string()),
+            "team": pa.array(["a" if i % 2 == 0 else "b" for i in range(30)], pa.string()),
+        })
+        s.register("small_outer", small_outer)
+        s.register("large_inner", large_inner)
+        db.register("small_outer", small_outer)
+        db.register("large_inner", large_inner)
+        top_swap = "SELECT id FROM small_outer WHERE (region, rep) IN (SELECT region, rep FROM large_inner) ORDER BY id"
+        assert pa.table(s.sql(top_swap).collect()).to_pylist() == db.sql(top_swap).to_arrow_table().to_pylist()
+        uncorr_swap = (
+            "SELECT id, (region, rep) IN (SELECT region, rep FROM large_inner) AS m, "
+            "(region, rep) NOT IN (SELECT region, rep FROM large_inner) AS nm FROM small_outer ORDER BY id"
+        )
+        assert pa.table(s.sql(uncorr_swap).collect()).to_pylist() == db.sql(uncorr_swap).to_arrow_table().to_pylist()
+        corr_swap_q = (
+            "SELECT id, (region, rep) IN (SELECT r.region, r.rep FROM large_inner r WHERE r.team = o.team) AS m, "
+            "(region, rep) NOT IN (SELECT r.region, r.rep FROM large_inner r WHERE r.team = o.team) AS nm "
+            "FROM small_outer o ORDER BY id"
+        )
+        corr_swap_ref = (
+            "SELECT id, "
+            "CASE WHEN EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team AND o.region = r.region AND o.rep = r.rep) THEN TRUE "
+            "WHEN EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team "
+            "AND (o.region IS NULL OR r.region IS NULL OR o.region = r.region) "
+            "AND (o.rep IS NULL OR r.rep IS NULL OR o.rep = r.rep)) THEN NULL ELSE FALSE END AS m, "
+            "NOT (CASE WHEN EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team AND o.region = r.region AND o.rep = r.rep) THEN TRUE "
+            "WHEN EXISTS (SELECT 1 FROM large_inner r WHERE r.team = o.team "
+            "AND (o.region IS NULL OR r.region IS NULL OR o.region = r.region) "
+            "AND (o.rep IS NULL OR r.rep IS NULL OR o.rep = r.rep)) THEN NULL ELSE FALSE END) AS nm "
+            "FROM small_outer o ORDER BY id"
+        )
+        assert pa.table(s.sql(corr_swap_q).collect()).to_pylist() == db.sql(corr_swap_ref).to_arrow_table().to_pylist()
+
+        # Float64 NaN and mixed-scale Decimal128 in tuple IN / NOT IN.
+        from decimal import Decimal
+        num_outer = pa.table({
+            "id": pa.array([1, 2, 3, 4], pa.int64()),
+            "f": pa.array([1.0, float("nan"), None, 2.0], pa.float64()),
+            "d": pa.array([Decimal("1.50"), Decimal("2.00"), Decimal("1.50"), None], pa.decimal128(10, 2)),
+        })
+        num_inner = pa.table({
+            "f": pa.array([1.0, float("nan"), 2.0], pa.float64()),
+            "d": pa.array([Decimal("1.5"), Decimal("2.0"), None], pa.decimal128(10, 1)),
+        })
+        s.register("num_outer", num_outer)
+        s.register("num_inner", num_inner)
+        db.register("num_outer", num_outer)
+        db.register("num_inner", num_inner)
+        for sql in [
+            "SELECT id FROM num_outer WHERE (f, d) IN (SELECT f, d FROM num_inner) ORDER BY id",
+            "SELECT id, (f, d) IN (SELECT f, d FROM num_inner) AS m, "
+            "(f, d) NOT IN (SELECT f, d FROM num_inner) AS nm FROM num_outer ORDER BY id",
+        ]:
+            assert pa.table(s.sql(sql).collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist(), (
+                f"numeric tuple mismatch on: {sql}"
+            )
+
+        # Arity mismatch and unsupported standalone tuple raise clean errors.
+        with pytest.raises(ValueError, match="2 columns"):
+            s.sql("SELECT id FROM sales WHERE (region, rep) IN (SELECT rep FROM reps)").collect()
+        with pytest.raises(ValueError, match="2 columns"):
+            s.sql("SELECT id FROM sales s WHERE (s.region, s.rep) IN (SELECT r.rep FROM reps r WHERE r.team = s.team)").collect()
+        with pytest.raises(ValueError, match="tuple"):
+            s.sql("SELECT (1, 2) IN ((1, 2, 3))").collect()
+        with pytest.raises(NotImplementedError):
+            s.sql("SELECT (region, rep) FROM sales").collect()
+
+        # Multiple tuple IN marks scale linearly in plan size (no UnionAll duplication of outer).
+        uncorr_two_sql = (
+            "SELECT id, (region, rep) IN (SELECT region, rep FROM reps) AS m1, "
+            "(region, rep) NOT IN (SELECT region, rep FROM reps_one_null_coord) AS m2 FROM sales ORDER BY id"
+        )
+        uncorr_two = s.sql(uncorr_two_sql)
+        assert uncorr_two.explain().count("join (") == 4
+        assert pa.table(uncorr_two.collect()).to_pylist() == db.sql(uncorr_two_sql).to_arrow_table().to_pylist()
+
+        three_tup_sql = (
+            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
+            "OR (s.region, s.rep) IN (SELECT r.region, r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 0) "
+            "OR (s.region, s.rep) IN (SELECT r.region, r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 1) "
+            "OR (s.region, s.rep) IN (SELECT r.region, r.rep FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 2)"
+        )
+        three_tup_ref = (
+            "SELECT count(*) AS n FROM sales s WHERE qty > 100 "
+            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 0 AND s.region = r.region AND s.rep = r.rep) "
+            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 1 AND s.region = r.region AND s.rep = r.rep) "
+            "OR EXISTS (SELECT 1 FROM reps r WHERE r.team = s.team AND r.quota > s.qty + 2 AND s.region = r.region AND s.rep = r.rep)"
+        )
+        three_tup = s.sql(three_tup_sql)
+        assert three_tup.explain().count("join (") == 3
+        assert pa.table(three_tup.collect()).to_pylist() == db.sql(three_tup_ref).to_arrow_table().to_pylist()
+
+        # Large flat tuple IN list (balanced OR tree prevents stack overflow) and wide tuple (balanced AND tree).
+        long_items = ", ".join(f"({i}, {i * 10})" for i in range(100000, 110000)) + ", (2, 20), (3, NULL)"
+        long_t = pa.table({
+            "id": pa.array([1, 2, 3, 4], pa.int64()),
+            "a": pa.array([1, 2, 3, 4], pa.int64()),
+            "b": pa.array([10, 20, 99, 40], pa.int64()),
+        })
+        s.register("long_t", long_t)
+        long_res = pa.table(s.sql(
+            f"SELECT id, (a, b) IN ({long_items}) AS m, (a, b) NOT IN ({long_items}) AS nm FROM long_t ORDER BY id"
+        ).collect()).to_pylist()
+        assert long_res == [
+            {"id": 1, "m": False, "nm": True},
+            {"id": 2, "m": True, "nm": False},
+            {"id": 3, "m": None, "nm": None},
+            {"id": 4, "m": False, "nm": True},
+        ]
+
+        width = 64
+        wide_cols = [f"c{j}" for j in range(width)]
+        wide_t = pa.table({
+            "id": pa.array([1, 2, 3], pa.int64()),
+            **{f"c{j}": pa.array([j, j + 1, None if j == width - 1 else j], pa.int64()) for j in range(width)},
+        })
+        s.register("wide_t", wide_t)
+        col_tuple = "(" + ", ".join(wide_cols) + ")"
+        match_lit = "(" + ", ".join(str(j) for j in range(width)) + ")"
+        miss_lit = "(" + ", ".join(str(j + 100) for j in range(width)) + ")"
+        wide_res = pa.table(s.sql(
+            f"SELECT id, {col_tuple} IN ({miss_lit}, {match_lit}) AS in_list, "
+            f"{col_tuple} = {match_lit} AS eq_lit FROM wide_t ORDER BY id"
+        ).collect()).to_pylist()
+        assert wide_res == [
+            {"id": 1, "in_list": True, "eq_lit": True},
+            {"id": 2, "in_list": False, "eq_lit": False},
+            {"id": 3, "in_list": None, "eq_lit": None},
+        ]
