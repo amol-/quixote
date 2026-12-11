@@ -501,3 +501,257 @@ def test_current_date_and_timestamp():
                 session.sql(bad).collect()
         with pytest.raises(NotImplementedError):
             session.sql("SELECT current_timestamp()").collect()
+
+
+def test_extract_parts_and_date_trunc_units_match_duckdb():
+    import datetime
+    import duckdb
+
+    table = pa.table({
+        "id": pa.array([1, 2, 3, 4, 5, 6, 7, 8, 9], pa.int32()),
+        "d": pa.array([
+            datetime.date(2024, 1, 1),    # Mon, Q1, doy=1, ISO week 1
+            datetime.date(2024, 1, 7),    # Sun, Q1, doy=7, ISO week 1, dow=0, isodow=7
+            datetime.date(2024, 2, 29),   # Thu leap day, Q1, doy=60, ISO week 9
+            datetime.date(2024, 12, 31),  # Tue, Q4, doy=366, ISO week 1 of 2025
+            datetime.date(2023, 1, 1),    # Sun, Q1, doy=1, ISO week 52 of 2022
+            datetime.date(2020, 12, 31),  # Thu, Q4, doy=366, ISO week 53 of 2020
+            datetime.date(1970, 1, 1),    # Thu, epoch=0
+            datetime.date(1969, 12, 31),  # Wed, pre-epoch, ISO week 1 of 1970
+            None,
+        ], pa.date32()),
+        "ts": pa.array([
+            datetime.datetime(2024, 1, 1, 0, 0, 0),
+            datetime.datetime(2024, 1, 7, 12, 30, 45, 500000),
+            datetime.datetime(2024, 2, 29, 23, 59, 59, 999999),
+            datetime.datetime(2024, 12, 31, 6, 0, 0),
+            datetime.datetime(2023, 1, 1, 0, 0, 0),
+            datetime.datetime(2020, 12, 31, 12, 0, 0),
+            datetime.datetime(1970, 1, 1, 0, 0, 0),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 500000),
+            None,
+        ], pa.timestamp("us")),
+        "ts_ms": pa.array([
+            datetime.datetime(2024, 4, 15, 3, 4, 5, 250000),
+            datetime.datetime(2024, 7, 1, 0, 0, 0),
+            datetime.datetime(2024, 10, 31, 23, 59, 59, 999000),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 500000),
+            datetime.datetime(2000, 3, 1, 0, 0, 0),
+            datetime.datetime(1900, 3, 1, 0, 0, 0),
+            datetime.datetime(1970, 1, 1, 0, 0, 0),
+            datetime.datetime(2023, 1, 1, 0, 0, 0),
+            None,
+        ], pa.timestamp("ms")),
+        "ts_tz": pa.array([
+            datetime.datetime(2024, 1, 7, 12, 30, 45, 500000, tzinfo=datetime.timezone.utc),
+            datetime.datetime(2024, 12, 31, 6, 0, 0, tzinfo=datetime.timezone.utc),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 500000, tzinfo=datetime.timezone.utc),
+            None, None, None, None, None, None,
+        ], pa.timestamp("us", tz="UTC")),
+        "tm": pa.array([0, 3723500000, 86399999999, None, None, None, None, None, None], pa.time64("us")),
+    })
+    queries = [
+        "SELECT extract(dow FROM d) AS dow, extract(isodow FROM d) AS isodow,"
+        " extract(doy FROM d) AS doy, extract(week FROM d) AS wk,"
+        " extract(quarter FROM d) AS q, extract(epoch FROM d) AS ep FROM t ORDER BY id",
+        "SELECT dayofweek(d) AS dow, isodow(d) AS isodow, dayofyear(d) AS doy,"
+        " week(d) AS wk, quarter(d) AS q, epoch(d) AS ep FROM t ORDER BY id",
+        "SELECT date_part('dow', d) AS dow, date_part('doy', d) AS doy,"
+        " date_part('week', d) AS wk, date_part('quarter', d) AS q,"
+        " date_part('epoch', ts) AS ep FROM t ORDER BY id",
+        "SELECT extract(dow FROM ts) AS dow, extract(isodow FROM ts) AS isodow,"
+        " extract(doy FROM ts) AS doy, extract(week FROM ts) AS wk,"
+        " extract(quarter FROM ts) AS q, extract(epoch FROM ts) AS ep,"
+        " epoch(ts) AS ep2 FROM t ORDER BY id",
+        "SELECT extract(dow FROM ts_ms) AS dow, extract(doy FROM ts_ms) AS doy,"
+        " extract(week FROM ts_ms) AS wk, extract(quarter FROM ts_ms) AS q,"
+        " extract(epoch FROM ts_ms) AS ep FROM t ORDER BY id",
+        "SELECT extract(dow FROM ts_tz) AS dow, extract(week FROM ts_tz) AS wk,"
+        " extract(quarter FROM ts_tz) AS q, extract(epoch FROM ts_tz) AS ep FROM t ORDER BY id",
+        "SELECT extract(epoch FROM tm) AS ep, epoch(tm) AS ep2 FROM t ORDER BY id",
+        "SELECT date_trunc('week', ts) AS w, date_trunc('quarter', ts) AS q FROM t ORDER BY id",
+        "SELECT date_trunc('week', ts_tz) AS w, date_trunc('quarter', ts_tz) AS q FROM t ORDER BY id",
+        "SELECT extract(week FROM DATE '0001-01-01') AS w1, extract(dow FROM DATE '0001-01-01') AS d1,"
+        " dayofweek(CAST(NULL AS DATE)) AS n1, extract(epoch FROM CAST(NULL AS TIMESTAMP)) AS n2",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.execute("SET TimeZone = 'UTC'")
+        db.register("t", table)
+        session.register("t", table)
+        for sql in queries:
+            got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+
+        null_out = pa.table(session.sql(
+            "SELECT extract(dow FROM NULL) AS n1, extract(dow FROM CAST(NULL AS DATE)) AS n2,"
+            " extract(epoch FROM NULL) AS n3"
+        ).collect())
+        assert null_out.schema.types == [pa.int64(), pa.int64(), pa.float64()]
+        assert null_out.to_pylist() == [{"n1": None, "n2": None, "n3": None}]
+
+        # date_trunc on millisecond timestamp preserves millisecond precision (DuckDB widens to us).
+        ms_sql = "SELECT date_trunc('weeks', ts_ms) AS w, date_trunc('quarters', ts_ms) AS q FROM t ORDER BY id"
+        got_ms, want_ms = pa.table(session.sql(ms_sql).collect()), db.sql(ms_sql).to_arrow_table()
+        assert got_ms.schema.types == [pa.timestamp("ms"), pa.timestamp("ms")]
+        assert got_ms.to_pylist() == want_ms.to_pylist()
+
+        # date_trunc on DATE preserves DATE type (DuckDB returns TIMESTAMP); verify calendar dates match.
+        got_dt = pa.table(session.sql(
+            "SELECT date_trunc('week', d) AS w, date_trunc('quarter', d) AS q,"
+            " date_trunc('weeks', d) AS ws, date_trunc('quarters', d) AS qs FROM t ORDER BY id"
+        ).collect())
+        want_dt = db.sql("SELECT date_trunc('week', d) AS w, date_trunc('quarter', d) AS q FROM t ORDER BY id").to_arrow_table()
+        assert got_dt.schema.types == [pa.date32(), pa.date32(), pa.date32(), pa.date32()]
+        assert got_dt["w"].to_pylist() == [None if x is None else x.date() for x in want_dt["w"].to_pylist()]
+        assert got_dt["q"].to_pylist() == [None if x is None else x.date() for x in want_dt["q"].to_pylist()]
+        assert got_dt["ws"].to_pylist() == got_dt["w"].to_pylist()
+        assert got_dt["qs"].to_pylist() == got_dt["q"].to_pylist()
+
+        # Date64 support.
+        session.register("d64", pa.table({"d": pa.array([0, -1, 19723 * 86400000 + 500, None], pa.date64())}))
+        d64_out = pa.table(session.sql(
+            "SELECT dayofweek(d) AS dow, week(d) AS wk, quarter(d) AS q, epoch(d) AS ep,"
+            " date_trunc('week', d) AS tw, date_trunc('quarter', d) AS tq FROM d64"
+        ).collect())
+        assert d64_out["dow"].to_pylist() == [4, 3, 1, None]
+        assert d64_out["wk"].to_pylist() == [1, 1, 1, None]
+        assert d64_out["q"].to_pylist() == [1, 4, 1, None]
+        assert d64_out["ep"].to_pylist() == [0.0, -0.001, 19723 * 86400.0 + 0.5, None]
+        assert d64_out["tw"].type == pa.date64() and d64_out["tq"].type == pa.date64()
+        assert d64_out["tw"].cast(pa.int64()).to_pylist() == [-3 * 86400000, -3 * 86400000, 19723 * 86400000, None]
+        assert d64_out["tq"].cast(pa.int64()).to_pylist() == [0, -92 * 86400000, 19723 * 86400000, None]
+
+        # Empty input preserves types.
+        session.register("empty_t", table.slice(0, 0))
+        empty_out = pa.table(session.sql(
+            "SELECT dayofweek(d) AS a, dayofyear(d) AS b, week(d) AS c, quarter(d) AS q,"
+            " epoch(ts) AS e, date_trunc('week', d) AS tw, date_trunc('quarter', d) AS tq FROM empty_t"
+        ).collect())
+        assert empty_out.num_rows == 0
+        assert empty_out.schema.types == [pa.int64(), pa.int64(), pa.int64(), pa.int64(), pa.float64(), pa.date32(), pa.date32()]
+
+        # Plural/synonym extract and date_part units match DuckDB.
+        for alias_sql in [
+            "SELECT extract(weeks FROM d) AS w, extract(quarters FROM d) AS q,"
+            " extract(weekday FROM d) AS wd, extract(weekofyear FROM d) AS woy FROM t ORDER BY id",
+            "SELECT date_part('weeks', d) AS w, date_part('quarters', d) AS q,"
+            " date_part('weekday', d) AS wd, date_part('weekofyear', d) AS woy FROM t ORDER BY id",
+            "SELECT weekday(d) AS wd, weekofyear(d) AS woy FROM t ORDER BY id",
+            "SELECT id FROM t WHERE epoch(DATE '1970-01-02') = 86400.0 AND id = 1",
+        ]:
+            got_a, want_a = pa.table(session.sql(alias_sql).collect()), db.sql(alias_sql).to_arrow_table()
+            assert got_a.schema.types == want_a.schema.types, alias_sql
+            assert got_a.to_pylist() == want_a.to_pylist(), alias_sql
+
+        # Reject arbitrary non-temporal unit names in extract/date_part.
+        for bad_unit in [
+            "SELECT extract(upper FROM 'abc')",
+            "SELECT date_part('length', 'abcd')",
+            "SELECT extract(bogus FROM DATE '2024-01-01')",
+        ]:
+            with pytest.raises(ValueError, match="unsupported DATE_PART/EXTRACT unit"):
+                session.sql(bad_unit).collect()
+
+        # Time32 (s, ms) and Time64 (ns) epoch, plus Timestamp(ns) parts and epoch.
+        session.register("sub_t", pa.table({
+            "t32s": pa.array([0, 3723, None, None], pa.time32("s")),
+            "t32ms": pa.array([0, 3723500, None, None], pa.time32("ms")),
+            "t64ns": pa.array([0, 1, 3723500000000, None], pa.time64("ns")),
+            "ts_ns": pa.array([
+                0,
+                1,
+                # 2024-02-29 23:59:59.999999999 UTC (Thursday; floored, not rounded to Friday).
+                1709251199_999_999_999,
+                None,
+            ], pa.timestamp("ns")),
+            "ts_ny": pa.array([
+                datetime.datetime(2024, 1, 8, 2, 0, 0, tzinfo=datetime.timezone.utc),  # Mon UTC / Sun 21:00 NY
+                None, None, None,
+            ], pa.timestamp("us", tz="America/New_York")),
+        }))
+        sub_out = pa.table(session.sql(
+            "SELECT epoch(t32s) AS es, epoch(t32ms) AS ems, epoch(t64ns) AS ens,"
+            " dayofweek(ts_ns) AS ns_dow, epoch(ts_ns) AS ns_ep FROM sub_t"
+        ).collect())
+        assert sub_out["es"].to_pylist()[:3] == [0.0, 3723.0, None]
+        assert sub_out["ems"].to_pylist()[:3] == [0.0, 3723.5, None]
+        assert sub_out["ens"].to_pylist() == [0.0, 1e-9, 3723.5, None]
+        assert sub_out["ns_dow"].to_pylist() == [4, 4, 4, None]
+        assert sub_out["ns_ep"].to_pylist()[0:2] == [0.0, 1e-9]
+
+        # Non-UTC zoned timestamp computes parts and truncation in UTC while preserving timezone.
+        ny_out = pa.table(session.sql(
+            "SELECT dayofweek(ts_ny) AS dow, date_trunc('week', ts_ny) AS tw FROM sub_t"
+        ).collect())
+        assert ny_out["dow"].to_pylist()[:2] == [1, None]
+        assert ny_out["tw"].type == pa.timestamp("us", tz="America/New_York")
+        assert ny_out["tw"].cast(pa.int64()).to_pylist()[:2] == [1704672000 * 1_000_000, None]
+
+        # Overflow on Date32 INT32_MIN and Timestamp(ns) INT64_MIN for date_trunc('week'/'quarter'),
+        # plus CASE deferral when the overflowing row is skipped.
+        session.register("min_vals", pa.table({
+            "flag": pa.array([0, 1], pa.int32()),
+            "d": pa.array([-(2**31), 0], pa.int32()).cast(pa.date32()),
+            "ns": pa.array([-(2**63), 0], pa.int64()).cast(pa.timestamp("ns")),
+        }))
+        for bad_sql in [
+            "SELECT date_trunc('week', d) FROM min_vals",
+            "SELECT date_trunc('quarter', d) FROM min_vals",
+            "SELECT date_trunc('week', ns) FROM min_vals",
+            "SELECT date_trunc('quarter', ns) FROM min_vals",
+        ]:
+            with pytest.raises(ValueError, match="overflow"):
+                session.sql(bad_sql).collect()
+        case_out = pa.table(session.sql(
+            "SELECT CASE WHEN flag = 1 THEN date_trunc('week', d) ELSE DATE '2024-01-01' END AS w,"
+            " date_trunc('hour', NULL) AS nh FROM min_vals ORDER BY flag"
+        ).collect())
+        assert case_out["w"].to_pylist() == [datetime.date(2024, 1, 1), datetime.date(1969, 12, 29)]
+        assert case_out["nh"].type == pa.timestamp("us") and case_out["nh"].to_pylist() == [None, None]
+
+        # Type errors on non-temporal columns.
+        with pytest.raises((TypeError, ValueError)):
+            session.sql("SELECT dayofweek(id) FROM t").collect()
+        with pytest.raises((TypeError, ValueError)):
+            session.sql("SELECT epoch(id) FROM t").collect()
+
+        # Python expression API.
+        q = session.from_arrow(table.slice(0, 4))
+        py_out = pa.table(q.select(
+            qe.col("d").day_of_week().alias("dow"),
+            qe.col("d").iso_day_of_week().alias("isodow"),
+            qe.col("d").day_of_year().alias("doy"),
+            qe.col("d").week().alias("wk"),
+            qe.col("d").quarter().alias("q"),
+            qe.col("ts").epoch().alias("ep"),
+            qe.col("d").date_trunc("week").alias("tw"),
+            qe.col("d").date_trunc("quarter").alias("tq"),
+        ).collect())
+        assert py_out["dow"].to_pylist() == [1, 0, 4, 2]
+        assert py_out["isodow"].to_pylist() == [1, 7, 4, 2]
+        assert py_out["doy"].to_pylist() == [1, 7, 60, 366]
+        assert py_out["wk"].to_pylist() == [1, 1, 9, 1]
+        assert py_out["q"].to_pylist() == [1, 1, 1, 4]
+        assert py_out["ep"].to_pylist() == [1704067200.0, 1704630645.5, 1709251199.999999, 1735624800.0]
+        assert py_out["tw"].to_pylist() == [
+            datetime.date(2024, 1, 1), datetime.date(2024, 1, 1),
+            datetime.date(2024, 2, 26), datetime.date(2024, 12, 30),
+        ]
+        assert py_out["tq"].to_pylist() == [
+            datetime.date(2024, 1, 1), datetime.date(2024, 1, 1),
+            datetime.date(2024, 1, 1), datetime.date(2024, 10, 1),
+        ]
+
+        # Mixing EXTRACT and scalar function spellings in GROUP BY remains interchangeable.
+        for gb_sql, want_vals in [
+            ("SELECT year(d) AS y FROM t GROUP BY EXTRACT(year FROM d) ORDER BY y NULLS LAST",
+             [1969, 1970, 2020, 2023, 2024, None]),
+            ("SELECT EXTRACT(year FROM d) AS y FROM t GROUP BY year(d) ORDER BY y NULLS LAST",
+             [1969, 1970, 2020, 2023, 2024, None]),
+            ("SELECT week(d) AS w FROM t GROUP BY EXTRACT(week FROM d) ORDER BY w NULLS LAST",
+             [1, 9, 52, 53, None]),
+            ("SELECT EXTRACT(dow FROM d) AS dw FROM t GROUP BY dayofweek(d) ORDER BY dw NULLS LAST",
+             [0, 1, 2, 3, 4, None]),
+        ]:
+            assert pa.table(session.sql(gb_sql).collect())[0].to_pylist() == want_vals, gb_sql
