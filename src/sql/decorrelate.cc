@@ -445,8 +445,8 @@ std::vector<ColumnRef> CombinedScope(const std::vector<ColumnRef>& inner, const 
 // Validates the clauses of a correlated subquery that its rewrite does not evaluate
 // (EXISTS select lists; ORDER BY everywhere): every name must bind, an ordinal must
 // name a select item, and in a global aggregate every column must be aggregated.
-// Window and subquery items are checked where such clauses are evaluated, and ORDER BY
-// items that use select aliases are left to alias resolution.
+// Subquery items are checked where such clauses are evaluated, and ORDER BY items
+// that use select aliases are left to alias resolution.
 void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const SelectAst& sel,
                                 const std::vector<ColumnRef>& inner_cols, const std::vector<ColumnRef>& outer_cols,
                                 bool aggregate, bool check_items) {
@@ -455,19 +455,31 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   genv.active = aggregate;
   genv.collect_aggs = aggregate;
   GroupEnv* env = aggregate ? &genv : nullptr;
+  auto bind_checked = [&](const ExprAst& expr) {
+    std::vector<WindowBinding> dummy_wins;
+    (void)BindExpr(st, expr, scope, env, &dummy_wins);
+    for (const auto& wb : dummy_wins) {
+      for (const auto& p : wb.spec->partition_by) (void)BindExpr(st, p, scope, env);
+      for (const auto& ord : wb.spec->order_by) (void)BindExpr(st, ord.expr, scope, env);
+    }
+  };
   std::unordered_set<std::string> aliases;
   bool star = false;
   for (const auto& it : sel.items) {
     if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
     star = star || it.expr.kind == ExprKind::Star;
-    if (!check_items || it.expr.kind == ExprKind::Star || ContainsWindow(it.expr) || ContainsSubquery(it.expr)) continue;
-    (void)BindExpr(st, it.expr, scope, env);
+    if (!check_items || it.expr.kind == ExprKind::Star || ContainsSubquery(it.expr)) continue;
+    bind_checked(it.expr);
   }
   auto uses_alias = [&](auto& self, const ExprAst& a) -> bool {
     if (a.kind == ExprKind::Column && a.qualifier.empty() && a.physical.empty() &&
         aliases.count(detail::FoldAscii(a.text)))
       return true;
     for (const auto& arg : a.args) if (self(self, arg)) return true;
+    if (a.window) {
+      for (const auto& p : a.window->partition_by) if (self(self, p)) return true;
+      for (const auto& ord : a.window->order_by) if (self(self, ord.expr)) return true;
+    }
     return false;
   };
   for (const auto& o : sub.order_by) {
@@ -478,10 +490,10 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
       }
       continue;
     }
-    if (uses_alias(uses_alias, o.expr) || ContainsWindow(o.expr) || ContainsSubquery(o.expr)) continue;
+    if (uses_alias(uses_alias, o.expr) || ContainsSubquery(o.expr)) continue;
     ExprAst item = o.expr;
     BindOuterRefsToPhysical(item, inner_cols, outer_cols);
-    (void)BindExpr(st, item, scope, env);
+    bind_checked(item);
   }
 }
 
@@ -516,6 +528,14 @@ bool ReferencesOnly(const ExprAst& ast, const std::vector<ColumnRef>& allowed_co
     if (!ReferencesOnly(a, allowed_cols, forbidden_cols)) return false;
   }
   if (ast.filter && !ReferencesOnly(*ast.filter, allowed_cols, forbidden_cols)) return false;
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) {
+      if (!ReferencesOnly(p, allowed_cols, forbidden_cols)) return false;
+    }
+    for (const auto& o : ast.window->order_by) {
+      if (!ReferencesOnly(o.expr, allowed_cols, forbidden_cols)) return false;
+    }
+  }
   return true;
 }
 
@@ -533,6 +553,14 @@ bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols
     if (ReferencesAny(a, target_cols, shadowed_cols)) return true;
   }
   if (ast.filter && ReferencesAny(*ast.filter, target_cols, shadowed_cols)) return true;
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) {
+      if (ReferencesAny(p, target_cols, shadowed_cols)) return true;
+    }
+    for (const auto& o : ast.window->order_by) {
+      if (ReferencesAny(o.expr, target_cols, shadowed_cols)) return true;
+    }
+  }
   return false;
 }
 
@@ -544,6 +572,10 @@ bool ContainsAggregate(const ExprAst& ast) {
     return false;
   }
   for (const auto& a : ast.args) if (ContainsAggregate(a)) return true;
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) if (ContainsAggregate(p)) return true;
+    for (const auto& o : ast.window->order_by) if (ContainsAggregate(o.expr)) return true;
+  }
   return false;
 }
 
@@ -562,6 +594,10 @@ bool ContainsSubquery(const ExprAst& ast) {
   }
   for (const auto& a : ast.args) if (ContainsSubquery(a)) return true;
   if (ast.filter && ContainsSubquery(*ast.filter)) return true;
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) if (ContainsSubquery(p)) return true;
+    for (const auto& o : ast.window->order_by) if (ContainsSubquery(o.expr)) return true;
+  }
   return false;
 }
 
@@ -629,9 +665,20 @@ bool AggregateReadsOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner
   if (ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text))) {
     return ReferencesOuter(ast, inner_cols, outer_cols);
   }
-  return std::ranges::any_of(ast.args, [&](const ExprAst& arg) {
-    return AggregateReadsOuter(arg, inner_cols, outer_cols);
-  });
+  if (std::ranges::any_of(ast.args, [&](const ExprAst& arg) {
+        return AggregateReadsOuter(arg, inner_cols, outer_cols);
+      })) {
+    return true;
+  }
+  if (ast.window) {
+    for (const auto& p : ast.window->partition_by) {
+      if (AggregateReadsOuter(p, inner_cols, outer_cols)) return true;
+    }
+    for (const auto& o : ast.window->order_by) {
+      if (AggregateReadsOuter(o.expr, inner_cols, outer_cols)) return true;
+    }
+  }
+  return false;
 }
 
 Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
@@ -976,12 +1023,14 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   GroupEnv nested_guard;
   nested_guard.active = false;
   auto bind_arg = [&](const ExprAst& a, std::optional<Type> expected = std::nullopt) -> BoundVal {
+    if (ContainsWindow(a)) Fail(a.pos, "aggregate function calls cannot contain window function calls");
     if (ContainsAggregate(a)) Fail(a.pos, "nested aggregate functions are not allowed");
     return BindExpr(st, a, cols, &nested_guard, nullptr, expected);
   };
 
   std::optional<Expr> filter_cond;
   if (ast.filter) {
+    if (ContainsWindow(*ast.filter)) Fail(ast.filter->pos, "window function is not allowed in FILTER");
     if (ContainsAggregate(*ast.filter)) Fail(ast.filter->pos, "aggregate function not allowed in FILTER");
     auto fb = BindExpr(st, *ast.filter, cols, &nested_guard, nullptr, Type::Boolean);
     fb = CoerceTo(st, std::move(fb), Type::Boolean, ast.filter->pos);
@@ -1253,8 +1302,11 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   std::string phys = st.FreshCol("__win");
   Expr aliased = raw_win.Alias(phys);
   Schema sc;
-  sc.fields.reserve(cols.size());
+  sc.fields.reserve(cols.size() + (group_env ? group_env->aggs.size() : 0));
   for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  if (group_env) {
+    for (const auto& a : group_env->aggs) sc.fields.push_back({a.physical, a.result_type, !a.is_count, {}});
+  }
   result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
   windows.push_back({phys, std::move(aliased), result_type, ast.window});
   return {Col(phys), result_type, defer_type, nullptr, std::move(untyped_params)};
@@ -3194,6 +3246,12 @@ ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& exp
   }
   if (expr.filter) {
     out.filter = std::make_shared<ExprAst>(RewriteScalarsInExpr(st, rel, *expr.filter, nullptr, false));
+  }
+  if (expr.window) {
+    auto win = std::make_shared<WindowAst>(*expr.window);
+    for (auto& p : win->partition_by) p = RewriteScalarsInExpr(st, rel, p, nullptr, child_allow);
+    for (auto& o : win->order_by) o.expr = RewriteScalarsInExpr(st, rel, o.expr, nullptr, child_allow);
+    out.window = std::move(win);
   }
   return out;
 }

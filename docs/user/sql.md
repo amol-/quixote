@@ -213,8 +213,7 @@ Not supported yet: non-literal `LIKE` patterns.
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
 
-Not supported yet: custom window frames, and window functions over aggregates
-such as `rank() OVER (ORDER BY sum(x))`.
+Not supported yet: custom window frames.
 
 ### Grouping and aggregates
 
