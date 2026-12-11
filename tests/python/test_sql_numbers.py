@@ -142,3 +142,146 @@ def test_sql_math_functions_match_duckdb():
         ]:
             with pytest.raises((ValueError, TypeError)):
                 session.sql(bad_bind).collect()
+
+
+
+def test_sql_greatest_least_null_helpers_and_typeof():
+    import datetime
+    import duckdb
+
+    def assert_same_values(got_tbl, want_tbl, sql):
+        assert got_tbl.schema.types == want_tbl.schema.types, sql
+        for col_name in got_tbl.column_names:
+            gvals = got_tbl[col_name].to_pylist()
+            wvals = want_tbl[col_name].to_pylist()
+            for g, w in zip(gvals, wvals, strict=True):
+                if isinstance(g, float) and isinstance(w, float) and math.isnan(w):
+                    assert math.isnan(g), (sql, col_name, g, w)
+                else:
+                    assert g == w, (sql, col_name, g, w)
+
+    tbl = pa.table({
+        "i32": pa.array([1, None, None, -5, 10], pa.int32()),
+        "i64": pa.array([5, 2, None, -1, None], pa.int64()),
+        "u8": pa.array([2, None, 0, 255, 1], pa.uint8()),
+        "f64": pa.array([2.5, float("nan"), None, -1.0, 0.0], pa.float64()),
+        "dec1": pa.array([Decimal("1.5"), None, None, Decimal("-2.0"), Decimal("0.0")], pa.decimal128(4, 1)),
+        "dec2": pa.array([Decimal("1.25"), Decimal("0.50"), None, Decimal("-2.50"), Decimal("0.00")], pa.decimal128(5, 2)),
+        "s1": pa.array(["b", None, None, "alpha", "z"], pa.string()),
+        "s2": pa.array(["a", "m", None, "beta", "y"], pa.string()),
+        "bin1": pa.array([b"\x01\x02", None, None, b"\xff", b""], pa.binary()),
+        "bin2": pa.array([b"\x01\x03", b"\x00", None, b"\x01", b"\x00"], pa.binary()),
+        "d1": pa.array([datetime.date(2024, 1, 1), None, None, datetime.date(2020, 5, 1), datetime.date(2025, 1, 1)]),
+        "d2": pa.array([datetime.date(2024, 6, 1), datetime.date(2022, 1, 1), None, datetime.date(2021, 1, 1), None]),
+        "ts_us": pa.array([datetime.datetime(2024, 1, 1, 12, 0), None, None, datetime.datetime(2020, 1, 1, 0, 0), datetime.datetime(2025, 1, 1, 0, 0)], pa.timestamp("us")),
+        "ts_ns": pa.array([datetime.datetime(2024, 1, 1, 12, 0, 1), datetime.datetime(2022, 1, 1, 0, 0), None, datetime.datetime(2021, 1, 1, 0, 0), None], pa.timestamp("ns")),
+        "tm": pa.array([datetime.time(12, 0, 0), None, None, datetime.time(8, 30, 0), datetime.time(23, 59, 59)], pa.time64("us")),
+        "tm_ns": pa.array([datetime.time(12, 0, 0), None, None, datetime.time(8, 30, 0), datetime.time(23, 59, 59)], pa.time64("ns")),
+        "ls": pa.array(["c", "a", None, "gamma", "w"], pa.large_string()),
+        "flag": pa.array([True, False, None, True, False]),
+    })
+    empty = pa.table({
+        "i": pa.array([], pa.int64()),
+        "s": pa.array([], pa.string()),
+    })
+
+    duckdb_queries = [
+        # greatest / least across numeric, string, binary, date, boolean, NaN, mixed types, and nulls.
+        "SELECT greatest(i32, i64) AS g, least(i32, i64) AS l FROM tbl",
+        "SELECT greatest(i32, i64, u8) AS g, least(i32, i64, u8) AS l FROM tbl",
+        "SELECT greatest(i32, f64) AS g, least(i32, f64) AS l FROM tbl",
+        "SELECT greatest(dec1, dec2) AS g, least(dec1, dec2) AS l FROM tbl",
+        "SELECT greatest(i32, dec2) AS g, least(i32, dec2) AS l FROM tbl",
+        "SELECT greatest(s1, s2, 'k') AS g, least(s1, s2, 'k') AS l FROM tbl",
+        "SELECT greatest(bin1, bin2) AS g, least(bin1, bin2) AS l FROM tbl",
+        "SELECT greatest(d1, d2) AS g, least(d1, d2) AS l FROM tbl",
+        "SELECT greatest(ts_us, ts_ns) AS g, least(ts_us, ts_ns) AS l FROM tbl",
+        "SELECT greatest(tm, TIME '10:00:00') AS g, least(tm, TIME '10:00:00') AS l FROM tbl",
+        "SELECT typeof(tm_ns) AS a FROM tbl LIMIT 1",
+        "SELECT greatest(flag, false) AS g, least(flag, true) AS l FROM tbl",
+        "SELECT greatest(i32) AS g, least(i32) AS l FROM tbl",
+        "SELECT greatest(NULL, i64, NULL) AS g, least(NULL, i64, NULL) AS l FROM tbl",
+        "SELECT greatest(1.0::DOUBLE, f64, -1.0::DOUBLE) AS g, least(1.0::DOUBLE, f64, -1.0::DOUBLE) AS l FROM tbl",
+        # Order-independent floating-point promotion when incompatible decimals precede a double.
+        "SELECT greatest(1::DECIMAL(38,0), 0.1::DECIMAL(10,5), 1.0::DOUBLE) AS g1, greatest(1.0::DOUBLE, 1::DECIMAL(38,0), 0.1::DECIMAL(10,5)) AS g2, least(1::DECIMAL(38,0), 0.1::DECIMAL(10,5), 1.0::DOUBLE) AS l1",
+        # ifnull matches DuckDB.
+        "SELECT ifnull(i32, i64) AS a, ifnull(i32, f64) AS b, ifnull(s1, s2) AS c, ifnull(NULL, i32) AS d FROM tbl",
+        # typeof matches DuckDB type names and does not evaluate runtime cast errors.
+        "SELECT typeof(NULL) AS a, typeof(true) AS b, typeof(1::TINYINT) AS c, typeof(1::SMALLINT) AS d, typeof(1::INTEGER) AS e, typeof(1::BIGINT) AS f",
+        "SELECT typeof(1::UTINYINT) AS a, typeof(1::USMALLINT) AS b, typeof(1::UINTEGER) AS c, typeof(1::UBIGINT) AS d, typeof(1.5::FLOAT) AS e, typeof(1.5::DOUBLE) AS f",
+        "SELECT typeof(1.5::DECIMAL(10,2)) AS a, typeof('hi') AS b, typeof(X'00ff') AS c, typeof(DATE '2024-01-01') AS d, typeof(TIMESTAMP '2024-01-01 00:00:00') AS e, typeof(TIMESTAMPTZ '2024-01-01 00:00:00Z') AS f, typeof(TIME '12:34:56') AS g",
+        "SELECT typeof(CAST('abc' AS INTEGER)) AS a",
+        # Empty input preserves schema.
+        "SELECT greatest(i, 10::BIGINT) AS g, least(i, 10::BIGINT) AS l, ifnull(i, 0::BIGINT) AS n, typeof(i) AS t FROM empty",
+    ]
+
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        session.register("tbl", tbl)
+        db.register("tbl", tbl)
+        session.register("empty", empty)
+        db.register("empty", empty)
+
+        for sql in duckdb_queries:
+            got = pa.table(session.sql(sql).collect())
+            want = db.sql(sql).to_arrow_table()
+            assert_same_values(got, want, sql)
+
+        # Mixed string/large_string widens to large_string (DuckDB exports string).
+        mixed_str = pa.table(session.sql("SELECT greatest(s1, ls) AS g, least(s1, ls) AS l FROM tbl").collect())
+        assert mixed_str.schema.types == [pa.large_string(), pa.large_string()]
+        assert mixed_str.to_pydict() == {"g": ["c", "a", None, "gamma", "z"], "l": ["b", "a", None, "alpha", "w"]}
+
+        # nvl(a, b) and iff(c, a, b) checked against concrete expected rows.
+        got_helpers = pa.table(session.sql(
+            "SELECT nvl(i32, i64) AS n1, nvl(s1, 'fallback') AS n2, "
+            "iff(flag, i32, i64) AS c1, iff(flag, 'yes', 'no') AS c2 FROM tbl"
+        ).collect()).to_pydict()
+        assert got_helpers == {
+            "n1": [1, 2, None, -5, 10],
+            "n2": ["b", "fallback", "fallback", "alpha", "z"],
+            "c1": [1, 2, None, -5, None],
+            "c2": ["yes", "no", "no", "yes", "no"],
+        }
+
+        # typeof quotes struct field names containing spaces and validates aggregate/window args.
+        quoted_struct = pa.table(session.sql(
+            """SELECT typeof(struct_pack("A b" := 1::BIGINT, c := 'x')) AS t"""
+        ).collect()).to_pydict()
+        assert quoted_struct == {"t": ['STRUCT("A b" BIGINT, c VARCHAR)']}
+        assert pa.table(session.sql("SELECT typeof(sum(i32)) AS a FROM tbl").collect()).to_pydict() == {"a": ["BIGINT"]}
+        assert pa.table(session.sql("SELECT typeof(row_number() OVER ()) AS a FROM tbl LIMIT 1").collect()).to_pydict() == {"a": ["BIGINT"]}
+
+        # Untyped NULL greatest/least integrates with UNION ALL type resolution.
+        u = pa.table(session.sql("SELECT DATE '2024-01-01' AS d UNION ALL SELECT greatest(NULL, NULL)").collect())
+        assert u.to_pylist() == [{"d": datetime.date(2024, 1, 1)}, {"d": None}]
+
+        # Error propagation in greatest/least: a failing arg still fails even beside a non-null or NULL peer.
+        for err_sql in [
+            "SELECT greatest(NULL, CAST('abc' AS INTEGER))",
+            "SELECT least(NULL, CAST('abc' AS INTEGER))",
+            "SELECT greatest(5, CAST('abc' AS INTEGER))",
+            "SELECT least(5, CAST('abc' AS INTEGER))",
+            "SELECT greatest(i32, CAST(s1 AS INTEGER)) FROM tbl",
+            "SELECT least(i32, CAST(s1 AS INTEGER)) FROM tbl",
+        ]:
+            with pytest.raises(ValueError):
+                session.sql(err_sql).collect()
+
+        # Arity and type errors.
+        for bad_sql in [
+            "SELECT greatest()",
+            "SELECT least()",
+            "SELECT ifnull(1)",
+            "SELECT ifnull(1, 2, 3)",
+            "SELECT nvl(1)",
+            "SELECT nvl(1, 2, 3)",
+            "SELECT iff(true, 1)",
+            "SELECT iff(true, 1, 2, 3)",
+            "SELECT typeof()",
+            "SELECT typeof(1, 2)",
+            "SELECT typeof(abs('text'))",
+            "SELECT greatest(1, 'a')",
+            "SELECT greatest(1::DECIMAL(38,0), 0.1::DECIMAL(10,5))",
+        ]:
+            with pytest.raises((ValueError, TypeError)):
+                session.sql(bad_sql).collect()

@@ -75,6 +75,8 @@ enum class Op {
   Strpos,
   Concat,
   Coalesce,
+  Greatest,
+  Least,
   Abs,
   Floor,
   Ceil,

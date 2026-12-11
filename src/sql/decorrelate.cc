@@ -394,7 +394,8 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
           fn == "any_value" || fn == "first") {
         return true;
       }
-      if (fn == "count" || fn == "coalesce") return false;
+      if (fn == "count" || fn == "coalesce" || fn == "ifnull" || fn == "nvl" ||
+          fn == "greatest" || fn == "least" || fn == "if" || fn == "iff" || fn == "typeof") return false;
       // Strict scalar functions: NULL if any arg is guaranteed NULL.
       if (fn == "abs" || fn == "floor" || fn == "ceil" || fn == "ceiling" || fn == "round" ||
           fn == "trunc" || fn == "sqrt" || fn == "ln" || fn == "log10" || fn == "log2" ||
@@ -801,6 +802,8 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::InExprs:
     case Op::SimpleCase:
     case Op::Coalesce:
+    case Op::Greatest:
+    case Op::Least:
     case Op::IsIn:
     case Op::Year:
     case Op::Month:
@@ -920,17 +923,19 @@ std::optional<Type> IntegerOperandAsDecimal(const BoundVal& v) {
 // digit count so expressions like CASE ... ELSE 0 or COALESCE(d, 0) stay narrow.
 std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals) {
   bool any_decimal = false;
+  bool any_float = false;
   for (const auto& [v, _] : vals) {
-    if (!v->is_untyped_null && v->type.id() == TypeId::Decimal128) {
-      any_decimal = true;
-      break;
-    }
+    if (v->is_untyped_null) continue;
+    if (v->type.id() == TypeId::Decimal128) any_decimal = true;
+    else if (v->type.is_floating()) any_float = true;
   }
   std::optional<Type> result;
   for (const auto& [v, pos] : vals) {
     if (v->is_untyped_null) continue;
     Type t = v->type;
-    if (any_decimal && IsSqlIntegerLiteral(v->literal_ast)) {
+    if (any_float && t.id() == TypeId::Decimal128) {
+      t = Type::Float64;
+    } else if (any_decimal && IsSqlIntegerLiteral(v->literal_ast)) {
       if (auto dt = IntegerOperandAsDecimal(*v)) t = *dt;
     }
     result = result ? CommonSqlType(*result, t, pos) : t;
@@ -944,6 +949,8 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
     case detail::Op::TypedNull:
       return true;
     case detail::Op::Coalesce:
+    case detail::Op::Greatest:
+    case detail::Op::Least:
     case detail::Op::NullIf:
       return node.left && node.right && IsPureUntypedNullNode(*node.left) && IsPureUntypedNullNode(*node.right);
     default:
@@ -962,6 +969,18 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
       if (node.left && node.right) {
         return Coalesce({RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.left), target),
                          RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target)});
+      }
+      return LitNull(target);
+    case detail::Op::Greatest:
+      if (node.left && node.right) {
+        return Greatest({RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.left), target),
+                         RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target)});
+      }
+      return LitNull(target);
+    case detail::Op::Least:
+      if (node.left && node.right) {
+        return Least({RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.left), target),
+                      RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target)});
       }
       return LitNull(target);
     case detail::Op::IfElse:
@@ -2071,8 +2090,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (ast.filter) Fail(ast.pos, "FILTER is only valid on aggregate functions");
 
       // Conditional & null functions
-      if (fn == "coalesce") {
-        if (ast.args.empty()) Fail(ast.pos, "COALESCE requires at least 1 argument");
+      if (fn == "coalesce" || fn == "ifnull" || fn == "nvl" || fn == "greatest" || fn == "least") {
+        if ((fn == "ifnull" || fn == "nvl") && ast.args.size() != 2)
+          Fail(ast.pos, (fn == "ifnull" ? "IFNULL" : "NVL") + std::string(" requires 2 arguments"));
+        if (ast.args.empty()) Fail(ast.pos, fn + " requires at least 1 argument");
         std::vector<BoundVal> vals;
         vals.reserve(ast.args.size());
         for (const auto& a : ast.args) {
@@ -2099,7 +2120,84 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           exprs.push_back(std::move(cv.expr));
         }
         if (exprs.size() == 1) return {std::move(exprs[0]), target, !has_type, nullptr, std::move(untyped_params)};
-        return {Coalesce(std::move(exprs)), target, !has_type, nullptr, std::move(untyped_params)};
+        Expr combined = fn == "greatest" ? Greatest(std::move(exprs))
+                        : fn == "least"  ? Least(std::move(exprs))
+                                         : Coalesce(std::move(exprs));
+        return {std::move(combined), target, !has_type, nullptr, std::move(untyped_params)};
+      }
+      if (fn == "typeof") {
+        if (ast.args.size() != 1) Fail(ast.pos, "TYPEOF requires 1 argument");
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (!v.is_untyped_null) {
+          Schema check_schema;
+          std::unordered_set<std::string_view> seen;
+          auto add_field = [&](const std::string& phys, const Type& type, bool nullable) {
+            if (seen.insert(phys).second) check_schema.fields.push_back({phys, type, nullable, {}});
+          };
+          for (const auto& c : cols) add_field(c.physical, c.type, c.nullable);
+          if (group_env) {
+            for (const auto& k : group_env->keys) add_field(k.physical, k.type, true);
+            for (const auto& a : group_env->aggs) add_field(a.physical, a.result_type, true);
+          }
+          if (windows) {
+            for (const auto& w : *windows) add_field(w.physical, w.result_type, true);
+          }
+          v.type = detail::BindSelect(detail::BindInput(check_schema), {v.expr}).schema.fields.front().type;
+        }
+        auto sql_type_name = [](const auto& self, const Type& t) -> std::string {
+          switch (t.id()) {
+            case TypeId::Boolean: return "BOOLEAN";
+            case TypeId::Int8: return "TINYINT";
+            case TypeId::Int16: return "SMALLINT";
+            case TypeId::Int32: return "INTEGER";
+            case TypeId::Int64: return "BIGINT";
+            case TypeId::UInt8: return "UTINYINT";
+            case TypeId::UInt16: return "USMALLINT";
+            case TypeId::UInt32: return "UINTEGER";
+            case TypeId::UInt64: return "UBIGINT";
+            case TypeId::Float32: return "FLOAT";
+            case TypeId::Float64: return "DOUBLE";
+            case TypeId::Decimal128:
+              return "DECIMAL(" + std::to_string(t.precision()) + "," + std::to_string(t.scale()) + ")";
+            case TypeId::Utf8: case TypeId::kLargeUtf8: return "VARCHAR";
+            case TypeId::Binary: case TypeId::kLargeBinary: return "BLOB";
+            case TypeId::Date32: case TypeId::kDate64: return "DATE";
+            case TypeId::Timestamp:
+              if (!t.timezone().empty()) return "TIMESTAMP WITH TIME ZONE";
+              if (t.unit() == TimeUnit::Second) return "TIMESTAMP_S";
+              if (t.unit() == TimeUnit::Milli) return "TIMESTAMP_MS";
+              if (t.unit() == TimeUnit::Nano) return "TIMESTAMP_NS";
+              return "TIMESTAMP";
+            case TypeId::kTime32: case TypeId::kTime64:
+              return t.unit() == TimeUnit::Nano ? "TIME_NS" : "TIME";
+            case TypeId::kList: case TypeId::kLargeList:
+              return self(self, t.value_field().type) + "[]";
+            case TypeId::kMap:
+              return "MAP(" + self(self, t.key_field().type) + ", " + self(self, t.item_field().type) + ")";
+            case TypeId::kStruct: {
+              std::string s = "STRUCT(";
+              for (size_t i = 0; i < t.fields().size(); ++i) {
+                if (i) s += ", ";
+                const auto& fname = t.fields()[i].name;
+                const bool simple = !fname.empty() &&
+                    (std::isalpha(static_cast<unsigned char>(fname[0])) || fname[0] == '_') &&
+                    std::all_of(fname.begin(), fname.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; });
+                if (simple) {
+                  s += fname;
+                } else {
+                  s += '"';
+                  for (char c : fname) { if (c == '"') s += '"'; s += c; }
+                  s += '"';
+                }
+                s += " " + self(self, t.fields()[i].type);
+              }
+              return s + ")";
+            }
+          }
+          return t.ToString();
+        };
+        std::string name = v.is_untyped_null ? "\"NULL\"" : sql_type_name(sql_type_name, v.type);
+        return {LitUtf8(std::move(name)), Type::Utf8, false, nullptr};
       }
       if (fn == "nullif") {
         if (ast.args.size() != 2) Fail(ast.pos, "NULLIF requires 2 arguments");
@@ -2121,8 +2219,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
         return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
       }
-      if (fn == "if") {
-        if (ast.args.size() != 3) Fail(ast.pos, "IF requires 3 arguments");
+      if (fn == "if" || fn == "iff") {
+        if (ast.args.size() != 3) Fail(ast.pos, (fn == "if" ? "IF" : "IFF") + std::string(" requires 3 arguments"));
         auto c = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Boolean), Type::Boolean, ast.pos);
         auto t = BindExpr(st, ast.args[1], cols, group_env, windows);
         auto e = BindExpr(st, ast.args[2], cols, group_env, windows);
