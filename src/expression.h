@@ -73,6 +73,7 @@ enum class Op {
   Repeat,
   Reverse,
   Strpos,
+  LikeExpr,
   Concat,
   Coalesce,
   Greatest,
@@ -166,6 +167,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::LPad:
     case Op::RPad:
     case Op::Repeat:
+    case Op::LikeExpr:
       return true;
     default:
       return false;

@@ -182,3 +182,79 @@ def test_strpos_and_position_bound_parameters():
             assert cur.fetchall() == [(5, 4, 3)]
             with pytest.raises(Exception):
                 cur.execute("SELECT strpos('abc', ?)", parameters=(123,))
+
+
+def test_dynamic_like_ilike_matches_duckdb():
+    import duckdb
+    table = pa.table({
+        "note": pa.array(["north-order", "south_100%", "café🎉!", "ÄK", "a\nb", "", None, "abc"], pa.string()),
+        "region": pa.array(["north", "SOUTH", "caf", "ä", "a", "", "x", None], pa.string()),
+        "pat": pa.array(["north%", "south!_100!%", "caf_🎉!!", "äk", "a_b", "%", "x%", None], pa.string()),
+    })
+    empty = pa.table({"note": pa.array([], pa.string()), "pat": pa.array([], pa.string())})
+    queries = [
+        "SELECT note LIKE region || '%' AS a, note NOT LIKE region || '%' AS b FROM t",
+        "SELECT note ILIKE region || '%' AS a, note NOT ILIKE region || '%' AS b FROM t",
+        "SELECT note LIKE pat AS a, note ILIKE pat AS b FROM t",
+        "SELECT note LIKE pat ESCAPE '!' AS a, note NOT LIKE pat ESCAPE '!' AS b FROM t",
+        "SELECT note ILIKE pat ESCAPE '!' AS a, note NOT ILIKE pat ESCAPE '!' AS b FROM t",
+        "SELECT note LIKE note AS a, note LIKE pat ESCAPE '' AS b FROM t",
+        "SELECT note LIKE NULL AS a, NULL LIKE pat AS b, note ILIKE NULL AS c, note NOT LIKE NULL AS d FROM t",
+        "SELECT esc_pct LIKE '%%' ESCAPE '%' AS a, esc_pct LIKE esc_pct ESCAPE '%' AS b FROM (VALUES ('%%'), ('a')) v(esc_pct)",
+        "SELECT s LIKE p ESCAPE '_' AS a FROM (VALUES ('_', '__'), ('a', '__'), ('a', 'a')) v(s, p)",
+        "SELECT s LIKE p ESCAPE '%' AS a FROM (VALUES ('a', '%a'), ('ba', '%a'), ('a', 'a%%'), ('%', '%%')) v(s, p)",
+        # Escaped tokens after % backtracking, multi-byte escaped chars, and unequal byte-width ILIKE (K vs k).
+        "SELECT s LIKE p ESCAPE '!' AS a FROM (VALUES ('xa%', '%a!%'), ('aXb_c', '%b!_c'), ('café🎉', 'caf!é!🎉')) v(s, p)",
+        "SELECT s ILIKE p AS a FROM (VALUES ('K', 'k'), ('k', 'K'), ('Kx', 'k_')) v(s, p)",
+        "SELECT note FROM t WHERE note LIKE region || '%' ORDER BY note",
+        "SELECT note LIKE pat AS a, note ILIKE pat AS b FROM e",
+    ]
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("t", table)
+        session.register("t", table)
+        db.register("e", empty)
+        session.register("e", empty)
+        for sql in queries:
+            got, want = pa.table(session.sql(sql).collect()), db.sql(sql).to_arrow_table()
+            assert got.schema.types == want.schema.types, sql
+            assert got.to_pylist() == want.to_pylist(), sql
+        # LargeUtf8 columns in SQL with both literal and dynamic LIKE/ILIKE.
+        session.register("lt", pa.table({
+            "s": pa.array(["café🎉", "ÄK", None], pa.large_string()),
+            "p": pa.array(["caf_🎉", "äk", "x%"], pa.large_string()),
+        }))
+        assert rows(session, "SELECT s LIKE 'caf%' AS a, s ILIKE 'ä%' AS b, s LIKE p AS c, s ILIKE p AS d FROM lt") == [
+            {"a": True, "b": False, "c": True, "d": True},
+            {"a": False, "b": True, "c": False, "d": True},
+            {"a": None, "b": None, "c": None, "d": None},
+        ]
+        # Incomplete trailing ESCAPE in a dynamic pattern fails (including under NOT) unless masked by NULL or CASE.
+        session.register("bad_pat", pa.table({"s": ["abc", None], "p": ["a!", "a!"]}))
+        assert rows(session, "SELECT s LIKE p ESCAPE '!' AS r FROM bad_pat WHERE s IS NULL") == [{"r": None}]
+        assert rows(session, "SELECT CASE WHEN FALSE THEN s LIKE p ESCAPE '!' ELSE TRUE END AS r FROM bad_pat") == [
+            {"r": True}, {"r": True}]
+        with pytest.raises(ValueError, match="ESCAPE"):
+            session.sql("SELECT s LIKE p ESCAPE '!' FROM bad_pat").collect()
+        with pytest.raises(ValueError, match="ESCAPE"):
+            session.sql("SELECT s NOT LIKE p ESCAPE '!' FROM bad_pat").collect()
+        with pytest.raises(ValueError, match="ESCAPE"):
+            session.sql("SELECT s NOT ILIKE p ESCAPE '!' FROM bad_pat").collect()
+        with pytest.raises(ValueError, match="ESCAPE"):
+            session.sql("SELECT note LIKE pat ESCAPE '!!' FROM t").collect()
+        with pytest.raises(ValueError, match="ESCAPE"):
+            session.sql("SELECT note LIKE pat ESCAPE 'é' FROM t").collect()
+
+
+def test_dynamic_like_bound_parameters():
+    adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc as qadbc
+
+    with adbc_dbapi.connect(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as conn:
+        with conn.cursor() as cur:
+            schema = cur.adbc_prepare("SELECT 'café🎉' LIKE ? AS a, 'ÄK' ILIKE ? AS b")
+            assert [f.type for f in schema] == [pa.string(), pa.string()]
+            cur.execute("SELECT 'café🎉' LIKE ? AS a, 'ÄK' ILIKE ? AS b, 'a%b' LIKE ? ESCAPE '!' AS c",
+                        parameters=("caf_🎉", "äk", "a!%b"))
+            assert cur.fetchall() == [(True, True, True)]
+            cur.execute("SELECT 'abc' LIKE ? AS a", parameters=(None,))
+            assert cur.fetchall() == [(None,)]
