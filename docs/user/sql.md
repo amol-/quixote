@@ -250,6 +250,8 @@ Not supported yet: custom window frames.
   expression that combines a grouped key with an aggregate (such as
   `region || CAST(count(*) AS VARCHAR)`) is allowed when `region` is also
   selected.
+- `bool_and(x)` and `bool_or(x)` are supported without PostgreSQL's `every(x)`
+  alias, following DuckDB 2.0.1.
 
 Not supported yet: `first()` (use `any_value()`).
 
