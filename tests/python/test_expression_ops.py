@@ -405,6 +405,110 @@ def test_replace_and_split_part_duckdb():
         assert masked.to_pylist() == ["aaaaa", "étéé", "😀😀b😀", "", None, None]
 
 
+def test_string_slice_pad_repeat_reverse_expr():
+    table = pa.table({
+        "s": pa.array(["hello", "café🎉", "", None, "日本語"], pa.string()),
+        "n": pa.array([3, -1, 2, 4, 2], pa.int64()),
+        "pad": pa.array(["xy", "🎉a", "z", "q", "0"], pa.string()),
+    })
+    large = pa.table({"s": pa.array(["café🎉", None], pa.large_string())})
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(table)
+        s, n, pad = qe.col("s"), qe.col("n"), qe.col("pad")
+        res = pa.table(q.select(
+            s.left(n).alias("l"),
+            s.right(n).alias("r"),
+            s.lpad(4, pad).alias("lp"),
+            s.rpad(4, pad).alias("rp"),
+            s.lpad(4).alias("lp_def"),
+            s.rpad(4).alias("rp_def"),
+            s.repeat(2).alias("rep"),
+            s.reverse().alias("rev"),
+            # Sibling upper(pad) reuses upper(s)'s scratch slot after lpad finishes,
+            # verifying lpad's truncation branch copies into BuiltText instead of borrowing.
+            s.upper().lpad(3, "x").concat(pad.upper()).alias("trunc_owned"),
+        ).collect()).to_pydict()
+        assert res["l"] == ["hel", "café", "", None, "日本"]
+        assert res["r"] == ["llo", "afé🎉", "", None, "本語"]
+        assert res["lp"] == ["hell", "café", "zzzz", None, "0日本語"]
+        assert res["rp"] == ["hell", "café", "zzzz", None, "日本語0"]
+        assert res["lp_def"] == ["hell", "café", "    ", None, " 日本語"]
+        assert res["rp_def"] == ["hell", "café", "    ", None, "日本語 "]
+        assert res["rep"] == ["hellohello", "café🎉café🎉", "", None, "日本語日本語"]
+        assert res["rev"] == ["olleh", "🎉éfac", "", None, "語本日"]
+        assert res["trunc_owned"] == ["HELXY", "CAF🎉A", "xxxZ", None, "日本語0"]
+        with pytest.raises(ValueError, match="padding"):
+            session.from_arrow(table).select(s.lpad(6, "")).collect()
+
+        lq = session.from_arrow(large)
+        ls = qe.col("s")
+        lout = pa.table(lq.select(
+            ls.left(3).alias("l"),
+            ls.right(2).alias("r"),
+            ls.lpad(6, "x").alias("lp"),
+            ls.rpad(6, "x").alias("rp"),
+            ls.repeat(2).alias("rep"),
+            ls.reverse().alias("rev"),
+        ).collect())
+        for field in lout.schema:
+            assert field.type == pa.large_string()
+        assert lout.to_pydict() == {
+            "l": ["caf", None],
+            "r": ["é🎉", None],
+            "lp": ["xcafé🎉", None],
+            "rp": ["café🎉x", None],
+            "rep": ["café🎉café🎉", None],
+            "rev": ["🎉éfac", None],
+        }
+        # Widening to LargeUtf8 through the pad argument alone.
+        mixed = pa.table({
+            "s": pa.array(["hi", None], pa.string()),
+            "big_pad": pa.array(["0", "x"], pa.large_string()),
+        })
+        mout = pa.table(session.from_arrow(mixed).select(
+            qe.col("s").lpad(4, qe.col("big_pad")).alias("lp"),
+            qe.col("s").rpad(4, qe.col("big_pad")).alias("rp"),
+        ).collect())
+        assert mout.schema.types == [pa.large_string(), pa.large_string()]
+        assert mout.to_pydict() == {"lp": ["00hi", None], "rp": ["hi00", None]}
+
+
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_slice_pad_repeat_reverse_built_strings_across_batches(contexts):
+    def batch(first, rows, length):
+        s = [None if i % 11 == 3 else ("Abé" * length + str(i))[:length + (i % 5)] for i in range(first, first + rows)]
+        return pa.record_batch({
+            "id": pa.array(range(first, first + rows), pa.int64()),
+            "s": pa.array(s, pa.string()),
+            "p": pa.array([None if i % 7 == 2 else ("x" if i % 2 == 0 else "🎉y") for i in range(first, first + rows)], pa.string()),
+        })
+    batches = [batch(0, 500, 300), batch(500, 700, 2), batch(1200, 300, 30), batch(1500, 400, 0)]
+    table = pa.Table.from_batches(batches)
+    with make_runtime(cpu_threads=contexts) as runtime, qe.Session(runtime) as session:
+        session.register("src", table)
+        got = pa.table(session.sql(
+            "SELECT id, lpad(upper(s), 5, p) AS lp, rpad(upper(s), 5, p) AS rp, "
+            "repeat(left(s, 3), 2) AS rep, reverse(s) AS rev "
+            "FROM src WHERE id % 3 <> 1 ORDER BY id").collect()).to_pylist()
+    rows = [row for row in table.to_pylist() if row["id"] % 3 != 1]
+    assert len(got) == len(rows)
+    for out, row in zip(got, rows):
+        s, p = row["s"], row["p"]
+        assert out["rev"] == (None if s is None else s[::-1])
+        assert out["rep"] == (None if s is None else s[:3] * 2)
+        if s is None or p is None:
+            assert out["lp"] is None and out["rp"] is None
+        else:
+            u = "".join(c.upper() if "a" <= c <= "z" else c for c in s)
+            if len(u) >= 5:
+                assert out["lp"] == u[:5] and out["rp"] == u[:5]
+            else:
+                need = 5 - len(u)
+                pad_text = (p * (need // len(p) + 1))[:need]
+                assert out["lp"] == pad_text + u
+                assert out["rp"] == u + pad_text
+
+
 def test_modulo_errors_only_on_selected_valid_rows():
     with make_runtime() as rt, qe.Session(rt) as s:
         q = s.from_arrow(pa.record_batch({"a": [5, None, 7], "b": [0, 0, 2], "use": [False, True, True]}))

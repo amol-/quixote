@@ -203,6 +203,8 @@ so they never fall back to the clock).
 ### Strings and patterns
 
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
+- `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
+  grapheme clusters as in DuckDB.
 
 Not supported yet: non-literal `LIKE` patterns.
 

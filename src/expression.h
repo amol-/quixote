@@ -66,6 +66,12 @@ enum class Op {
   RegexpExtract,
   RegexpReplace,
   SplitPart,
+  Left,
+  Right,
+  LPad,
+  RPad,
+  Repeat,
+  Reverse,
   Concat,
   Coalesce,
   Abs,
@@ -123,6 +129,10 @@ inline bool OwnsStringBytes(Op op) {
     case Op::FormatTemporal:
     case Op::Lower:
     case Op::Upper:
+    case Op::LPad:
+    case Op::RPad:
+    case Op::Repeat:
+    case Op::Reverse:
     case Op::Concat:
     case Op::ConcatWs:
       return true;
@@ -140,6 +150,9 @@ inline bool CanFailOnARow(Op op) {
     case Op::DateTrunc:
     case Op::Abs:
     case Op::RegexpReplace:
+    case Op::LPad:
+    case Op::RPad:
+    case Op::Repeat:
       return true;
     default:
       return false;
