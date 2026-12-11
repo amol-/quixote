@@ -243,6 +243,12 @@ Not supported yet: custom window frames.
 
 ### Grouping and aggregates
 
+- `GROUP BY ALL` groups by every non-aggregate expression in the `SELECT` list
+  that references an input column outside subqueries. Unlike DuckDB, an
+  expression that combines a grouped key with an aggregate (such as
+  `region || CAST(count(*) AS VARCHAR)`) is allowed when `region` is also
+  selected.
+
 Not supported yet: `first()` (use `any_value()`).
 
 ### Subqueries
