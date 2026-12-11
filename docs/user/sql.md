@@ -178,6 +178,15 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
   matching DuckDB and PostgreSQL. `ifnull(a, b)` and `nvl(a, b)` alias
   `coalesce(a, b)`, `iff(c, a, b)` aliases `if(c, a, b)`, and `typeof(x)`
   returns the expression's SQL type name.
+- `TRY_CAST(x AS type)` supports the same source/target pairs as `CAST` and
+  returns `NULL` wherever Quixote's `CAST` raises a conversion, overflow, or
+  parse error, while keeping errors from `x` itself. Non-literal string columns
+  currently cast to integer types, `FLOAT`, `DOUBLE`, `DATE`, `TIMESTAMP`, and
+  `TIME`; casting a non-literal string column to `BOOLEAN` or `DECIMAL` still
+  fails at bind time (constant strings and bound parameters convert to those
+  targets). Inputs accepted by DuckDB's looser parsers that Quixote's `CAST`
+  rejects — such as non-zero-padded dates, `HH:MM` times, `'yes'` booleans, or
+  `'0x10'`/`'1_000'` — return `NULL` under `TRY_CAST`.
 
 ### Dates and times
 

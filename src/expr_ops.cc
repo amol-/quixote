@@ -21,16 +21,29 @@ bool Failed(const Vector& v, size_t row) {
 
 // Arrow strings need not have a terminating NUL. Reuse budgeted storage for
 // the C parser and keep decimal punctuation independent of the process locale.
-bool ParseFloat32(std::string_view text, std::pmr::string& scratch, float& value) {
+// In SQL mode (DuckDB semantics), overflow produces +/-inf and C99 hex floats
+// are rejected.
+template <typename Float>
+bool ParseFloat(std::string_view text, std::pmr::string& scratch, Float& value, bool sql_mode) {
   const auto& numeric = CNumericLocale::Get();
   constexpr std::string_view spaces = " \t\n\r\v\f";
+  const auto first = text.find_first_not_of(spaces);
+  if (first == text.npos) return false;
   const auto last = text.find_last_not_of(spaces);
-  if (last == text.npos) return false;
-  scratch.assign(text.substr(0, last + 1));
+  const auto trimmed = text.substr(first, last - first + 1);
+  if (sql_mode) {
+    const size_t start = (!trimmed.empty() && (trimmed[0] == '+' || trimmed[0] == '-')) ? 1 : 0;
+    if (trimmed.size() >= start + 2 && trimmed[start] == '0' &&
+        (trimmed[start + 1] == 'x' || trimmed[start + 1] == 'X')) {
+      return false;
+    }
+  }
+  scratch.assign(trimmed);
   char* end;
   errno = 0;
-  value = numeric.ToFloat(scratch.c_str(), &end);
-  return end == scratch.data() + scratch.size() && !(errno == ERANGE && std::isinf(value));
+  if constexpr (std::is_same_v<Float, float>) value = numeric.ToFloat(scratch.c_str(), &end);
+  else value = numeric.ToDouble(scratch.c_str(), &end);
+  return end == scratch.data() + scratch.size() && (sql_mode || !(errno == ERANGE && std::isinf(value)));
 }
 
 // SQL CAST(text AS integer) accepts signed decimal and scientific notation and
@@ -669,7 +682,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           break;
         }
         case Op::ParseInteger: {
-          if (expr.value != 0) {
+          if (expr.value & 1) {
             Int128 n = 0;
             failed = !ParseSqlInteger(text_at(row), expr.type, n);
             if (!failed) out.values[row] = static_cast<int64_t>(n);
@@ -687,6 +700,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
               if (!failed) out.values[row] = static_cast<int64_t>(n);
             }
           }
+          if (failed && (expr.value & 2)) {
+            failed = false;
+            valid = false;
+          }
           break;
         }
         case Op::FormatFloat32: {
@@ -696,9 +713,20 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           break;
         }
         case Op::ParseFloat32: {
-          float value{};
-          failed = !ParseFloat32(text_at(row), out.building, value);
-          out.values[row] = std::bit_cast<int32_t>(value);
+          const bool sql_mode = (expr.value & 1) != 0;
+          if (expr.type == Type::Float64) {
+            double value{};
+            failed = !ParseFloat(text_at(row), out.building, value, sql_mode);
+            out.values[row] = std::bit_cast<int64_t>(value);
+          } else {
+            float value{};
+            failed = !ParseFloat(text_at(row), out.building, value, sql_mode);
+            out.values[row] = std::bit_cast<int32_t>(value);
+          }
+          if (failed && (expr.value & 2)) {
+            failed = false;
+            valid = false;
+          }
           break;
         }
         case Op::FormatTemporal: {
@@ -711,6 +739,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           int64_t val = 0;
           failed = !ParseTemporal(text_at(row), expr.type, val);
           if (!failed) out.values[row] = val;
+          if (failed && (expr.value & 2)) {
+            failed = false;
+            valid = false;
+          }
           break;
         }
         case Op::Year: case Op::Month: case Op::Day: {
