@@ -221,10 +221,10 @@ Not supported yet: `first()` (use `any_value()`).
 
 ### Subqueries
 
-Not supported yet: subqueries inside `OR`, `NOT` or `CASE`, a correlated `IN`
-over an aggregate that uses `HAVING` or a non-equality correlation, and an
-aggregate in a correlated subquery that reads a column of the outer query,
-such as `sum(o2.amount * customer.rate)`.
+Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`, a correlated
+`IN` over an aggregate that uses `HAVING` or a non-equality correlation, and an
+aggregate in a correlated subquery that reads a column of the outer query, such
+as `sum(o2.amount * customer.rate)`.
 
 ### Joins and common table expressions
 

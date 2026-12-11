@@ -501,10 +501,52 @@ void DecorrelationEdgeCaseTests() {
     (void)s.Sql("SELECT (SELECT y FROM clean_sub) AS v").Collect();
   }, ErrorCode::Invalid, "more than one row");
 
-  // 7. Subquery inside OR / CASE rejected cleanly with NotImplemented
+  // 7. EXISTS/IN inside OR/CASE work via mark columns; scalar subqueries inside OR/CASE still throw NotImplemented.
+  auto or_ex = s.Sql(
+      "SELECT id FROM users WHERE id = 3 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id) ORDER BY id")
+      .Collect();
+  CHECK(IntValues(or_ex, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
   ExpectThrows([&] {
-    (void)s.Sql("SELECT id FROM users WHERE id = 1 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id)");
+    (void)s.Sql("SELECT id FROM users WHERE id = 1 OR (SELECT COUNT(*) FROM items WHERE items.uid = users.id) > 0");
   }, ErrorCode::NotImplemented);
+
+  // 8. Parameter inference and execution through mark subqueries (IN and correlated residual EXISTS).
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 OR id IN (SELECT y FROM clean_sub WHERE y > $2) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 3};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 1};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
+  }
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 "
+        "OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id AND items.val > users.id + $2) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 3};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 15};
+    auto planned = sql::PlanStatement(s, stmt, {}, {p1, p2});
+    CHECK(planned.Explain().find("window") != std::string::npos);
+    auto res = planned.Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+  }
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 "
+        "OR id NOT IN (SELECT items.val FROM items WHERE items.uid = users.id AND items.val > users.id + $2) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 3};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 15};
+    auto planned = sql::PlanStatement(s, stmt, {}, {p1, p2});
+    CHECK(planned.Explain().find("window") != std::string::npos);
+    auto res = planned.Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, std::nullopt}));
+  }
 }
 
 void JoinsPushdownAndCteTests() {
