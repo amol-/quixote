@@ -464,6 +464,70 @@ void Dates() {
   }
 }
 
+void IntervalsAndDateDiff() {
+  const Schema schema{{
+      {"d", Type::Date32, true, {}},
+      {"d2", Type::Date32, true, {}},
+      {"raw_ts", Type::Int64, true, {}},
+      {"raw_ts2", Type::Int64, true, {}},
+  }, {}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 4 << 20);
+  // 2024-01-31 = 19753, 2023-01-31 = 19388, 2024-02-29 = 19782, 1969-12-31 = -1.
+  auto batch = FixtureBatch(
+      schema,
+      {{19753, 19388, 19782, -1, {}},
+       {19782, 19416, 20147, 0, {}},
+       {19753LL * 86400000000LL + 3600000000LL, 0, -1, 19782LL * 86400000000LL, {}},
+       {19754LL * 86400000000LL, 5400000000LL, 1, 19782LL * 86400000000LL + 1000LL, {}}},
+      0, true);
+  auto q = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto ts = Col("raw_ts").Cast(Type::TimestampUs());
+  auto ts2 = Col("raw_ts2").Cast(Type::TimestampUs());
+  auto table = q.Select({
+      Col("d").DateAddInterval("month", Lit(int64_t{1})).Alias("m1"),
+      Col("d").DateAddInterval("year", Lit(int64_t{1})).Alias("y1"),
+      Col("d").DateAddInterval("minute", Lit(int64_t{90})).Alias("min90"),
+      ts.DateAddInterval("minute", Lit(int64_t{90})).Alias("ts_min90"),
+      Col("d2").DateDiff("month", Col("d")).Alias("dm"),
+      Col("d2").DateDiff("week", Col("d")).Alias("dw"),
+      ts2.DateDiff("hour", ts).Alias("dh"),
+      ts2.DateDiff("microsecond", ts).Alias("dus"),
+  }).Collect();
+  CHECK(table.schema().fields[0].type == Type::Date32);
+  CHECK(table.schema().fields[2].type == Type::TimestampUs());
+  CHECK(table.schema().fields[3].type == Type::TimestampUs());
+  CHECK(Values(table, 0) == (std::vector<Cell>{19782, 19416, 19811, 30, {}}));
+  CHECK(Values(table, 1) == (std::vector<Cell>{20119, 19753, 20147, 364, {}}));
+  CHECK(Values(table, 4) == (std::vector<Cell>{1, 1, 12, 1, {}}));
+  CHECK(Values(table, 5) == (std::vector<Cell>{4, 4, 52, 0, {}}));
+  CHECK(Values(table, 6) == (std::vector<Cell>{23, 1, 1, 0, {}}));
+  CHECK(Values(table, 7) == (std::vector<Cell>{82800000000LL, 5400000000LL, 2, 1000, {}}));
+
+  // Non-literal Int32 count column via Cast, plus invalid unit and type errors.
+  auto counts = q.Select({
+      Col("d").DateAddInterval("month", Col("d2").DateDiff("month", Col("d")).Cast(Type::Int32)).Alias("dyn"),
+  }).Collect();
+  CHECK(Values(counts, 0) == (std::vector<Cell>{19782, 19416, 20147, 30, {}}));
+
+  bool bad_unit = false;
+  try { (void)Col("d").DateAddInterval("century", Lit(int64_t{1})); }
+  catch (const EngineError& err) { bad_unit = err.code() == ErrorCode::Invalid; }
+  CHECK(bad_unit);
+  bool bad_diff_unit = false;
+  try { (void)Col("d").DateDiff("decade", Col("d2")); }
+  catch (const EngineError& err) { bad_diff_unit = err.code() == ErrorCode::Invalid; }
+  CHECK(bad_diff_unit);
+  bool bad_type = false;
+  try { (void)q.Select({Col("raw_ts").DateAddInterval("day", Lit(int64_t{1}))}); }
+  catch (const EngineError& err) { bad_type = err.code() == ErrorCode::Type; }
+  CHECK(bad_type);
+  bool bad_diff_type = false;
+  try { (void)q.Select({Col("d").DateDiff("day", Col("raw_ts"))}); }
+  catch (const EngineError& err) { bad_diff_type = err.code() == ErrorCode::Type; }
+  CHECK(bad_diff_type);
+}
+
 void Multiplication() {
   const Schema schema{{{"x", Type::Int64, true, {}}, {"y", Type::Int64, true, {}},
                         {"b", Type::Boolean, false, {}}}, {}};
@@ -2484,6 +2548,7 @@ int main() {
     LimitDrainsAcceptedSourceIO(1);
     StagedSourceOwnershipAndCancellation();
     Dates();
+    IntervalsAndDateDiff();
     Multiplication();
     NullsOverflowAndBoundaries();
     NestedBatchExpressions();
