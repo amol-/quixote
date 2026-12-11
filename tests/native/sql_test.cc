@@ -509,7 +509,6 @@ void DecorrelationEdgeCaseTests() {
   ExpectThrows([&] {
     (void)s.Sql("SELECT id FROM users WHERE id = 1 OR (SELECT COUNT(*) FROM items WHERE items.uid = users.id) > 0");
   }, ErrorCode::NotImplemented);
-
   // 8. Parameter inference and execution through mark subqueries (IN and correlated residual EXISTS).
   {
     auto stmt = sql::ParseStatement(
@@ -546,6 +545,30 @@ void DecorrelationEdgeCaseTests() {
     CHECK(planned.Explain().find("window") != std::string::npos);
     auto res = planned.Collect();
     CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, std::nullopt}));
+  }
+
+  // 9. Quantified ANY/ALL subqueries with prepared parameters.
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id > ALL (SELECT y FROM clean_sub WHERE y > $1) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 1 && inf[0] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    auto res1 = sql::PlanStatement(s, stmt, {}, {p1}).Collect();
+    CHECK(IntValues(res1, 0) == (std::vector<std::optional<int64_t>>{3}));
+    // Binding $1 = 2 empties the subquery, so > ALL becomes TRUE for every row including NULL.
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 2};
+    auto res2 = sql::PlanStatement(s, stmt, {}, {p2}).Collect();
+    CHECK(IntValues(res2, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, std::nullopt}));
+  }
+  {
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id < ANY (SELECT items.val FROM items WHERE items.uid = users.id AND items.val > users.id + $1) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 1 && inf[0] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 2};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 2}));
   }
 }
 

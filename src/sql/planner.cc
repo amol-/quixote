@@ -563,7 +563,8 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
     }
     return;
   }
-  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
+      ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
     return;
   }
   for (const auto& a : ast.args) CollectLeafDeps(a, leaves, deps);
@@ -1620,7 +1621,6 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     for (auto& it : items) decorrelate_agg_args(decorrelate_agg_args, it.expr);
     if (having_ast) decorrelate_agg_args(decorrelate_agg_args, *having_ast);
     for (auto& o : eff_order_by) decorrelate_agg_args(decorrelate_agg_args, o.expr);
-
     // Collect pure aggregates from SELECT, HAVING, and ORDER BY (without binding scalar subqueries yet).
     genv.active = true;
     genv.collect_aggs = true;
@@ -1801,10 +1801,10 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   }
 
   // 5. Decorrelate scalar and mark subqueries in SELECT items (and ORDER BY).
-  // Materialize window functions used inside IN probes before mark lowering binds them.
+  // Materialize window functions used inside IN / ANY / ALL probes before mark lowering binds them.
   auto materialize_probe_windows = [&](auto& self, ExprAst& ast, bool in_probe) -> void {
     if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) return;
-    if (ast.kind == ExprKind::InSubquery) {
+    if (ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
       if (!ast.args.empty()) self(self, ast.args[0], true);
       return;
     }
@@ -2939,7 +2939,7 @@ namespace {
 bool IsStandaloneExpr(const ExprAst& ast) {
   if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
-      ast.kind == ExprKind::InSubquery) {
+      ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
     return false;
   }
   if (ast.kind == ExprKind::Call && (ast.window || ContainsAggregate(ast))) return false;
