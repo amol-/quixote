@@ -32,6 +32,7 @@ option(QUIXOTE_BUILD_ADBC "Build the ADBC 1.1 driver" ON)
 option(QUIXOTE_TEST_ARROW_REFERENCE "Build tests using official Arrow/Parquet reference libraries" OFF)
 option(QUIXOTE_TASK_TRACE "Build benchmark-only scheduler instrumentation" OFF)
 option(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING "Use Acero's batched SwissTable for grouped queries" OFF)
+option(QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING "Partition groupings with many groups by hash, on SwissTable lookups" OFF)
 mark_as_advanced(QUIXOTE_TASK_TRACE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Portable-kernel tests turn off auto-vectorization; clang-cl takes Clang flags via /clang:.
@@ -83,7 +84,7 @@ endif()
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
   src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
-  src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/group_hash.cc
+  src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/group_hash.cc src/radix_group.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
@@ -121,6 +122,9 @@ target_include_directories(quixote_core
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   target_compile_definitions(quixote_core PUBLIC $<BUILD_INTERFACE:QUIXOTE_EXPERIMENTAL_ACERO_GROUPING=1>)
+endif()
+if(QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING)
+  target_compile_definitions(quixote_core PUBLIC $<BUILD_INTERFACE:QUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING=1>)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
    CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -726,6 +730,13 @@ if(BUILD_TESTING)
       set_tests_properties(grouping_decimal PROPERTIES LABELS core TIMEOUT 20 PROCESSORS 4)
       add_test(NAME grouping_merge COMMAND grouping_test merge)
       set_tests_properties(grouping_merge PROPERTIES LABELS core TIMEOUT 20 PROCESSORS 4)
+      # Registered apart, as above: under sanitizers they take over a minute together.
+      foreach(part partitions partition-limits partition-keys partition-inputs partition-floats
+              partition-spill partition-spill-serial)
+        string(REPLACE "-" "_" part_name ${part})
+        add_test(NAME grouping_${part_name} COMMAND grouping_test ${part})
+        set_tests_properties(grouping_${part_name} PROPERTIES LABELS core TIMEOUT 20 PROCESSORS 4)
+      endforeach()
     endif()
     if(QUIXOTE_BUILD_TBB)
       add_executable(${name}_tbb_test tests/native/${name}_test.cc)

@@ -207,6 +207,209 @@ Limitations: measured on Linux x86-64 only. The second
 The merge still costs about 1.3 µs for each partial group of Q10's seven keys
 (#148). None of this applies to a `GROUP BY` that spilled to disk.
 
+### Hash-partitioned grouping for many groups
+
+A `GROUP BY` kept one table of groups in each context and merged them when the
+input ended. With many groups every context held most of them, so memory grew
+with the number of contexts, and the merge ran after all rows had arrived.
+
+A build with `-DQUIXOTE_EXPERIMENTAL_PARTITIONED_GROUPING=ON` partitions such
+a grouping. The option is off in ordinary builds, which behave as before, and
+every result below was measured with it on. With it, a context that passes
+131,072 groups makes the grouping partitioned, or 16,384 groups when each
+context has less than 64 MiB. Each context writes its
+groups to 16 to 128 partitions by hash, once, and sends later rows to those
+partitions in chunks. One context at a time groups a partition's queued chunks
+into that partition's table, which uses the Acero SwissTable lookup
+([group lookup](design/group-index.md)). Each group is stored once, and the
+partitions are the result, so no merge follows. Groupings on a dense integer
+key, an ordered key or a key range stay on their existing paths. So does a
+grouping while any context holds its groups as a bitmap, since to write those
+to partitions takes a full entry for each bit.
+
+A partition can receive rows faster than one context groups them, which a key
+that most rows share does. A context that finds such a queue past its limit,
+and cannot drain it, takes the partition back. From then on it groups that
+partition's rows in its own table, and hands them over when the input ends.
+The queue stays bounded and no context waits. Each such context holds one copy
+of that partition's groups.
+
+SF 10 and a 40-million-row table with 6.0 million string keys, 16 threads,
+`-O2` builds of `d8ad9fc` and this change, shared 128-CPU Linux host under
+load averages of 12 to 47. Best of three runs with a fresh runtime, range over
+three alternating rounds:
+
+| Query | Before | After | Peak before | Peak after |
+| --- | ---: | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` (8.0 M groups) | 2,850–3,073 ms | 658–719 ms | 7.1 GiB | 857 MiB |
+| `GROUP BY o_custkey` (1.0 M) | 235–329 ms | 121–128 ms | 1,288 MiB | 157–296 MiB |
+| `GROUP BY o_comment` (14.1 M strings) | 874–1,057 ms | 571–601 ms | 3.6 GiB | 2.5 GiB |
+| 6.0 M string keys, even | 1,837–2,141 ms | 766–833 ms | 4.9 GiB | 1.5 GiB |
+| 6.0 M string keys, 85% of rows on one | 563–595 ms | 358–383 ms | 2.0 GiB | 1.6 GiB |
+| 6.0 M integer keys, 85% of rows on one | 131–134 ms | 146–156 ms | 966–1,022 MiB | 490–520 MiB |
+| `count(DISTINCT l_partkey), avg, sum` by `l_returnflag` | 4,062–4,407 ms | 927–964 ms | 10.5 GiB | 1.2 GiB |
+| `count(DISTINCT o_custkey), avg` by `o_orderpriority` | 839–851 ms | 293–326 ms | 2.4 GiB | 791–794 MiB |
+| `count(DISTINCT o_custkey), avg` | 343–363 ms | 134–154 ms | 1.5 GiB | 407–434 MiB |
+
+The three `count(DISTINCT)` queries group twice, and their first grouping is
+the one that is partitioned. Four queries that never make partitions measured
+the same before and after: `GROUP BY l_orderkey` (316–399 and 306–324 ms),
+`o_clerk, o_orderstatus` (114–149 and 112–127 ms), `l_returnflag,
+l_linestatus` (38–44 and 38–40 ms) and `l_suppkey` (158–202 and 146–187 ms).
+
+A later change limits each drain to the rows its caller may group and extends
+the take-back to keys that go through the cache. The string-key queries were
+measured before it. Five alternating rounds of three of them, under load
+averages of 55 to 82, showed no difference outside the spread between rounds
+(390–673 ms before and 401–498 ms after for the skewed string key).
+
+With a spill directory, a partitioned grouping that comes under memory
+pressure writes its partitions to disk and goes on as a spilled grouping. It
+uses the pressure rule of the ordinary path, and the contexts share the
+workers and the partitions between them where that path writes frames in
+parallel. Same builds and host, 16 threads, a spill directory and a memory
+limit for the query, best of two or three runs, range over two or three
+alternating rounds:
+
+| Query | Limit | Before | After |
+| --- | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` | 8 GiB | 4,389–4,416 ms, spills 4.1 GiB | 707–719 ms, no spill |
+| | 2 GiB | 9,895–10,139 ms, spills 4.6 GiB | 680–701 ms, no spill |
+| | 1 GiB | 27–33 s, spills 4.6 GiB | 27–34 s, spills 4.5 GiB |
+| `GROUP BY o_comment` | 8 GiB | 1,086–1,187 ms, no spill | 728–939 ms, no spill |
+| | 4 GiB | 1,140–1,300 ms, spills 0.9 GiB | 1,293–1,331 ms, the same |
+| | 2 GiB | 1,231–1,366 ms, spills 0.9 GiB | 1,558–1,626 ms, the same |
+| `GROUP BY o_custkey, o_orderdate, o_comment` | 8 GiB | 1,333–1,373 ms, no spill | 825–851 ms, no spill |
+| | 4 GiB | 1,319–1,354 ms, spills 1.1 GiB | 1,547–1,634 ms, the same |
+| | 2 GiB | 1,680–1,713 ms, spills 1.1 GiB | 1,921–2,066 ms, the same |
+
+A grouping that fits where it did not before is several times faster. A
+grouping with string keys that has to spill either way is 13% to 24% slower:
+it makes the partitions and then gives them up.
+
+Voluntary context switches rose in most partitioned queries: from 800–900 to
+2,500–4,100 a run for `GROUP BY o_custkey`, from 3,600–4,100 to 5,700–8,300
+for `o_comment`, and from 1,900–2,100 to 8,000–13,200 for the skewed integer
+key. They fell for `l_partkey, l_suppkey`, from 3,600–4,400 to 2,400–3,200.
+
+The pull request's smoke run, 16 pinned cores, measured the whole change
+against main three times, on `dc13d19`, `5503692` and `d219f35`. The 43
+ClickBench queries were 17.5%, 12.0% and 10.5% faster: 42.99 s before and
+38.47 s after in the last run. Q18, Q33 and Q34 went from 3.33, 3.84 and
+3.96 s to 2.15, 2.87 and 2.95 s there. The 22 TPC-H queries at SF 100 did not
+change: the three runs gave 4.1% faster, 4.1% faster and 0.2% slower, and the
+first two came from slow rounds of main (31.3 to 34.3 s a round, against 30.8
+to 32.5 s for this change in all three).
+
+Four ClickBench queries are slower, and that is accepted for this change:
+
+- **Q04, Q15 and Q28**, whose keys repeat often: one integer key in Q04 and
+  Q15, and in Q28 a computed string with few groups for its rows. A context's
+  own table absorbs the repeats; the partitions get every row. The smoke runs
+  measured about 0.47 to 0.70 s, 0.55 to 0.68 s and 4.6 to 5.0 s. On a quiet dual
+  64-core EPYC 7763 host with 16 pinned cores the same queries were 6% slower,
+  9% faster and 4% slower, each at about half the peak memory, so the size of
+  the loss depends on the host.
+- **Q39**, 233–264 ms before and 326–362 ms after on that host. Its first
+  context passes the threshold when the scan is nearly done, so the query
+  pays to hand the groups over and gains nothing. Four of its 16 contexts
+  hold all the groups and each hands over its own, where the merge it
+  replaces used every thread.
+
+On an Apple M4 with 24 GB, 8 threads, the native tests pass with the option
+on, the partition tests in 20 repeated runs. With the default memory limit of
+that machine, about 4.8 GiB for a query, `GROUP BY l_partkey, l_suppkey` at
+SF 10 fails with the memory limit before this change and finishes with it.
+Under a 16 GiB limit, over three rounds, CPU time and peak memory were:
+
+| Query | CPU before | CPU after | Peak before | Peak after |
+| --- | ---: | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` | 20.6–24.3 s | 6.6–7.1 s | 7.1 GiB | 0.8 GiB |
+| 6.0 M string keys, even | 19.2–20.4 s | 7.3–7.6 s | 5.3–5.7 GiB | 1.1 GiB |
+| `GROUP BY o_comment` | 8.8–9.9 s | 6.0–6.6 s | 3.4–3.5 GiB | 2.2 GiB |
+| `count(DISTINCT l_partkey), avg, sum` by `l_returnflag` | 26.2–29.5 s | 9.1–9.5 s | 6.5–7.1 GiB | 1.1 GiB |
+| 6.0 M integer keys, 85% of rows on one | 1.42–1.49 s | 1.28–1.32 s | 0.9 GiB | 0.5 GiB |
+
+The four queries that never make partitions used the same CPU time and memory
+before and after. Wall time could not be measured on that machine: other
+users' virtual machines held five to six of its ten cores.
+
+Wall times on Apple Silicon are from an Apple M5 Max (18 cores, 128 GB), with
+`-O2` builds of `7465e02` that differ only in the option, the same data and a
+16 GiB limit. The partition tests passed five repeated runs there. A sample is
+the better of two runs after a warm-up, in a fresh process. The two builds
+alternated over three rounds and the table gives the median sample, off and
+then on, in milliseconds. The three samples of a build were within 17% of each
+other. Other processes used less than one core at the median and at most four.
+
+| Query | 6 threads | 12 threads | 18 threads | Peak at 12, GiB |
+| --- | ---: | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` | 1,707 → 590 | 1,272 → 419 | 1,058 → 370 | 6.0 → 0.8 |
+| 6.0 M string keys, even | 1,528 → 727 | 966 → 477 | 662 → 390 | 4.5 → 1.4 |
+| `count(DISTINCT o_custkey), avg` by `o_orderpriority` | 633 → 276 | 436 → 233 | 328 → 217 | 2.7 → 0.8 |
+| `GROUP BY o_comment` | 755 → 637 | 487 → 449 | 344 → 366 | 4.5 → 2.5 |
+| 6.0 M string keys, 85% of rows on one | 470 → 355 | 327 → 298 | 261 → 266 | 1.9 → 1.6 |
+| `GROUP BY o_custkey` | 155 → 111 | 123 → 135 | 121 → 141 | 1.0 → 0.3 |
+| 6.0 M integer keys, 85% of rows on one | 160 → 165 | 96 → 173 | 76 → 175 | 0.8 → 0.5 |
+| `GROUP BY l_orderkey` (never partitioned) | 184 → 184 | 122 → 129 | 94 → 93 | 2.3 → 2.3 |
+
+At 12 threads only: `count(DISTINCT l_partkey), avg, sum` by `l_returnflag`
+went from 1,820 to 596 ms and from 7.9 to 1.1 GiB, the skewed string key with
+a second key from 383 to 337 ms, and `count(DISTINCT o_custkey), avg` from 138
+to 142 ms. `GROUP BY o_clerk, o_orderstatus`, `l_returnflag, l_linestatus` and
+`l_suppkey` did not change (77 and 79, 37 and 37, 139 and 136 ms).
+
+The partitioned grouping gains less from each added thread than the ordinary
+one does there. The two-key grouping stays about 65% faster at every thread
+count. The two groupings by one integer key do not get faster with threads at
+all: the skewed key takes 165, 173 and 175 ms at 6, 12 and 18 threads, against
+160, 96 and 76 ms without the option, and `GROUP BY o_custkey` goes from 28%
+faster at 6 threads to 17% slower at 18. `GROUP BY o_comment` goes from 16%
+faster to 6% slower.
+
+The cause is a lock outside this change. Every allocation and deallocation
+through a query's memory resource took one mutex, and the partitioned grouping
+allocates often from every context: the rows that the cache of repeated keys
+gives up, the encoded groups of each handover step, and the group state of
+each merged partial. A sampling profile of the skewed integer key at 18
+threads put about 60% of the busy thread time in mutex wait and wake under
+that resource. #257 takes the lock out of those calls. With it, on the same
+machine, builds with the option off and on alternated over three rounds,
+median sample, off and then on, in milliseconds:
+
+| Query | 6 threads | 12 threads | 18 threads |
+| --- | ---: | ---: | ---: |
+| `GROUP BY l_partkey, l_suppkey` | 1,673 → 564 | 1,224 → 365 | 969 → 306 |
+| 6.0 M string keys, even | 1,477 → 753 | 978 → 445 | 711 → 333 |
+| `count(DISTINCT o_custkey), avg` by `o_orderpriority` | 646 → 267 | 432 → 184 | 335 → 154 |
+| `GROUP BY o_comment` | 763 → 636 | 480 → 389 | 335 → 295 |
+| 6.0 M string keys, 85% of rows on one | 456 → 358 | 308 → 230 | 238 → 197 |
+| `GROUP BY o_custkey` | 155 → 105 | 118 → 78 | 108 → 73 |
+| 6.0 M integer keys, 85% of rows on one | 146 → 135 | 93 → 97 | 75 → 88 |
+| `GROUP BY l_orderkey` (never partitioned) | 184 → 178 | 108 → 112 | 80 → 84 |
+
+With #257 every partitioned query is faster with the option at every thread
+count, except the skewed integer key, which is 4% slower at 12 threads and
+17% slower at 18. At 12 and 18 threads `count(DISTINCT l_partkey), avg, sum`
+by `l_returnflag` went from 1,651 to 498 ms and from 1,408 to 417 ms. A third
+build in the same rounds, without #257 and with the option off, measured the
+same as the build with #257 and the option off, so the ordinary grouping does
+not change. The queries with a spill directory and the 22 TPC-H queries were
+not run on that machine.
+
+Limitations: the option stays off in ordinary builds. The
+[group lookup](design/group-index.md) decision keeps the original lookup
+until a replacement passes whole-query measurements on Linux and Apple
+Silicon. Without #257 the groupings by one integer key are up to 130% slower
+on the M5 Max at 18 threads. With it the skewed integer key is still up to 17%
+slower there, and 11% to 16% slower on Linux at half the memory. The Linux
+measurements are from a busy host and were not repeated with #257. The
+context switches are not attributed to call sites. A context takes a
+partition back for the rest of the query, also when the rows that filled it
+were a short run. None of this applies to a nested key, to a grouping with a
+distinct prefix or a filter on its sums, or once the grouping spills: it then
+writes the partitions to disk and continues as before.
+
 ### Parallel join builds and unordered scans
 
 At 64 cores, single-threaded hash-join build work stalled upstream scans and left

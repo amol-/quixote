@@ -8,6 +8,7 @@
 #include "nested.h"
 #include "task_trace.h"
 #include "grouping.h"
+#include "radix_group.h"
 #include "spill.h"
 #include "utf8.h"
 #include "filtered_collect.h"
@@ -133,51 +134,6 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   total.Add(3, sizeof(Batch));
   return total.bytes();
 }
-
-// Pool small interned strings and map nodes. An oversized key must not set
-// the arena's next chunk size when the map then allocates a small node.
-class GroupKeyStorage final : public std::pmr::memory_resource {
- public:
-  explicit GroupKeyStorage(std::pmr::memory_resource* upstream) : arena_(upstream) {}
-
- private:
-  std::pmr::memory_resource* ResourceFor(size_t bytes) {
-    return bytes >= 4096 ? arena_.upstream_resource() : &arena_;
-  }
-  void* do_allocate(size_t bytes, size_t alignment) override {
-    return ResourceFor(bytes)->allocate(bytes, alignment);
-  }
-  void do_deallocate(void* p, size_t bytes, size_t alignment) override {
-    ResourceFor(bytes)->deallocate(p, bytes, alignment);
-  }
-  bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
-  std::pmr::monotonic_buffer_resource arena_;
-};
-
-struct GroupContext {
-  std::optional<GroupKeyStorage> key_storage;
-  std::optional<GroupState> state;
-  std::optional<size_t> range_begin;
-  size_t readers = 0;
-  bool last_slice_claimed = false;
-  // Set when these groups were merged into another context's and wait to be
-  // freed: dense counts, or the input of a parallel merge.
-  bool release = false;
-  // Set while a context frees the input of a parallel merge outside the lock.
-  bool releasing = false;
-  // This context's group count after its last batch. Other contexts read it
-  // under the pipeline's lock; the state itself belongs to its context.
-  uint32_t settled = 0;
-
-  void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
-    state.emplace(resource, plan, &key_storage.emplace(resource));
-  }
-  void Reset() {
-    range_begin.reset();
-    state.reset();
-    key_storage.reset();
-  }
-};
 
 class GroupMemory final : public std::pmr::memory_resource {
  public:
@@ -717,6 +673,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (spill_->phase != GroupSpill::Phase::Input) {
           scan_work.read_bytes = 0;
           if (active_) return InvokeResult::Waiting;
+          if (spill_->phase == GroupSpill::Phase::Flush && radix_)
+            return RadixSpillStep(query, index, lock);
           if (spill_->phase == GroupSpill::Phase::Flush && spill_->parallel_flush &&
               !spill_->oversized_keys.load(std::memory_order_relaxed))
             return FlushContext(query, index, lock);
@@ -736,6 +694,38 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
               spill_->phase == GroupSpill::Phase::ParallelPublish) query.Wake();
           return result;
         }
+      }
+      if (!finished_ && eof_ && !active_ && radix_active_.load(std::memory_order_acquire)) {
+        const auto result = RadixFinalizeStep(query, index, lock);
+        if (result == InvokeResult::Ready) remaining = 0;
+        return result;
+      }
+      // A context writes the groups it held when the partitions were made to
+      // the partitions before it takes more input: one range a call, since it
+      // can hold millions of them. It counts as an active invocation, so
+      // neither a spill nor the end of input reads its groups between steps.
+      if (!finished_ && !eof_ && radix_active_.load(std::memory_order_acquire) &&
+          !radix_->WorkerLocalFlushed(index)) {
+        auto radix = radix_;
+        ++active_;
+        lock.unlock();
+        {
+          ProfileScope build(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
+          radix->FlushLocalGroupState(index, groups_[index], 32768, kHandoverBytes);
+        }
+        lock.lock();
+        // The partials a step queues are a second copy of its groups, with
+        // every string written out again, until a batch drains them. No batch
+        // tests the memory while every context is in these steps, so each
+        // step does. A spill writes the queued partials to disk as they are.
+        if (spillable && RadixMemoryPressure()) {
+          spill_->spilled = true;
+          spill_->phase = GroupSpill::Phase::Flush;
+        }
+        if (!--active_ && (eof_ || (spillable && spill_->phase == GroupSpill::Phase::Flush)))
+          wake_after_lock = true;
+        remaining = 0;
+        return InvokeResult::Ready;
       }
       if (!finished_ && eof_ && !active_ && !groups_.empty() && !merge_target_) {
         ProfileScope phase(output_->op);
@@ -1024,6 +1014,24 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::optional<Batch> result;
     if (!reduced) {
       if (!groups_.empty()) {
+        // A context that took this batch before the partitions were made
+        // still adds it to its own groups, which it has not handed over.
+        if (radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index)) {
+          ProfileScope build(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
+          auto& radix = *radix_;
+          const size_t rows = selection ? selection->size() : count;
+          const auto own_rows = radix.ScatterBatch(index, local.scratch, columns, begin, count, selection, 4 * rows);
+          if (!own_rows.empty()) {
+            auto& own = groups_[index];
+            if (!own.state) {
+              own.Init(spillable ? static_cast<std::pmr::memory_resource*>(&spill_->context_memory[index])
+                                 : static_cast<std::pmr::memory_resource*>(resource_.get()), *plan_);
+            }
+            // The profile shows the batches whose rows a context kept from a partition.
+            ProfileScope kept(output_->op, "GroupBy.RadixOwn", ProfilePhase::Build);
+            AccumulateGroups(local.scratch, *plan_, columns, begin, count, own_rows, *own.state);
+          }
+        } else {
         auto& group = *groups_[index].state;
         const char* phase = "GroupBy.Build";
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -1059,6 +1067,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, group);
 #endif
         }
+        }
       } else if (plan_->aggregate) {
         if (local.accumulators.empty()) local.accumulators.resize(plan_->values.size());
         if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
@@ -1083,7 +1092,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // when the contexts other than the largest hold 32,768 groups, and
       // their counts only grow. One context alone never merges, so it keeps
       // its lookups: they are its final grouping.
-      if (!groups_.empty() && groups_[index].state->MayAppend() &&
+      if (!radix_active_.load(std::memory_order_relaxed) && !groups_.empty() &&
+          groups_[index].state && groups_[index].state->MayAppend() &&
           !group_merge_certain_.load(std::memory_order_relaxed)) {
         groups_[index].settled = static_cast<uint32_t>(groups_[index].state->size());
         uint64_t total = 0, largest = 0;
@@ -1094,13 +1104,65 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (total - largest >= 32768) group_merge_certain_.store(true, std::memory_order_relaxed);
       }
 #endif
-      if (spillable && (spill_->deferred_bitmaps[index] || (groups_[index].state->size() &&
-          (&groups_[index].state->plan != plan_.get() ||
-           GroupMemoryPressure(*groups_[index].state, groups_.size() > 1, false,
-                               spill_->context_memory[index].size()))))) {
-        spill_->spilled = true;
-        spill_->phase = GroupSpill::Phase::Flush;
+      if (spillable) {
+        if (radix_) {
+          if (spill_->deferred_bitmaps[index] || RadixMemoryPressure()) {
+            spill_->spilled = true;
+            spill_->phase = GroupSpill::Phase::Flush;
+          }
+        } else if (spill_->deferred_bitmaps[index] || (groups_[index].state && groups_[index].state->size() &&
+            (&groups_[index].state->plan != plan_.get() ||
+             GroupMemoryPressure(*groups_[index].state, groups_.size() > 1, false,
+                                 spill_->context_memory[index].size())))) {
+          spill_->spilled = true;
+          spill_->phase = GroupSpill::Phase::Flush;
+        }
       }
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      if (!groups_.empty() && !radix_ && groups_[index].state)
+        groups_[index].bitmap = groups_[index].state->DistinctWords() != 0;
+      // Partitions start only while no context holds its groups as a bitmap.
+      // Each context writes its groups to the partitions at its next batch,
+      // which takes a full entry for every group: millions of them for a
+      // context that held one bit each, with no test of the memory that needs
+      // and no way to spill first. Such a grouping stays on the path that
+      // merges at end of input, also when that context takes no more batches.
+      // A context in its first batch has not said yet which form it holds, so
+      // it can expand that one batch.
+      if (!groups_.empty() && !radix_ &&
+          (!spillable || (!spill_->spilled && spill_->phase == GroupSpill::Phase::Input &&
+                          std::ranges::none_of(spill_->deferred_bitmaps, [](const auto& b) { return b != nullptr; }))) &&
+          RadixGroupState::Eligible(*plan_, groups_.size(), prefix_ != nullptr, sum_filter_.has_value()) &&
+          groups_[index].state) {
+        const auto batches = ++groups_[index].batches;
+        const auto& g = *groups_[index].state;
+        size_t threshold = (budget_->state()->limit / groups_.size() < (64ULL << 20))
+            ? RadixGroupState::kTightActivateGroups
+            : RadixGroupState::kActivateGroups;
+        if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
+          threshold = set;
+        if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
+            ((batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
+            std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
+          uint64_t headroom = 0;
+          {
+            const auto& bstate = *budget_->state();
+            std::lock_guard bguard(bstate.ledger->mutex);
+            headroom = bstate.limit > bstate.used ? bstate.limit - bstate.used : 0;
+          }
+          if (const auto cfg = RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom)) {
+            std::pmr::memory_resource* table_mem = spillable
+                ? static_cast<std::pmr::memory_resource*>(&spill_->memory)
+                : static_cast<std::pmr::memory_resource*>(resource_.get());
+            const size_t max_q = std::clamp<size_t>(headroom / 8, 256ULL << 10, 64ULL << 20);
+            radix_ = std::allocate_shared<RadixGroupState>(
+                ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
+                groups_.size(), cfg->first, cfg->second, max_q);
+            radix_active_.store(true, std::memory_order_release);
+          }
+        }
+      }
+#endif
       if (!plan_->aggregate) {
         ordered_.Publish(slot, std::move(result));
         if (scan_ && !plan_->row_limit && DrainOrdered() && ordered_waiting_) {
@@ -1798,6 +1860,79 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
+  // One bounded step at end of input, so that a context returns to the
+  // scheduler between steps and a cancelled query stops. A context keeps the
+  // worker or partition it took until that is finished. The step is the
+  // merge's quantum of 32,768 groups.
+  InvokeResult RadixFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    constexpr size_t step_rows = 32768;
+    auto radix = radix_;
+    if (spill_ && !radix->finalize_started) {
+      radix->finalize_started = true;
+      // The rest of the work adds groups to the partitions and tests no
+      // memory limit: a group for each row that no partition has grouped
+      // yet, and the groups the contexts kept, which are held twice while
+      // they are handed over. Where that may not fit, write the grouping to
+      // disk now, while no context has begun. A new group takes its keys,
+      // accumulators, decimal sums and moments, in storage that can be twice
+      // as large as it needs after it grows, and the text of its row.
+      size_t kept = 0;
+      for (const auto& memory : spill_->context_memory) kept += memory.size();
+      const auto& state = *budget_->state();
+      uint64_t free = 0;
+      {
+        std::lock_guard guard(state.ledger->mutex);
+        free = state.limit > state.used ? state.limit - state.used : 0;
+      }
+      if (free < 2 * radix->PendingRows() * GroupRowBytes() + radix->PendingBytes() + kept) {
+        spill_->spilled = true;
+        spill_->phase = GroupSpill::Phase::Flush;
+        query.Wake();
+        return InvokeResult::Ready;
+      }
+    }
+    auto& claim = radix->FinalClaim(index);
+    if (!radix->AllEofWorkersFlushed()) {
+      if (claim == SIZE_MAX && (claim = radix->ClaimEofWorker()) == SIZE_MAX) return InvokeResult::Waiting;
+      const size_t w = claim;
+      ProfileScope phase(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
+      lock.unlock();
+      if (!radix->FlushLocalGroupState(w, groups_[w], step_rows, kHandoverBytes)) return InvokeResult::Ready;
+      radix->FinishWorkerFlush(w);
+      claim = SIZE_MAX;
+      if (radix->MarkWorkerFlushedEof()) query.Wake();
+      return InvokeResult::Ready;
+    }
+    if (claim == SIZE_MAX && (claim = radix->ClaimFinalPartition()) == SIZE_MAX) return InvokeResult::Waiting;
+    const size_t p = claim;
+    ProfileScope drain(output_->op, "GroupBy.RadixDrain", ProfilePhase::Probe);
+    lock.unlock();
+    if (!radix->DrainPartitionFinal(p, step_rows)) return InvokeResult::Ready;
+    claim = SIZE_MAX;
+    lock.lock();
+    if (radix->MarkFinalPartitionDone()) {
+      groups_.swap(radix->targets());
+      for (auto& local : locals_) {
+        local.scratch = KernelScratch(resource_.get());
+        std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
+      }
+      for (size_t i = groups_.size(); i-- > 0;) {
+        if (groups_[i].state && groups_[i].state->size())
+          group_slices_.push_back({i, 0, groups_[i].state->size(), true});
+        else
+          groups_[i].Reset();
+      }
+      radix_.reset();
+      radix_active_.store(false, std::memory_order_release);
+      merge_target_ = 0;
+      merged_ = true;
+      parallel_output_ = true;
+      lock.unlock();
+      query.Wake();
+    }
+    return InvokeResult::Ready;
+  }
+
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // Adds one range of every context's dense counts to the merge target.
   InvokeResult MergeDenseRange(QueryState& query, std::unique_lock<std::mutex>& lock) {
@@ -1937,13 +2072,22 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return peak.bytes() >= ceiling;
   }
 
+  // The storage of one group without its text: lookup, keys, accumulators,
+  // moments and decimal sums.
+  size_t GroupRowBytes() const {
+    return 32 + moment_bytes_per_group_ + 9 * plan_->keys.size() + sizeof(Accumulator) * plan_->values.size() +
+        (has_decimal_sums_ ? sizeof(DecimalSum) * plan_->values.size() : 0);
+  }
+
   bool MergeWouldExceedShare(size_t rows) const {
     const auto& state = *budget_->state();
-    const size_t row_bytes = 32 + moment_bytes_per_group_ + 9 * plan_->keys.size() + sizeof(Accumulator) * plan_->values.size() +
-        (has_decimal_sums_ ? sizeof(DecimalSum) * plan_->values.size() : 0);
+    const size_t row_bytes = GroupRowBytes();
     std::lock_guard guard(state.ledger->mutex);
     return rows > (state.limit - state.used) / 2 / row_bytes;
   }
+
+  // The encoded bytes a context hands to the partitions in one step.
+  static constexpr size_t kHandoverBytes = 8 << 20;
 
   bool GroupMemoryPressure([[maybe_unused]] const GroupState& group,
                            bool parallel_input = false,
@@ -1980,6 +2124,121 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (has_variable_groups_) return used >= free / 3;
     // Growing tables can hold an old vector and its double-sized replacement at once.
     return used >= free / 2;
+  }
+
+  bool RadixMemoryPressure() const {
+    const auto& state = *budget_->state();
+    std::lock_guard guard(state.ledger->mutex);
+    const auto free = state.limit - state.used;
+    const auto used = spill_->memory.size();
+    if (spill_->parallel_flush && !spill_->oversized_keys.load(std::memory_order_relaxed)) {
+      // The same room as GroupMemoryPressure leaves contexts that flush in
+      // parallel. No context holds a table of its own share here, so the
+      // limit for one context does not apply.
+      if (groups_.size() >= 8 && plan_->values.size() <= 4) return used >= (free / 4) * 3;
+      return used >= free / 2;
+    }
+    return has_variable_groups_ ? used >= free / 3 : used >= free / 2;
+  }
+
+  // Writes a partitioned grouping to the spill partitions, one frame a call.
+  // First each worker's own groups and its staged rows, then each partition.
+  // Contexts claim the workers and the partitions between them, as at end of
+  // input, where the frames can be written in parallel; otherwise context
+  // zero takes them all in turn. No input invocation runs meanwhile.
+  //
+  // A partition gives up memory at every step: its queued partial batches go
+  // to disk as they are, then its table without its lookup, then its queued
+  // rows through a small table at a time.
+  InvokeResult RadixSpillStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    ProfileScope flush(output_->op, "GroupBy.Spill");
+    auto& spill = *spill_;
+    auto radix = radix_;
+    const bool parallel = spill.parallel_flush && !spill.oversized_keys.load(std::memory_order_relaxed);
+    if (!parallel && index != 0) return InvokeResult::Waiting;
+    if (!radix->spill_started) {
+      radix->spill_started = true;
+      // Input invocations have settled. Scan tails can still borrow selection
+      // indices and scan columns, but expression temporaries can be released.
+      for (auto& local : locals_) local.scratch = KernelScratch(resource_.get());
+    }
+    const size_t frame_bytes = parallel ? ParallelFlushFrameBytes() :
+        std::max<uint64_t>(1, std::min<uint64_t>(1 << 20, budget_->state()->limit / 64));
+    const size_t frame_rows = parallel ? std::max<size_t>(16384, frame_bytes / 32) : 16384;
+    auto write = [&](const Batch& batch) {
+      spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get(), index);
+      return InvokeResult::Ready;
+    };
+    auto& claim = radix->FinalClaim(index);
+    auto& cursor = radix->SpillCursor(index);
+    if (!radix->AllEofWorkersFlushed()) {
+      if (claim == SIZE_MAX && (claim = radix->ClaimEofWorker()) == SIZE_MAX) return InvokeResult::Waiting;
+      const size_t w = claim;
+      lock.unlock();
+      if (cursor.stage == 0) {
+        if (auto& bitmap = spill.deferred_bitmaps[w]) {
+          if (cursor.offset < bitmap->SpillExtent())
+            return write(bitmap->EncodePartials(budget_, spill.frame_schema, cursor.offset, frame_rows, frame_bytes));
+          bitmap.reset();
+        }
+        // The partitions already hold the groups a worker handed over before
+        // the spill began.
+        cursor.offset = radix->LocalFlushPosition(w);
+        cursor.stage = 1;
+      }
+      if (groups_[w].state) {
+        auto& state = *groups_[w].state;
+        if (cursor.offset < state.SpillExtent())
+          return write(state.EncodePartials(budget_, spill.frame_schema, cursor.offset, frame_rows, frame_bytes));
+        groups_[w].Reset();
+      }
+      radix->FinishWorkerFlush(w);
+      claim = SIZE_MAX;
+      cursor = {};
+      if (radix->MarkWorkerFlushedEof()) query.Wake();
+      return InvokeResult::Ready;
+    }
+    if (claim == SIZE_MAX && (claim = radix->ClaimFinalPartition()) == SIZE_MAX) return InvokeResult::Waiting;
+    const size_t p = claim;
+    lock.unlock();
+    if (cursor.stage == 0) {
+      if (auto batch = radix->PopSpillPartialBatch(p)) return write(*batch);
+      cursor.stage = 1;
+    }
+    while (true) {
+      if (cursor.stage == 1) {
+        radix->DropPartitionLookup(p);
+        auto& target = radix->targets()[p];
+        if (target.state && cursor.offset < target.state->SpillExtent())
+          return write(target.state->EncodePartials(budget_, spill.frame_schema, cursor.offset, frame_rows, frame_bytes));
+        target.Reset();
+        cursor.offset = 0;
+        cursor.stage = 2;
+      }
+      if (!radix->DrainSpillSlice(p, std::min<size_t>(frame_rows, 65536))) break;
+      cursor.stage = 1;
+    }
+    claim = SIZE_MAX;
+    cursor = {};
+    lock.lock();
+    if (radix->MarkFinalPartitionDone()) {
+      radix_.reset();
+      radix_active_.store(false, std::memory_order_release);
+      for (size_t i = 0; i < groups_.size(); ++i) {
+        auto& g = groups_[i];
+        g.Reset();
+        if (!eof_) {
+          spill.PrepareFloatingRows(*plan_, budget_);
+          g.Init(&spill.context_memory[i], spill.float_rows ? *spill.float_rows : *plan_);
+        }
+      }
+      spill.source = 0;
+      spill.position = 0;
+      if (eof_) spill.Push(spill.partitions, 1);
+      spill.phase = eof_ ? GroupSpill::Phase::Read : GroupSpill::Phase::Input;
+      query.Wake();
+    }
+    return InvokeResult::Ready;
   }
 
   size_t SpillPublishRows(size_t publishers) const {
@@ -2110,6 +2369,24 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
+  // The size of one frame of partials where every context writes frames at
+  // once: large, since each frame is a round trip to an I/O thread, within
+  // what the contexts can hold together.
+  size_t ParallelFlushFrameBytes() const {
+    const auto& st = *budget_->state();
+    uint64_t free_bytes = 0;
+    {
+      std::lock_guard guard(st.ledger->mutex);
+      free_bytes = st.limit > st.used ? st.limit - st.used : 0;
+    }
+    const auto per_context = st.limit / groups_.size();
+    const uint64_t target = per_context >= (128u << 20)
+        ? std::min<uint64_t>(16 << 20, per_context / 16)
+        : std::min<uint64_t>(8 << 20, per_context / 64);
+    const uint64_t free_cap = std::max<uint64_t>(64 << 10, free_bytes / groups_.size() / 8);
+    return static_cast<size_t>(std::min(target, free_cap));
+  }
+
   InvokeResult FlushContext(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     ProfileScope phase(output_->op, "GroupBy.Spill");
     auto& spill = *spill_;
@@ -2120,18 +2397,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& state = bitmap ? *bitmap : *group.state;
     if (position == 0) locals_[index].scratch = KernelScratch(resource_.get());
     if (position < state.SpillExtent()) {
-      const auto& st = *budget_->state();
-      uint64_t free_bytes = 0;
-      {
-        std::lock_guard guard(st.ledger->mutex);
-        free_bytes = st.limit > st.used ? st.limit - st.used : 0;
-      }
-      const auto per_context = st.limit / groups_.size();
-      const uint64_t target = per_context >= (128u << 20)
-          ? std::min<uint64_t>(16 << 20, per_context / 16)
-          : std::min<uint64_t>(8 << 20, per_context / 64);
-      const uint64_t free_cap = std::max<uint64_t>(64 << 10, free_bytes / groups_.size() / 8);
-      const size_t bytes = static_cast<size_t>(std::min(target, free_cap));
+      const size_t bytes = ParallelFlushFrameBytes();
       lock.unlock();
       auto batch = state.EncodePartials(budget_, spill.frame_schema, position, std::max<size_t>(16384, bytes / 32), bytes);
       spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get(), index);
@@ -2620,6 +2886,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
   std::optional<ParallelGroupMerge> parallel_merge_;
+  std::shared_ptr<RadixGroupState> radix_;
   // Bitmap words that one context adds per claim in a merge of dense counts.
   static constexpr size_t kDenseMergeWords = 1024;
   // dense_merge_: contexts are adding ranges of dense counts to the merge
@@ -2628,6 +2895,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool merged_ = false, parallel_output_ = false, dense_merge_ = false;
   // Set once the contexts hold enough groups that the parallel merge will run.
   std::atomic<bool> group_merge_certain_{false};
+  std::atomic<bool> radix_active_{false};
   uint32_t dense_merging_ = 0;
   std::unique_ptr<ScanState> scan_;
   std::pmr::vector<ScanKeyFilter> runtime_filters_;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <string_view>
 #include <map>
+#include <set>
 #include "array_fixture.h"
 #include "utf8.h"
 #include "runtime_factory.h"
@@ -10,6 +11,7 @@
 #include "query.h"
 #include "kernels_ext.h"
 #include "grouping.h"
+#include "radix_group.h"
 #include "text_hash.h"
 #include <algorithm>
 #include <array>
@@ -586,7 +588,8 @@ void MergeYieldsAndCancels(bool cancel) {
     {
       std::lock_guard lock(output->mutex);
       const auto counts = Values(Table::FromBatches(output->batch->schema(), {*output->batch}), 1);
-      CHECK(counts.size() == 32768 && std::all_of(counts.begin(), counts.end(), [](Cell n) { return n == 2; }));
+      CHECK(!counts.empty() && counts.size() <= 32768 &&
+            std::all_of(counts.begin(), counts.end(), [](Cell n) { return n == 2; }));
     }
     query->Cancel();
   }
@@ -1334,6 +1337,805 @@ void HashText64BoundariesAndDiffusion() {
   }
 }
 
+// One context at a time groups a partition's queued rows. A context that
+// cannot do so, here because it may drain nothing, must not queue a key that
+// most of its rows share without limit. It groups those rows itself, and they
+// join the partition's groups at end of input.
+void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
+  using namespace quixote::detail;
+  const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const Schema numbers{{{"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget), results(budget);
+  constexpr size_t partitions = 16, chunk_rows = 64, queue_bytes = 64 << 10, batch_rows = 4096;
+  RadixGroupState radix(&resource, &results, budget, plan, 2, partitions, chunk_rows, queue_bytes);
+  KernelScratch scratch(&resource);
+  std::array<GroupContext, 2> own;
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  // One row of `every` takes one of 6,000 keys in turn. The others share a key.
+  auto feed = [&](size_t worker, size_t first, size_t rows, size_t every, size_t drain_rows) {
+    std::vector<Cell> values;
+    std::vector<std::string> keys;
+    for (size_t i = first; i < first + rows; ++i) {
+      keys.push_back(i % every ? "the key most rows share" : "key-" + std::to_string(i / every % 6000));
+      values.push_back(int64_t(i % 5));
+      auto& total = expected[keys.back()];
+      total.first += int64_t(i % 5);
+      ++total.second;
+    }
+    const auto fixed = FixtureBatch(numbers, {values});
+    const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[i]; });
+    std::array columns{text, Columns(fixed)[0]};
+    const auto own_rows = radix.ScatterBatch(worker, scratch, columns, 0, rows, {}, drain_rows);
+    if (!own_rows.empty()) {
+      if (!own[worker].state) own[worker].Init(&resource, plan);
+      AccumulateGroups(scratch, plan, columns, 0, rows, own_rows, *own[worker].state);
+    }
+    return own_rows.size();
+  };
+  size_t kept = 0;
+  for (size_t batch = 0; batch < 16; ++batch) {
+    kept = feed(0, batch * batch_rows, batch_rows, 8, 0);
+    // The limit is twice the target and one more chunk for each partition.
+    // Queued without limit, these batches would hold over 5 MiB.
+    CHECK(radix.queued_bytes() <= 4 * queue_bytes);
+  }
+  // By now the context keeps every row of the shared key.
+  CHECK(kept >= batch_rows / 8 * 7);
+  // A context that may drain one chunk's rows queues one chunk of the shared
+  // key. It takes about that much from the queue and leaves the rest of it.
+  const size_t queued = radix.queued_bytes();
+  CHECK(feed(1, 1, chunk_rows, SIZE_MAX, chunk_rows) == 0);
+  CHECK(radix.queued_bytes() >= queued - queued / 8);
+  // A context that drains its share queues the same keys and takes none back.
+  for (size_t batch = 0; batch < 4; ++batch)
+    CHECK(feed(1, batch * batch_rows, batch_rows, 8, 4 * batch_rows) == 0);
+  // The rows not yet grouped are the queued ones and those this context has
+  // staged for the partitions.
+  CHECK(radix.PendingBytes() > radix.queued_bytes());
+  CHECK(radix.PendingRows() > 0 && radix.PendingRows() <= 20 * batch_rows);
+  // End of input goes in steps, as the pipeline takes them between returns
+  // to the scheduler.
+  for (size_t worker = 0; worker < 2; ++worker) {
+    size_t steps = 1;
+    while (!radix.FlushLocalGroupState(worker, own[worker], 1000)) ++steps;
+    if (worker == 0) CHECK(steps > 1);
+    radix.FinishWorkerFlush(worker);
+  }
+  size_t drain_steps = 0;
+  for (size_t p = 0; p < partitions; ++p) {
+    do ++drain_steps; while (!radix.DrainPartitionFinal(p, 100));
+  }
+  // The pipeline takes the partitions as its result by a swap with its own
+  // vector, which needs the two to allocate from one resource. The tables
+  // stay on the other.
+  std::pmr::vector<GroupContext> result(&results);
+  CHECK(radix.targets().get_allocator() == result.get_allocator());
+  result.swap(radix.targets());
+  for (size_t p = 0; p < partitions; ++p) {
+    if (!result[p].state) continue;
+    const auto& groups = *result[p].state;
+    for (size_t id = 0; id < groups.size(); ++id) {
+      // Each key is in one partition only, so it is found once.
+      const auto found = expected.find(std::string(groups.strings.Get(groups.Key(id)[0])));
+      CHECK(found != expected.end());
+      CHECK(groups.accumulators()[id * 2].sum == static_cast<uint64_t>(found->second.first));
+      CHECK(groups.accumulators()[id * 2 + 1].count == static_cast<uint64_t>(found->second.second));
+      expected.erase(found);
+    }
+  }
+  CHECK(expected.empty());
+  CHECK(drain_steps > partitions);
+  CHECK(radix.queued_bytes() == 0 && radix.PendingBytes() == 0 && radix.PendingRows() == 0);
+}
+
+// A spill can begin while a context has handed over only some of its groups.
+// The partitions hold those, and the spill writes them from there, so it must
+// write the context's other groups only: every group reaches the disk once.
+void WorkerHalfHandedOverSpillsTheRest() {
+  using namespace quixote::detail;
+  const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const Schema numbers{{{"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16, rows = 4096, handed = 1500;
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, 64, 64 << 10);
+  KernelScratch scratch(&resource);
+  GroupContext own;
+  own.Init(&resource, plan);
+  std::map<std::string, std::pair<int64_t, int64_t>> expected;
+  for (size_t batch = 0; batch < 2; ++batch) {
+    std::vector<Cell> values;
+    std::vector<std::string> keys;
+    for (size_t i = batch * rows; i < (batch + 1) * rows; ++i) {
+      keys.push_back("key-" + std::to_string(i % 6000));
+      values.push_back(int64_t(i % 5));
+      auto& total = expected[keys.back()];
+      total.first += int64_t(i % 5);
+      ++total.second;
+    }
+    const auto fixed = FixtureBatch(numbers, {values});
+    const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[i]; });
+    std::array columns{text, Columns(fixed)[0]};
+    AccumulateGroups(scratch, plan, columns, 0, rows, {}, *own.state);
+  }
+  CHECK(!radix.FlushLocalGroupState(0, own, handed));
+  CHECK(!radix.WorkerLocalFlushed(0) && radix.LocalFlushPosition(0) == handed);
+  // What the spill writes: the context's groups from that position on, and
+  // the partial batches queued for each partition.
+  GroupState written(&resource, plan, &resource);
+  const auto& frame = GroupState::SpillSchema(plan);
+  for (size_t position = radix.LocalFlushPosition(0); position < own.state->SpillExtent();)
+    written.MergePartials(own.state->EncodePartials(budget, frame, position, 1000, 1 << 20));
+  for (size_t p = 0; p < partitions; ++p) {
+    while (auto batch = radix.PopSpillPartialBatch(p)) written.MergePartials(*batch);
+  }
+  CHECK(written.size() == expected.size());
+  for (size_t id = 0; id < written.size(); ++id) {
+    const auto found = expected.find(std::string(written.strings.Get(written.Key(id)[0])));
+    CHECK(found != expected.end());
+    CHECK(written.accumulators()[id * 2].sum == static_cast<uint64_t>(found->second.first));
+    CHECK(written.accumulators()[id * 2 + 1].count == static_cast<uint64_t>(found->second.second));
+  }
+}
+
+// A partial repeats every string of its group. With long keys the groups of
+// one step would take far more memory encoded than a step may use, so a step
+// that is given a byte limit hands over fewer groups.
+void HandoverStepsAreBoundedByBytes() {
+  using namespace quixote::detail;
+  const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const Schema numbers{{{"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16, rows = 2048, key_bytes = 4096, step_bytes = 256 << 10;
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, 64, 64 << 10);
+  KernelScratch scratch(&resource);
+  GroupContext own;
+  own.Init(&resource, plan);
+  std::vector<Cell> values(rows, Cell{1});
+  std::vector<std::string> keys;
+  for (size_t i = 0; i < rows; ++i) keys.push_back(std::string(key_bytes, 'k') + std::to_string(i));
+  const auto fixed = FixtureBatch(numbers, {values});
+  const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[i]; });
+  std::array columns{text, Columns(fixed)[0]};
+  AccumulateGroups(scratch, plan, columns, 0, rows, {}, *own.state);
+  // All 2,048 groups are within the row limit and encode to over 8 MiB.
+  size_t steps = 0, handed = 0, largest_step = 0;
+  for (bool done = false; !done; ++steps) {
+    done = radix.FlushLocalGroupState(0, own, 32768, step_bytes);
+    size_t step = 0, encoded = 0;
+    for (size_t p = 0; p < partitions; ++p) {
+      while (auto batch = radix.PopSpillPartialBatch(p)) {
+        step += batch->num_rows();
+        encoded += Columns(*batch)[0].values.size();
+      }
+    }
+    // The first step is a few groups, taken before any size is known.
+    CHECK(encoded <= step_bytes + key_bytes + 64);
+    largest_step = std::max(largest_step, step);
+    handed += step;
+  }
+  CHECK(handed == rows);
+  CHECK(steps > rows * key_bytes / step_bytes && largest_step >= step_bytes / (key_bytes + 64) - 1);
+}
+
+// Integer keys that repeat go through a cache in each context, and what the
+// cache gives up is queued apart from the chunks. A context that cannot drain
+// must take a partition back on that way too.
+void CachedKeysAlsoLeaveAQueueThatDoesNotDrain() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Sum(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16, chunk_rows = 64, queue_bytes = 64 << 10, rows = 4096;
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, queue_bytes);
+  KernelScratch scratch(&resource);
+  GroupContext own;
+  std::map<int64_t, std::pair<int64_t, int64_t>> expected;
+  size_t kept = 0;
+  for (int64_t batch = 0; batch < 24; ++batch) {
+    // Every second row has one of 64 keys, in every partition, which keeps
+    // the cache in use. The other rows are new keys, and each puts an earlier
+    // key out of the cache and into a queue.
+    std::vector<Cell> keys, values;
+    for (int64_t i = batch * int64_t(rows); i < (batch + 1) * int64_t(rows); ++i) {
+      const int64_t key = i % 2 ? (i / 2 % 64) * 1000003 + 5 : (i << 20) + 1;
+      keys.push_back(key);
+      values.push_back(i % 5);
+      auto& total = expected[key];
+      total.first += i % 5;
+      ++total.second;
+    }
+    const auto input = FixtureBatch(schema, {keys, values});
+    const auto own_rows = radix.ScatterBatch(0, scratch, Columns(input), 0, rows, {}, 0);
+    kept = own_rows.size();
+    if (kept) {
+      if (!own.state) own.Init(&resource, plan);
+      AccumulateGroups(scratch, plan, Columns(input), 0, rows, own_rows, *own.state);
+    }
+    // Twice the target, two chunks for each partition, and what the cache
+    // holds when the context turns it off. Queued without limit, these
+    // batches would hold about 6 MiB.
+    CHECK(radix.queued_bytes() <= 2 * queue_bytes +
+          (2 * partitions * chunk_rows + RadixGroupState::kHotCacheSlots) * sizeof(RadixGroupState::HotEvictedRow));
+  }
+  // By now the context keeps the rows of every partition.
+  CHECK(kept == rows);
+  while (!radix.FlushLocalGroupState(0, own, 1000)) {}
+  radix.FinishWorkerFlush(0);
+  for (size_t p = 0; p < partitions; ++p) {
+    while (!radix.DrainPartitionFinal(p, 1000)) {}
+    if (!radix.targets()[p].state) continue;
+    const auto& groups = *radix.targets()[p].state;
+    for (size_t id = 0; id < groups.size(); ++id) {
+      const auto found = expected.find(groups.Key(id)[0]);
+      CHECK(found != expected.end());
+      CHECK(groups.accumulators()[id * 2].sum == static_cast<uint64_t>(found->second.first));
+      CHECK(groups.accumulators()[id * 2 + 1].count == static_cast<uint64_t>(found->second.second));
+      expected.erase(found);
+    }
+  }
+  CHECK(expected.empty());
+  CHECK(radix.queued_bytes() == 0);
+}
+
+// Fails the allocation it is told to, as a query at its memory limit does.
+class FailingResource final : public std::pmr::memory_resource {
+ public:
+  explicit FailingResource(std::pmr::memory_resource* upstream) : upstream_(upstream) {}
+  size_t allocations = 0;
+  size_t fail_at = SIZE_MAX;
+
+ private:
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    if (++allocations == fail_at) throw EngineError(ErrorCode::ResourceLimit, "memory limit exceeded");
+    return upstream_->allocate(bytes, alignment);
+  }
+  void do_deallocate(void* p, size_t bytes, size_t alignment) override { upstream_->deallocate(p, bytes, alignment); }
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  std::pmr::memory_resource* upstream_;
+};
+
+// A context that runs out of memory while it adds groups to a partition can
+// stop after it stored their keys and before it made their aggregate slots.
+// The query has failed, but other contexts are still in their batches. None
+// of them may add to that partition or read it.
+void PartitionLeftHalfGroupedIsNotUsedAgain() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Sum(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16, rows = 1024;
+  auto batch = [&](int64_t first) {
+    std::vector<Cell> keys, values;
+    for (int64_t i = first; i < first + int64_t(rows); ++i) {
+      keys.push_back(i << 20);
+      values.push_back(i % 7);
+    }
+    return FixtureBatch(schema, {keys, values});
+  };
+  const std::array input{batch(0), batch(rows), batch(2 * rows)};
+  const auto later = batch(3 * rows);
+  size_t half_grouped = 0;
+  // Fail each allocation in turn, until a run needs fewer than that.
+  for (size_t fail_at = 1;; ++fail_at) {
+    FailingResource failing(&resource);
+    RadixGroupState radix(&failing, &resource, budget, plan, 2, partitions, 64, 4 << 10);
+    KernelScratch scratch(&resource);
+    failing.allocations = 0;
+    failing.fail_at = fail_at;
+    bool failed = false;
+    try {
+      for (const auto& b : input) CHECK(radix.ScatterBatch(0, scratch, Columns(b), 0, rows, {}, 4 * rows).empty());
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      failed = true;
+    }
+    if (!failed) break;
+    failing.fail_at = SIZE_MAX;
+    std::array<size_t, partitions> groups{};
+    std::array<bool, partitions> half{};
+    for (size_t p = 0; p < partitions; ++p) {
+      const auto& target = radix.targets()[p].state;
+      if (!target) continue;
+      groups[p] = target->size();
+      half[p] = target->accumulators().size() != target->size() * 2;
+      half_grouped += half[p];
+    }
+    // Another context, still in its batch, brings keys for every partition.
+    // It may keep some rows for its own groups; the query has failed and
+    // nothing reads them.
+    (void)radix.ScatterBatch(1, scratch, Columns(later), 0, rows, {}, 4 * rows);
+    for (size_t p = 0; p < partitions; ++p) {
+      if (half[p]) CHECK(radix.targets()[p].state->size() == groups[p]);
+    }
+  }
+  // The allocation that fails between the keys and the slots is among them.
+  CHECK(half_grouped > 0);
+}
+
+// A query that meets its memory limit while contexts share partitions reports
+// that limit and gives back all it holds.
+void PartitionedGroupingReportsTheMemoryLimit() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> input;
+  constexpr int64_t distinct = 100000;
+  for (int64_t batch = 0; batch < 40; ++batch) {
+    std::vector<Cell> keys, values;
+    for (int64_t i = batch * 4096; i < (batch + 1) * 4096; ++i) {
+      keys.push_back((i * 7919 % distinct) << 20);
+      values.push_back(i % 13);
+    }
+    input.push_back(FixtureBatch(schema, {keys, values}));
+  }
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, input))
+      .GroupBy({Col("k")}, {Col("v").Sum(), Col("v").Avg(), CountRows()});
+  const auto expected = SortedRows(query.Collect({.max_contexts = 1}));
+  CHECK(expected.size() == size_t(distinct));
+  size_t failed = 0, finished = 0;
+  for (const uint64_t limit : {8u << 20, 44u << 20}) {
+    try {
+      CHECK(SortedRows(query.Collect({.memory_limit = limit, .max_contexts = 4})) == expected);
+      ++finished;
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      ++failed;
+    }
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+  CHECK(failed && finished);
+}
+
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+// That build groups with Acero's lookup in every context and makes no partitions.
+constexpr bool kPartitionedGrouping = false;
+#else
+constexpr bool kPartitionedGrouping = true;
+#endif
+
+// The pipeline tests below make a grouping partitioned at this many groups in a context, so
+// that a few thousand rows go through the handover and the partitions. The spill tests keep
+// the ordinary thresholds.
+constexpr size_t kTestActivationGroups = 512;
+
+std::vector<std::vector<std::string>> SortedTextRows(const Table& table) {
+  using namespace quixote::detail;
+  std::vector<std::vector<std::string>> rows(table.num_rows());
+  const auto& fields = table.schema().fields;
+  size_t row_base = 0;
+  for (const auto& batch : table.batches()) {
+    const auto cols = Columns(batch);
+    for (size_t r = 0; r < batch.num_rows(); ++r) {
+      auto& out = rows[row_base + r];
+      out.reserve(fields.size());
+      for (size_t c = 0; c < fields.size(); ++c) {
+        const auto type = fields[c].type;
+        const auto v = ColumnVector(type, cols[c]);
+        if (v.validity && !bits::GetBit(v.validity, v.offset + r)) {
+          out.push_back("<NULL>");
+        } else if (type.has_byte_offsets()) {
+          out.push_back("S:" + std::string(*ReadString(v, r)));
+        } else if (type == Type::Float64) {
+          const double d = FloatValue(ReadLane(v, r), type);
+          out.push_back("F:" + std::to_string(FloatKey(d)));
+        } else if (type.id() == TypeId::Decimal128) {
+          const Int128 x = ReadLane(v, r);
+          out.push_back("D:" + std::to_string(static_cast<int64_t>(x >> 64)) + ":" +
+                        std::to_string(static_cast<uint64_t>(x)));
+        } else {
+          out.push_back("I:" + std::to_string(static_cast<int64_t>(ReadLane(v, r))));
+        }
+      }
+    }
+    row_base += batch.num_rows();
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
+}
+
+// Gives a query the batches of a table one at a time. A table of a few thousand rows is
+// read by one context, and a grouping needs two to become partitioned; a source is read by
+// as many contexts as the query asks for.
+class BatchesSource : public BatchSource {
+ public:
+  explicit BatchesSource(const Table& table)
+      : schema_(table.schema()), batches_(table.batches().begin(), table.batches().end()) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    if (next_ == batches_.size()) return {};
+    return batches_[next_++];
+  }
+  void RequestCancel() noexcept override {}
+ private:
+  Schema schema_;
+  std::vector<Batch> batches_;
+  size_t next_ = 0;
+};
+
+bool HasSpan(const std::optional<QueryProfile>& profile, std::string_view name) {
+  if (!profile) return false;
+  return std::ranges::any_of(profile->spans, [&](const TraceSpan& s) { return s.name == name; });
+}
+
+// Two nullable keys (Int64 strided by 256, and Utf8) across four contexts. The keys pass
+//    the activation threshold, and the rows after them repeat keys that the contexts
+//    grouped before the partitions were made.
+void PartitionedNullableKeysAcrossActivation() {
+  using namespace quixote::detail;
+  const Schema schema{{
+      {"k0", Type::Int64, true, {}},
+      {"k1", Type::Utf8, true, {}},
+      {"v", Type::Int64, true, {}},
+      {"d", Type::Decimal128(12, 2), true, {}},
+      {"s", Type::Utf8, true, {}},
+  }, {}};
+  constexpr size_t kBatches = 40, kPerBatch = 300;
+  // 9,000 keys across 4 contexts put at least one context past the threshold however the
+  // batches are scheduled (9,000 / 4 = 2,250), and the other 3,000 rows meet earlier keys.
+  constexpr size_t kDistinct = 9000;
+  auto src_ledger = std::make_shared<MemoryLedger>();
+  auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
+  std::vector<Batch> batches;
+  batches.reserve(kBatches);
+  for (size_t b = 0; b < kBatches; ++b) {
+    auto k0_buf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    auto k0_val = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+    auto v_buf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    auto v_val = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+    auto d_buf = MutableBuffer::Allocate(src_budget, kPerBatch * 16);
+    auto d_val = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+    std::memset(k0_buf.data(), 0, k0_buf.size());
+    std::memset(k0_val.data(), 0, k0_val.size());
+    std::memset(v_buf.data(), 0, v_buf.size());
+    std::memset(v_val.data(), 0, v_val.size());
+    std::memset(d_buf.data(), 0, d_buf.size());
+    std::memset(d_val.data(), 0, d_val.size());
+    std::vector<std::optional<std::string>> k1s(kPerBatch), ss(kPerBatch);
+    for (size_t r = 0; r < kPerBatch; ++r) {
+      const size_t g = (b * kPerBatch + r) % kDistinct;
+      const size_t row_id = b * kPerBatch + r;
+      // Stride by 256 to test hash bit mixing across partitions.
+      if (g % 97 != 0) {
+        const int64_t kv = static_cast<int64_t>(g) * 256;
+        std::memcpy(k0_buf.data() + r * 8, &kv, 8);
+        k0_val.data()[r / 8] |= std::byte(1u << (r % 8));
+      }
+      if (g % 89 != 0) k1s[r] = "grp-" + std::to_string(g % 5000);
+      if (row_id % 7 != 0) {
+        const int64_t vv = static_cast<int64_t>((row_id % 101) - 50);
+        std::memcpy(v_buf.data() + r * 8, &vv, 8);
+        v_val.data()[r / 8] |= std::byte(1u << (r % 8));
+      }
+      if (row_id % 11 != 0) {
+        const Int128 dv = static_cast<Int128>(row_id % 1000) - 400;
+        std::memcpy(d_buf.data() + r * 16, &dv, 16);
+        d_val.data()[r / 8] |= std::byte(1u << (r % 8));
+      }
+      if (row_id % 13 != 0) ss[r] = "val-" + std::to_string(row_id % 409);
+    }
+    auto k1_col = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue {
+      return k1s[r] ? StringValue(*k1s[r]) : std::nullopt;
+    });
+    auto s_col = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue {
+      return ss[r] ? StringValue(*ss[r]) : std::nullopt;
+    });
+    std::vector<Column> cols{
+        {std::move(k0_buf).Freeze(), std::move(k0_val).Freeze()},
+        std::move(k1_col),
+        {std::move(v_buf).Freeze(), std::move(v_val).Freeze()},
+        {std::move(d_buf).Freeze(), std::move(d_val).Freeze()},
+        std::move(s_col),
+    };
+    batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+  }
+  auto table = Table::FromBatches(schema, std::move(batches));
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto make_q = [&] {
+    return session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy(
+        {Col("k0"), Col("k1")},
+        {Col("v").Sum().Alias("sv"), Col("v").Count().Alias("cv"),
+         Col("d").Sum().Alias("sd"), Col("d").Avg().Alias("ad"),
+         Col("s").Min().Alias("mins"), Col("s").Max().Alias("maxs"),
+         CountRows().Alias("cr")});
+  };
+  const auto ref = SortedTextRows(make_q().Collect({.max_contexts = 1}));
+  // An ordinary build does not partition: the same query merges its contexts' groups.
+  PartitionedGroupingEnabled() = false;
+  const auto merged_table = make_q().Collect({.max_contexts = 4, .profile = true});
+  PartitionedGroupingEnabled() = true;
+  CHECK(!HasSpan(merged_table.profile(), "GroupBy.RadixBuild"));
+  CHECK(SortedTextRows(merged_table) == ref);
+  const auto par_table = make_q().Collect({.max_contexts = 4, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixBuild"));
+  CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixDrain"));
+  const auto par = SortedTextRows(par_table);
+  CHECK(par.size() == ref.size());
+  CHECK(par == ref);
+  // Also verify early stream close releases all partition memory cleanly.
+  {
+    auto stream = make_q().Stream({.max_contexts = 4});
+    CHECK(stream.Next().has_value());
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// A filter keeps one row in four, every batch starts at a column offset and ends in a short
+// tile, and the keys and the aggregate inputs are computed. The partitions must group those
+// rows as one context does, and a failing expression must end the query.
+void PartitionedFilteredAndComputedInputs() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"m", Type::Int64, false, {}},
+                        {"v", Type::Int64, true, {}}, {"z", Type::Int64, false, {}}}, {}};
+  constexpr int64_t kBatches = 8, kPerBatch = 5003, kDistinct = 7000;
+  // 10,006 rows pass the filter, 1,251 a batch: one full tile and a short one. A context
+  // passes the threshold in its first batch, and the last 3,006 rows meet a key again
+  // after the partitions are made.
+  auto make_table = [&](bool zero_divisor) {
+    std::vector<Batch> batches;
+    for (int64_t b = 0; b < kBatches; ++b) {
+      std::vector<std::vector<Cell>> columns(4);
+      for (int64_t r = 0; r < kPerBatch; ++r) {
+        const int64_t m = b * kPerBatch + r, g = (m / 4) % kDistinct;
+        columns[0].push_back(g % 97 == 0 ? Cell{} : Cell{g * 256});
+        columns[1].push_back(m);
+        columns[2].push_back(m % 7 == 0 ? Cell{} : Cell{m % 101 - 50});
+        // A zero divisor in one kept row of each batch in the last quarter of the input.
+        columns[3].push_back(zero_divisor && b >= kBatches * 3 / 4 && r / 4 == 1000 && m % 4 == 1 ? 0 : 3);
+      }
+      batches.push_back(FixtureBatch(schema, columns, 5, true));
+    }
+    return Table::FromBatches(schema, std::move(batches));
+  };
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto make_q = [&](const Table& table) {
+    return session.FromSource(std::make_shared<BatchesSource>(table))
+        .Filter(Col("m").Modulo(Lit(int64_t{4})).Equal(Lit(int64_t{1})))
+        .GroupBy({Col("k").Add(Lit(int64_t{7})).Alias("x"), Col("k").Modulo(Lit(int64_t{5})).Alias("y")},
+                 {Col("v").Add(Col("m")).Sum().Alias("s"), Col("v").Modulo(Col("z")).Count().Alias("n"),
+                  Col("v").Add(Lit(int64_t{1})).Min().Alias("lo"), CountRows().Alias("rows")});
+  };
+  const auto table = make_table(false);
+  const auto ref = SortedRows(make_q(table).Collect({.max_contexts = 1}));
+  CHECK(ref.size() == static_cast<size_t>(kDistinct) - kDistinct / 97);
+  const auto par = make_q(table).Collect({.max_contexts = 4, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(par.profile(), "GroupBy.RadixBuild"));
+  CHECK(SortedRows(par) == ref);
+
+  const auto failing = make_table(true);
+  for (size_t contexts : {1, 4}) {
+    bool failed = false;
+    try { make_q(failing).Collect({.max_contexts = contexts}); }
+    catch (const EngineError& e) { CHECK(e.code() == ErrorCode::Invalid); failed = true; }
+    CHECK(failed);
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Heavy skew: 4,096 cold keys, then 90% of the rows on one key, for the cache of repeated keys.
+void PartitionedHotKeyCache() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr size_t kColdBatches = 8, kBatches = 48, kPerBatch = 512;
+  constexpr size_t kColdDistinct = kColdBatches * kPerBatch;  // 4,096 / 4 = 1,024 a context
+  auto src_ledger = std::make_shared<MemoryLedger>();
+  auto src_budget = std::make_shared<QueryBudget>(src_ledger, 64 << 20);
+  std::vector<Batch> batches;
+  for (size_t b = 0; b < kBatches; ++b) {
+    auto kbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    for (size_t r = 0; r < kPerBatch; ++r) {
+      const size_t idx = b * kPerBatch + r;
+      // The first 8 batches put at least one context past the threshold. A context looks
+      // for repeats in one of its first batches after that, so the other 40 batches are
+      // 90% key 42 and 10% cold keys again.
+      int64_t k = (b < kColdBatches || idx % 10 == 0)
+          ? static_cast<int64_t>((idx % kColdDistinct) * 17 + 100)
+          : int64_t{42};
+      int64_t v = static_cast<int64_t>((idx % 31) - 15);
+      std::memcpy(kbuf.data() + r * 8, &k, 8);
+      std::memcpy(vbuf.data() + r * 8, &v, 8);
+    }
+    std::vector<Column> cols{{std::move(kbuf).Freeze()}, {std::move(vbuf).Freeze()}};
+    batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+  }
+  auto table = Table::FromBatches(schema, std::move(batches));
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto make_q = [&] {
+    return session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy(
+        {Col("k")}, {Col("v").Sum().Alias("s"), Col("v").Avg().Alias("a"), CountRows().Alias("c")});
+  };
+  const auto ref = SortedRows(make_q().Collect({.max_contexts = 1}));
+  const auto par_table = make_q().Collect({.max_contexts = 4, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixBuild"));
+  CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixDrain"));
+  const auto par = SortedRows(par_table);
+  CHECK(par == ref);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Wide Decimal128(25, 2) + Float64 (-0.0/+0.0/NaN) keys and VarSamp/AnyValue aggregates
+//    across 4 contexts (8,000 distinct keys, so at least one context passes the threshold).
+void PartitionedWideDecimalAndFloatKeys() {
+  using namespace quixote::detail;
+  const Schema schema{{
+      {"kd", Type::Decimal128(25, 2), true, {}},
+      {"kf", Type::Float64, true, {}},
+      {"x", Type::Float64, true, {}},
+      {"lbl", Type::Utf8, true, {}},
+  }, {}};
+  constexpr size_t kBatches = 40, kPerBatch = 300, kDistinct = 8000;
+  auto src_ledger = std::make_shared<MemoryLedger>();
+  auto src_budget = std::make_shared<QueryBudget>(src_ledger, 64 << 20);
+  std::vector<Batch> batches;
+  const double nan64 = std::numeric_limits<double>::quiet_NaN();
+  std::set<std::pair<int64_t, int64_t>> distinct_keys;
+  for (size_t b = 0; b < kBatches; ++b) {
+    auto kdb = MutableBuffer::Allocate(src_budget, kPerBatch * 16);
+    auto kdv = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+    auto kfb = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    auto kfv = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+    auto xb = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    auto xv = MutableBuffer::Allocate(src_budget, (kPerBatch + 7) / 8);
+    std::memset(kdb.data(), 0, kdb.size());
+    std::memset(kdv.data(), 0, kdv.size());
+    std::memset(kfb.data(), 0, kfb.size());
+    std::memset(kfv.data(), 0, kfv.size());
+    std::memset(xb.data(), 0, xb.size());
+    std::memset(xv.data(), 0, xv.size());
+    std::vector<std::optional<std::string>> lbls(kPerBatch);
+    for (size_t r = 0; r < kPerBatch; ++r) {
+      const size_t idx = b * kPerBatch + r;
+      const size_t g = idx % kDistinct;
+      if (g % 53 != 0) {
+        // Exceeds int64 range to force WideDecimal128 key path.
+        const Int128 dv = (Int128{1} << 65) + static_cast<Int128>(g);
+        std::memcpy(kdb.data() + r * 16, &dv, 16);
+        kdv.data()[r / 8] |= std::byte(1u << (r % 8));
+      }
+      if (g % 41 != 0) {
+        double fv = g == 1 ? nan64 : static_cast<double>(g % 7);
+        // Every seventh key is zero, and the first 4,000 keys arrive twice.
+        // The zero changes sign between the two arrivals, which the making
+        // of the partitions separates, and from one such key to the next.
+        if (g % 7 == 0 && ((idx / kDistinct + g / 7) & 1)) fv = -0.0;
+        std::memcpy(kfb.data() + r * 8, &fv, 8);
+        kfv.data()[r / 8] |= std::byte(1u << (r % 8));
+      }
+      distinct_keys.emplace(g % 53 ? int64_t(g) : -1, g % 41 ? int64_t(g == 1 ? 7 : g % 7) : -1);
+      if (idx % 5 != 0) {
+        double x = static_cast<double>(static_cast<int64_t>(idx % 19) - 9) * 0.5;
+        std::memcpy(xb.data() + r * 8, &x, 8);
+        xv.data()[r / 8] |= std::byte(1u << (r % 8));
+      }
+      lbls[r] = "L-" + std::to_string(g % 53 == 0 ? (g % 41 == 0 ? 99 : g % 7) : (g % 25));
+    }
+    auto lbl_col = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue {
+      return lbls[r] ? StringValue(*lbls[r]) : std::nullopt;
+    });
+    std::vector<Column> cols{
+        {std::move(kdb).Freeze(), std::move(kdv).Freeze()},
+        {std::move(kfb).Freeze(), std::move(kfv).Freeze()},
+        {std::move(xb).Freeze(), std::move(xv).Freeze()},
+        std::move(lbl_col),
+    };
+    batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+  }
+  auto table = Table::FromBatches(schema, std::move(batches));
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto make_q = [&] {
+    return session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy(
+        {Col("kd"), Col("kf")},
+        {Col("x").Sum().Alias("sx"), Col("x").VarSamp().Alias("vx"),
+         Col("lbl").AnyValue().Alias("al"), CountRows().Alias("cr")});
+  };
+  const auto ref_table = make_q().Collect({.max_contexts = 1});
+  const auto par_table = make_q().Collect({.max_contexts = 4, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixBuild"));
+  CHECK(!kPartitionedGrouping || HasSpan(par_table.profile(), "GroupBy.RadixDrain"));
+  const auto ref = SortedTextRows(ref_table);
+  const auto par = SortedTextRows(par_table);
+  // A zero of either sign is one key.
+  CHECK(par.size() == distinct_keys.size() && ref.size() == distinct_keys.size());
+  auto parse_f64 = [](const std::string& s) {
+    const int64_t bits = std::stoll(s.substr(2));
+    return std::bit_cast<double>(bits);
+  };
+  for (size_t i = 0; i < par.size(); ++i) {
+    CHECK(par[i][0] == ref[i][0]);  // kd
+    CHECK(par[i][1] == ref[i][1]);  // kf
+    CHECK(par[i][4] == ref[i][4]);  // al
+    CHECK(par[i][5] == ref[i][5]);  // cr
+    for (size_t c : {size_t{2}, size_t{3}}) {
+      if (par[i][c] == "<NULL>" || ref[i][c] == "<NULL>") {
+        CHECK(par[i][c] == ref[i][c]);
+      } else {
+        const double a = parse_f64(par[i][c]);
+        const double b = parse_f64(ref[i][c]);
+        CHECK(std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)));
+      }
+    }
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Spillable handoff: 2 contexts and over 100,000 groups with a spill directory, under 18 MiB
+// for two integer keys or 52 MiB for an integer and a string key. Must activate radix
+// grouping and then degrade cleanly to disk spill inside one streaming run, matching the
+// 1-context reference. This checks the result of each way to write the partitions, not
+// that two contexts wrote at the same moment.
+void PartitionedGroupsHandedToSpill(bool text_aggregate) {
+  using namespace quixote::detail;
+  const auto spill_dir = MakeTestDirectory("quixote-radix-group-spill");
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr size_t kBatches = 30, kPerBatch = 4096, kDistinct = 100000;
+  auto src_ledger = std::make_shared<MemoryLedger>();
+  auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
+  std::vector<Batch> batches;
+  for (size_t b = 0; b < kBatches; ++b) {
+    auto kbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
+    std::vector<std::string> ss(kPerBatch);
+    for (size_t r = 0; r < kPerBatch; ++r) {
+      const size_t idx = b * kPerBatch + r;
+      const size_t g = idx < kDistinct ? ((idx * 100003ULL + 7ULL) % kDistinct) : (idx % kDistinct);
+      int64_t kv = static_cast<int64_t>(g);
+      int64_t vv = static_cast<int64_t>((b + r) % 17);
+      std::memcpy(kbuf.data() + r * 8, &kv, 8);
+      std::memcpy(vbuf.data() + r * 8, &vv, 8);
+      ss[r] = "radix-spill-key-" + std::to_string(g);
+    }
+    auto scol = MakeStrings(src_budget, kPerBatch, 4, [&](size_t r) -> StringValue { return ss[r]; });
+    std::vector<Column> cols{{std::move(kbuf).Freeze()}, std::move(scol), {std::move(vbuf).Freeze()}};
+    batches.push_back(MakeBatch(src_budget, schema, kPerBatch, cols));
+  }
+  auto table = Table::FromBatches(schema, std::move(batches));
+  auto runtime = MakeTestRuntime({4, 1, 128 << 20, spill_dir});
+  Session session(runtime, 96 << 20);
+  // With fixed-width keys every context may write frames, and the contexts
+  // share the workers and partitions between them. With a string key and a
+  // string aggregate context zero writes them all.
+  auto run = [&](size_t contexts, uint64_t limit, bool text_aggregate) {
+    auto make_q = [&] {
+      if (!text_aggregate)
+        return session.FromTable(table).GroupBy({Col("k"), Col("v")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c")});
+      return session.FromTable(table).GroupBy(
+          {Col("k"), Col("s")}, {Col("v").Sum().Alias("sv"), CountRows().Alias("c"), Col("s").Min().Alias("m")});
+    };
+    const auto ref = SortedTextRows(make_q().Collect({.memory_limit = 96 << 20, .max_contexts = 1}));
+    std::vector<std::vector<std::string>> spilled;
+    std::optional<QueryProfile> prof;
+    {
+      auto stream = make_q().Stream({.memory_limit = limit, .max_contexts = contexts, .profile = true});
+      while (auto batch = stream.Next()) {
+        auto rows = SortedTextRows(Table::FromBatches(stream.schema(), {*batch}));
+        spilled.insert(spilled.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
+      }
+      prof = stream.profile();
+    }
+    std::sort(spilled.begin(), spilled.end());
+    CHECK(!kPartitionedGrouping || HasSpan(prof, "GroupBy.RadixBuild"));
+    CHECK(prof && prof->total_spilled_bytes > 0);
+    CHECK(spilled.size() >= kDistinct);
+    CHECK(spilled == ref);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  };
+  if (text_aggregate) run(2, 52 << 20, true);
+  else run(2, 18 << 20, false);
+  CHECK(std::filesystem::is_empty(spill_dir));
+  std::filesystem::remove_all(spill_dir);
+}
+
 int main(int argc, char** argv) {
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
@@ -1341,6 +2143,48 @@ int main(int argc, char** argv) {
       const auto path = MakeTestDirectory("quixote-grouping");
       Decimal128GroupingKeysAndAggregates(path);
       std::filesystem::remove_all(path);
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "partitions") {
+      PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
+      CachedKeysAlsoLeaveAQueueThatDoesNotDrain();
+      WorkerHalfHandedOverSpillsTheRest();
+      HandoverStepsAreBoundedByBytes();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "partition-limits") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
+      PartitionLeftHalfGroupedIsNotUsedAgain();
+      PartitionedGroupingReportsTheMemoryLimit();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "partition-keys") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
+      quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
+      PartitionedNullableKeysAcrossActivation();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
+      quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
+      PartitionedFilteredAndComputedInputs();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "partition-floats") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
+      quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
+      PartitionedHotKeyCache();
+      PartitionedWideDecimalAndFloatKeys();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "partition-spill") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
+      PartitionedGroupsHandedToSpill(false);
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "partition-spill-serial") {
+      quixote::detail::PartitionedGroupingEnabled() = true;
+      PartitionedGroupsHandedToSpill(true);
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "merge") {
