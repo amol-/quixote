@@ -1453,6 +1453,99 @@ Still open at 64 cores:
       values. The test sums past 64 bits and the two agree there.
     - Two distinct operands in one query still sort.
     - Measured on Linux x86-64 only.
+- **Distinct aggregates are reduced in the grouping pass (#184):** this
+  replaces the three notes above. Grouping twice kept an accumulator for
+  every distinct (keys, value) in every context, the sorting plan ran on one
+  thread, and the second run was a patch over both. A `COUNT`, `SUM` or
+  `AVG` of distinct values beside other reductions, or of several operands
+  in one query, now stays an aggregate of the one `GroupBy` or reduction.
+  Beside the group table, each distinct operand has a set of its (keys,
+  value) tuples: the tuple's key words and validity bytes and an index made
+  with the SwissTable lookup of `docs/design/group-index.md`, with no stored
+  hash and no accumulator. The aggregates of one operand share its set. A
+  context starts with a set of its own. Once one holds more than 8,192
+  tuples and the query has two or more contexts, the operand's tuples are
+  split by hash into 16 to 128 partitions: contexts stage rows in chunks of
+  64 to 256, queue full chunks on the partition under its mutex, and the
+  context that finds a partition free inserts what is queued. No row is
+  handled under a lock. At end of input a context keeps its partition
+  while it merges, reduces and folds the results into its group state.
+  Each step handles at most 8,192 tuples or groups before the scheduler
+  can run another query or act on cancellation. A single context reduces
+  its own set in place. With spilling enabled, replay keeps the input file
+  until the per-group totals fit. If they exceed the budget, replay drops
+  the unfinished totals and splits the file before emitting any partials.
+  The kernels skip distinct aggregates while rows arrive. After that,
+  merging, spilled partials and output use the same code as ordinary
+  sums, averages and counts. Distinct aggregates of one operand
+  with nothing beside them keep the plan that deduplicates and then reduces.
+  Binding no longer builds a second plan, and `RunWithLessMemory`, the
+  mark-distinct stage and its kernel are removed. The following timings
+  predate the bounded finalization steps and spill retry. The SF 10
+  Parquet runs compared `1e8a4a4` with native distinct aggregates on a
+  shared 128-CPU host at 16 threads under a CPU quota. Each of three
+  alternating rounds took the best of three in a fresh runtime. Load
+  averages ranged from 7 to 20. DuckDB 2.0.1 ran once on the same threads.
+
+  | Query | Before | After | Peak before | Peak after | DuckDB |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | `count(DISTINCT o_custkey), avg(o_totalprice)` from `orders` | 333–395 ms | 76–82 ms | 1.5 GiB | 56 MiB | 74 ms |
+  | the same by `o_orderpriority` | 816–926 ms | 213–216 ms | 2.4 GiB | 265 MiB | 132 ms |
+  | `count(DISTINCT l_partkey), avg(l_quantity), sum(l_extendedprice)` by `l_returnflag` | 4.1–4.2 s | 575–667 ms | 10.5 GiB | 263 MiB | 478 ms |
+  | `count(DISTINCT l_partkey), count(DISTINCT l_suppkey)` from `lineitem` | 9.3–9.5 s | 391–451 ms | 3.6 GiB | 89 MiB | 370 ms |
+  | the same by `l_returnflag` | 14.1–14.5 s | 799–816 ms | 4.0 GiB | 298 MiB | 676 ms |
+  | `count(DISTINCT l_orderkey), sum(l_quantity)` from `lineitem` | 212–222 ms | 215–228 ms | 1.5–1.6 GiB | 473 MiB | 159 ms |
+  | `sum(DISTINCT o_custkey), avg(DISTINCT o_totalprice), count(*)` by `o_orderpriority` | 4.7–4.8 s | 416–440 ms | 1.4 GiB | 880 MiB | 275 ms |
+  | `sum(DISTINCT l_partkey), avg(DISTINCT l_partkey), sum(l_extendedprice)` by `l_returnflag` | 3.0–3.4 s | 539–589 ms | 6.0 GiB | 262 MiB | 443 ms |
+
+  CPU for the rows in order, before and after: 3.9–4.4 s and 1.1–1.2 s,
+  9.7–11.4 s and 3.1–3.2 s, 46–47 s and 8.9–10.3 s, 16.1–16.4 s and
+  6.1–7.1 s, 24.7–25.4 s and 12.4–12.7 s, 1.7–1.9 s and 2.9–3.1 s,
+  8.1–8.6 s and 6.2–6.5 s, 37–41 s and 8.2–9.1 s. Voluntary context
+  switches of a run: 840–1,112 and 1,815–3,073, 1,006–1,143 and
+  2,601–4,238, 1,619–1,762 and 2,504–3,890, about 172,000 and 5,766–6,389,
+  about 172,000 and 5,954–9,253, 243–350 and 2,690–2,984, about 54,000 and
+  5,134–8,212, 1,556–2,087 and 2,427–3,672. On one thread (one round, best
+  of 2) the first four rows took 1.1 s, 4.0 s, 15.4 s and 12.5 s before and
+  0.93 s, 2.7 s, 6.2 s and 4.0 s after, with peaks of 102, 882, 1,394 and
+  3,628 MiB before and 63, 486, 486 and 129 MiB after. Queries that do not
+  take this path, as the best of 15 runs in one runtime, three alternating
+  rounds: `sum`, `count(*)` by `l_returnflag, l_linestatus` 38–43 ms and
+  37–44 ms, a lone `count(DISTINCT l_suppkey)` 55–56 ms both ways,
+  `sum(o_totalprice)` by `o_custkey` 263–275 ms and 261–288 ms. The smallest
+  Parquet sink query needs 8,171 bytes of working memory where it needed
+  8,191.
+
+  On Linux x86-64, one context streamed 16,384 and 64,000 unique
+  groups at 512 KiB with `COUNT`, `SUM` and `AVG` of the same distinct
+  integer beside `count(*)`. Both queries previously exhausted the budget.
+  Collecting a distinct sum and row count over 100,000 integers on one
+  worker recorded two voluntary context switches before and one after.
+  Separate futex traces including startup and shutdown found eight waits
+  in the thread pool and two joins in both runs. `Collection::WaitFor`
+  waited twice before and three times after. One observation per build
+  cannot establish a performance change.
+
+  Limitations:
+    - A distinct operand that is a dense integer costs more CPU than before
+      at the same time: the sixth row's 1.7–1.9 s became 2.9–3.1 s.
+      Grouping twice gave such a key the array path; the tuple sets have
+      none.
+    - Contexts switch more often than before on the rows that were grouped
+      twice. The switches were not attributed to call sites.
+    - With no spill directory, a set that outgrows the memory limit fails
+      the query. Nothing runs again.
+    - A sum or average of distinct floats adds them in the order of the
+      sets, which differs between runs, so its last digits can differ. A
+      plain float sum beside it still spills its rows in order.
+    - A query with a distinct aggregate does not take the masked reduction,
+      the decimal product, the ordered and range merges, or the parallel
+      spill flush.
+    - Two distinct aggregates whose operands differ only in an `IN` list or
+      a regular expression each keep a set of their own.
+    - The 22 TPC-H queries were not timed for this change; none takes this
+      path, and Q16's lone distinct count keeps its plan.
+    - Measured on Linux x86-64 only.
 - **A merge starts the loads for a string key a few rows ahead (#148):**
   interning a string from another pool waits for three loads in turn: the
   source pool's entry, the string's bytes and the slot in the destination.
