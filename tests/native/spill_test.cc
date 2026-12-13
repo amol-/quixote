@@ -2,6 +2,8 @@
 #include "spill.h"
 #include "array_fixture.h"
 #include "grouping.h"
+#include "quixote/query.h"
+#include "radix_group.h"
 #include "utf8.h"
 #include "check.h"
 
@@ -17,6 +19,244 @@ using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
+void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
+  const Schema schema{{{"k", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k"), Col("b")},
+      {CountRows(), Col("v").Count().Alias("n"), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")});
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  BudgetResource resource(budget);
+  CHECK(NumericPartitions::Supports(plan));
+  const auto& schema_out = GroupState::SpillSchema(plan);
+  NumericPartitions rows(&resource, budget, plan, 4);
+  // Combine the groups built before partitioning with selected raw rows. A
+  // repeated key can move between group and single-row encodings.
+  KernelScratch scratch(&resource);
+  GroupState initial(&resource, plan, &resource);
+  auto first = FixtureBatch(schema, {{{}, 0, INT64_MIN}, {0, {}, 0}, {-7, {}, 1}});
+  AccumulateGroups(scratch, plan, Columns(first), 0, 3, {}, initial);
+  size_t position = 0;
+  rows.Append(initial.EncodePartials(budget, schema_out, position, 3, 1024));
+  rows.Finish();
+  auto input = FixtureBatch(schema, {{4, {}, 0, 0, INT64_MIN, 0}, {5, 0, 0, 0, 0, {}},
+                                     {9, 3, -10, 2, INT64_MAX, {}}}, 3, true);
+  const std::array<uint32_t, 4> selected{0, 2, 3, 4};
+  rows.Append(Columns(input), 1, 5, selected);
+  rows.Append(Columns(input), 0, 0, {});
+  rows.Append(Columns(input), 5, 1, {});
+  rows.Finish();
+  std::vector<std::vector<Cell>> actual;
+  for (auto& part : rows.partitions) {
+    if (part.frames.empty()) continue;
+    SpillFile file(ledger);
+    for (const auto& batch : part.frames) SpillWriter::Write(file, batch, budget);
+    SpillReader reader;
+    // Repartition the run as the serial replay does under memory pressure.
+    std::array<GroupState, 2> children{GroupState(&resource, plan, &resource), GroupState(&resource, plan, &resource)};
+    while (auto frame = reader.Next(file, schema_out, budget)) {
+      GroupState::Buckets buckets(children.size(), &resource);
+      GroupState::PartitionPartials(*frame, 1, buckets);
+      for (size_t i = 0; i < children.size(); ++i) {
+        if (buckets[i].empty()) continue;
+        auto column = GatherColumn(budget, schema_out.fields[0], Columns(*frame)[0], buckets[i]);
+        children[i].MergePartials(MakeSinkBatch(budget, schema_out, buckets[i].size(), {&column, 1}));
+      }
+    }
+    for (auto& merged : children) {
+      if (!merged.size()) continue;
+      auto result = Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, merged, 0, merged.size())});
+      const size_t base = actual.size();
+      actual.resize(base + result.num_rows());
+      for (size_t c = 0; c < plan.schema.fields.size(); ++c) {
+        auto values = Values(result, c);
+        for (size_t r = 0; r < values.size(); ++r) actual[base + r].push_back(values[r]);
+      }
+    }
+  }
+  std::sort(actual.begin(), actual.end());
+  const std::vector<std::vector<Cell>> expected{
+      {{}, 0, 2, 2, -4, std::bit_cast<int64_t>(-2.0)},
+      {INT64_MIN, 0, 2, 2, INT64_MIN, std::bit_cast<int64_t>(0x1p62)},
+      {0, {}, 3, 0, {}, {}},
+      {0, 0, 1, 1, 2, std::bit_cast<int64_t>(2.0)}};
+  CHECK(actual == expected);
+}
+
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+std::vector<std::vector<Cell>> SortedRows(const Table& table) {
+  std::vector<std::vector<Cell>> rows(table.num_rows());
+  for (size_t c = 0; c < table.schema().fields.size(); ++c) {
+    auto values = Values(table, c);
+    for (size_t r = 0; r < rows.size(); ++r) rows[r].push_back(values[r]);
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
+}
+
+struct NumericPartitionTestGuard {
+  size_t prev_groups;
+  uint64_t prev_headroom;
+  size_t prev_max_rows;
+  uint64_t prev_flush_bytes;
+  uint64_t prev_replay_cap;
+  NumericPartitionTestGuard(size_t groups, uint64_t headroom, size_t max_rows = 0,
+                            uint64_t flush_bytes = 0, uint64_t replay_cap = 0)
+      : prev_groups(PartitionedGroupingActivationGroups().exchange(groups)),
+        prev_headroom(NumericPartitionHooks().headroom_per_context.exchange(headroom)),
+        prev_max_rows(NumericPartitionHooks().max_rows.exchange(max_rows)),
+        prev_flush_bytes(NumericPartitionHooks().flush_bytes.exchange(flush_bytes)),
+        prev_replay_cap(NumericPartitionHooks().replay_budget_cap.exchange(replay_cap)) {
+    NumericPartitionHooks().numeric_activations.store(0);
+    NumericPartitionHooks().input_flushes.store(0);
+    NumericPartitionHooks().buffered_disk_fallbacks.store(0);
+  }
+  ~NumericPartitionTestGuard() {
+    PartitionedGroupingActivationGroups().store(prev_groups);
+    NumericPartitionHooks().headroom_per_context.store(prev_headroom);
+    NumericPartitionHooks().max_rows.store(prev_max_rows);
+    NumericPartitionHooks().flush_bytes.store(prev_flush_bytes);
+    NumericPartitionHooks().replay_budget_cap.store(prev_replay_cap);
+  }
+};
+
+void CheckBufferedReplay(const std::filesystem::path& directory) {
+  struct Source : BatchSource {
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override {
+      if (++calls > 4) return {};
+      return batch;
+    }
+    void RequestCancel() noexcept override {}
+    size_t calls = 0;
+    Batch batch = FixtureBatch(Schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}},
+                               {{{}, 0, 0}, {0, {}, 0}, {3, -1, {}}}, 1, true);
+  };
+  // Each context can take one batch before partitioning starts. Every
+  // later batch must meet those same keys when the partitions replay.
+  auto runtime = Runtime::Make({2, 1, 512 << 20, directory, 1});
+  Session session(runtime, 512 << 20);
+  auto query = session.FromSource(std::make_shared<Source>()).GroupBy(
+      {Col("a"), Col("b")}, {CountRows(), Col("v").Sum().Alias("s")});
+  const auto result = [&] {
+    NumericPartitionTestGuard guard(1, 0);
+    return query.Collect({.max_contexts = 2, .profile = true});
+  }();
+  CHECK(result.profile() && std::ranges::any_of(result.profile()->spans, [](const auto& span) {
+    return span.name == "GroupBy.Partition";
+  }));
+  CHECK(SortedRows(result) == (std::vector<std::vector<Cell>>{
+      {{}, 0, 4, 12}, {0, {}, 4, -4}, {0, 0, 4, {}}}));
+  CHECK(runtime->stats().total_spilled_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory) {
+  const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
+  struct VectorSource : BatchSource {
+    explicit VectorSource(std::vector<Batch> input) : batches(std::move(input)) {}
+    const Schema& schema() const override { return batches.front().schema(); }
+    std::optional<Batch> Next() override {
+      std::lock_guard lock(mu);
+      if (next >= batches.size()) return {};
+      return batches[next++];
+    }
+    void RequestCancel() noexcept override {}
+    std::mutex mu;
+    std::vector<Batch> batches;
+    size_t next = 0;
+  };
+  auto make_batch = [&](size_t rows, auto fn) {
+    std::vector<Cell> a(rows), b(rows), v(rows);
+    for (size_t i = 0; i < rows; ++i) fn(i, a[i], b[i], v[i]);
+    return FixtureBatch(schema, {std::move(a), std::move(b), std::move(v)});
+  };
+  auto run_baseline = [&](const std::vector<Batch>& batches, bool with_avg) {
+    auto rt = Runtime::Make({1, 1, 32 << 20});
+    Session session(rt, 32 << 20);
+    auto source = session.FromSource(std::make_shared<VectorSource>(batches));
+    if (with_avg) {
+      return source.GroupBy({Col("a"), Col("b")},
+                            {CountRows(), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
+          .Collect({.max_contexts = 1});
+    }
+    return source.GroupBy({Col("a"), Col("b")}, {CountRows(), Col("v").Sum().Alias("s")})
+        .Collect({.max_contexts = 1});
+  };
+
+  // Case 1: Activate direct integer partitioning with small buffers and flush
+  // threshold, force repeated input flushes to disk, and follow unique keys
+  // with repeats across flush boundaries.
+  {
+    std::vector<Batch> batches;
+    constexpr size_t kBatchRows = 128;
+    constexpr size_t kUniqueBatches = 4;
+    for (size_t b = 0; b < 16; ++b) {
+      batches.push_back(make_batch(kBatchRows, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
+        const int64_t seq = static_cast<int64_t>(b * kBatchRows + i);
+        const int64_t key = static_cast<int64_t>((b % kUniqueBatches) * kBatchRows + i);
+        a = (key % 64 == 0) ? Cell{} : Cell{key};
+        bcol = (key % 96 == 1) ? Cell{} : Cell{key % 7};
+        v = (seq % 13 == 0) ? Cell{} : Cell{(seq % 29) - 14};
+      }));
+    }
+    const auto expected = SortedRows(run_baseline(batches, false));
+    auto rt = Runtime::Make({2, 2, 16 << 20, directory, 32 << 20});
+    Session session(rt, 8 << 20);
+    const auto actual = [&] {
+      NumericPartitionTestGuard guard(1, 1, 16, 16 << 10, 0);
+      return session.FromSource(std::make_shared<VectorSource>(batches))
+          .GroupBy({Col("a"), Col("b")}, {CountRows(), Col("v").Sum().Alias("s")})
+          .Collect({.max_contexts = 2});
+    }();
+    CHECK(NumericPartitionHooks().numeric_activations.load() == 1);
+    CHECK(NumericPartitionHooks().input_flushes.load() >= 2);
+    CHECK(rt->stats().total_spilled_bytes > 0);
+    CHECK(SortedRows(actual) == expected);
+    CHECK(rt->stats().spilled_bytes == 0 && rt->stats().working_live_bytes == 0 &&
+          rt->stats().active_reserved_bytes == 0);
+    CHECK(std::filesystem::is_empty(directory));
+  }
+
+  // Case 2: Keep input inside memory with direct integer partitioning, then
+  // cap replay budget so buffered partitions fall back to disk at EOF.
+  {
+    std::vector<Batch> batches;
+    for (size_t b = 0; b < 2; ++b) {
+      batches.push_back(make_batch(32, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
+        const int64_t key = static_cast<int64_t>(b * 32 + i);
+        a = (key % 16 == 0) ? Cell{} : Cell{key};
+        bcol = key & 3;
+        v = key - 50;
+      }));
+    }
+    for (size_t b = 0; b < 8; ++b) {
+      batches.push_back(make_batch(64, [&](size_t i, Cell& a, Cell& bcol, Cell& v) {
+        const int64_t key = static_cast<int64_t>(i < 32 ? i : 0);
+        a = (key % 16 == 0) ? Cell{} : Cell{key};
+        bcol = key & 3;
+        v = ((b + i) % 11 == 0) ? Cell{} : Cell{static_cast<int64_t>((i % 17) - 8)};
+      }));
+    }
+    const auto expected = SortedRows(run_baseline(batches, true));
+    auto rt = Runtime::Make({2, 2, 16 << 20, directory, 32 << 20});
+    Session session(rt, 8 << 20);
+    const auto actual = [&] {
+      NumericPartitionTestGuard guard(1, 1, 16, 0, 512);
+      return session.FromSource(std::make_shared<VectorSource>(batches))
+          .GroupBy({Col("a"), Col("b")},
+                   {CountRows(), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
+          .Collect({.max_contexts = 2});
+    }();
+    CHECK(NumericPartitionHooks().numeric_activations.load() == 1);
+    CHECK(NumericPartitionHooks().input_flushes.load() == 0);
+    CHECK(NumericPartitionHooks().buffered_disk_fallbacks.load() >= 1);
+    CHECK(rt->stats().total_spilled_bytes > 0);
+    CHECK(SortedRows(actual) == expected);
+    CHECK(rt->stats().spilled_bytes == 0 && rt->stats().working_live_bytes == 0 &&
+          rt->stats().active_reserved_bytes == 0);
+    CHECK(std::filesystem::is_empty(directory));
+  }
+}
+#endif
+
 void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("a"), Col("b")},
@@ -179,6 +419,11 @@ int main() {
     ledger->spill = std::make_shared<SpillDirectory>(name);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     CheckFixedWidths(ledger, budget);
+    CheckNumericPartitions(ledger);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    CheckBufferedReplay(name);
+    CheckNumericPartitionDiskTransitions(name);
+#endif
     CheckGroupReplay(ledger);
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);
     CheckFrameBatches(ledger);
