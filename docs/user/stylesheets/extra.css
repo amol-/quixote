@@ -622,6 +622,10 @@ html {
   margin-top: 0.6rem;
 }
 
+.md-typeset .tabbed-content .qx-chart {
+  margin: 0.4rem 0 0.5rem;
+}
+
 /* ==========================================================================
    Footer — Fumadocs-style Prev / Next bordered navigation cards
    ========================================================================== */
