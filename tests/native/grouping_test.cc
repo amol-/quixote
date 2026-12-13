@@ -1801,6 +1801,140 @@ void StringPoolKeepsStringsInPlace() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+// Crossing the tagged-ID boundary clears slot hash tags while keeping existing
+// IDs, colliding strings, unindexed Append() entries, and later Grow() intact.
+void StringPoolWidensIdsAcrossTagBoundary() {
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 64 << 20);
+  BudgetResource resource(budget);
+  constexpr uint32_t kSmallTagMask = 0xfffffff0u;  // 4-bit IDs (1..15), 28-bit tags.
+
+  // Scenario 1: cross the boundary directly via Intern(), including colliding
+  // hashes (same slot & same tag, and same slot & different tag) and later Grow().
+  {
+    auto pool = StringPool::WithTagMaskForTest(&resource, &resource, kSmallTagMask);
+    CHECK(pool.tag_mask_for_test() == kSmallTagMask);
+    struct Expected {
+      std::string text;
+      size_t hash;
+      int64_t id;
+    };
+    std::vector<Expected> indexed;
+    // Two colliding keys with identical hash, plus a third sharing low slot bits
+    // but differing in tag bits.
+    constexpr size_t kSharedHash = 0x12345605ull;
+    constexpr size_t kSameSlotDiffTag = 0x9abcde05ull;
+    indexed.push_back({"collide-a", kSharedHash, pool.Intern("collide-a", kSharedHash)});
+    indexed.push_back({"collide-b", kSharedHash, pool.Intern("collide-b", kSharedHash)});
+    indexed.push_back({"same-slot", kSameSlotDiffTag, pool.Intern("same-slot", kSameSlotDiffTag)});
+    // Add one unindexed appended string before widening.
+    const auto appended_before = pool.Append("append-before", kSharedHash);
+    CHECK(appended_before == 3);
+    // Fill up to size_ == 15 (still tagged: IDs 1..15 fit in 4 bits).
+    while (pool.size() < 15) {
+      std::string s = "pre-" + std::to_string(pool.size());
+      const size_t h = HashText(s);
+      indexed.push_back({s, h, pool.Intern(s, h)});
+    }
+    CHECK(pool.size() == 15);
+    CHECK(pool.tag_mask_for_test() == kSmallTagMask);
+    pool.PrefetchCandidate(kSharedHash);
+    pool.PrefetchCandidate(kSameSlotDiffTag);
+
+    // Next Intern crosses ~tag_mask_ == 15 and widens IDs (clears tag_mask_).
+    const auto cross_id = pool.Intern("cross-via-intern", kSharedHash);
+    CHECK(cross_id == 15);
+    CHECK(pool.tag_mask_for_test() == 0);
+    indexed.push_back({"cross-via-intern", kSharedHash, cross_id});
+
+    // Existing indexed entries keep their IDs; appended-only entry stays unindexed.
+    for (const auto& item : indexed) {
+      pool.PrefetchCandidate(item.hash);
+      CHECK(pool.Intern(item.text, item.hash) == item.id);
+      CHECK(pool.Get(static_cast<size_t>(item.id)) == item.text);
+    }
+    CHECK(pool.Get(static_cast<size_t>(appended_before)) == "append-before");
+    const auto re_interned = pool.Intern("append-before", kSharedHash);
+    CHECK(re_interned != appended_before && re_interned == 16);
+    indexed.push_back({"append-before", kSharedHash, re_interned});
+
+    // Force multiple Grow() passes after widening (32 -> 64 -> 128 -> 256 -> 512).
+    const auto appended_after = pool.Append("append-after-widen", 0x77777705ull);
+    for (size_t i = 0; i < 200; ++i) {
+      std::string s = "post-grow-" + std::to_string(i);
+      const size_t h = (i % 17 == 0) ? kSharedHash : HashText(s);
+      indexed.push_back({s, h, pool.Intern(s, h)});
+    }
+    CHECK(pool.tag_mask_for_test() == 0);
+    for (const auto& item : indexed) {
+      CHECK(pool.Intern(item.text, item.hash) == item.id);
+      CHECK(pool.Get(static_cast<size_t>(item.id)) == item.text);
+      CHECK(pool.HashOf(static_cast<size_t>(item.id)) == item.hash);
+    }
+    // Appended-after entry must still be unindexed after Grow()!
+    CHECK(pool.Get(static_cast<size_t>(appended_after)) == "append-after-widen");
+    CHECK(pool.Intern("append-after-widen", 0x77777705ull) != appended_after);
+  }
+
+  // Scenario 2: cross the boundary via Append() while indexed entries exist,
+  // both between grows (mask 0xfffffff0, 4 indexed) and coinciding with Grow()
+  // (mask 0xffffffe0, 16 indexed filling slots_.size() == 32 to half load).
+  for (const auto [mask, initial_indexed, target_size] :
+       std::initializer_list<std::tuple<uint32_t, size_t, size_t>>{
+           {kSmallTagMask, 4, 20},
+           {0xffffffe0u, 16, 36},
+       }) {
+    auto pool = StringPool::WithTagMaskForTest(&resource, &resource, mask);
+    std::vector<std::pair<std::string, int64_t>> indexed;
+    for (size_t i = 0; i < initial_indexed; ++i) {
+      std::string s = "idx-" + std::to_string(i);
+      indexed.emplace_back(s, pool.Intern(s));
+    }
+    CHECK(pool.tag_mask_for_test() == mask);
+    std::vector<std::pair<std::string, int64_t>> appended;
+    while (pool.size() < target_size) {
+      std::string s = "app-" + std::to_string(pool.size());
+      appended.emplace_back(s, pool.Append(s, HashText(s)));
+    }
+    // Tag mask is still non-zero until the next Insert().
+    CHECK(pool.tag_mask_for_test() == mask);
+    for (const auto& [s, id] : indexed) CHECK(pool.Intern(s) == id);
+    const auto trigger_id = pool.Intern("trigger-after-append");
+    CHECK(trigger_id == static_cast<int64_t>(target_size));
+    CHECK(pool.tag_mask_for_test() == 0);
+    indexed.emplace_back("trigger-after-append", trigger_id);
+
+    // Grow further and re-verify indexed and unindexed separation.
+    for (size_t i = 0; i < 64; ++i) {
+      std::string s = "more-" + std::to_string(i);
+      indexed.emplace_back(s, pool.Intern(s));
+    }
+    for (const auto& [s, id] : indexed) {
+      CHECK(pool.Intern(s) == id);
+      CHECK(pool.Get(static_cast<size_t>(id)) == s);
+    }
+    for (const auto& [s, id] : appended) {
+      CHECK(pool.Get(static_cast<size_t>(id)) == s);
+      CHECK(pool.Intern(s) != id);
+    }
+  }
+
+  // Scenario 3: Append() crosses boundary before any Intern() (empty slots_).
+  {
+    auto pool = StringPool::WithTagMaskForTest(&resource, &resource, kSmallTagMask);
+    for (size_t i = 0; i < 18; ++i) {
+      CHECK(pool.Append("only-append-" + std::to_string(i), i) == int64_t(i));
+    }
+    const auto first_intern = pool.Intern("first-intern", 123);
+    CHECK(first_intern == 18);
+    CHECK(pool.tag_mask_for_test() == 0);
+    CHECK(pool.Intern("first-intern", 123) == 18);
+    CHECK(pool.Intern("only-append-0", 0) != 0);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 void HashText64BoundariesAndDiffusion() {
   using namespace quixote::detail;
   // Empty and null views hash identically; zero runs of different lengths diverge.
@@ -2373,6 +2507,126 @@ void PartitionedTextKeysAcrossHandover() {
       {"S:x", "<NULL>", "<NULL>", "I:4"}, {"S:x", "S:c", "S:C", "I:8"}}));
 }
 
+// Single-text-key partitioned grouping across handover and disk spill using a
+// low activation threshold so default test runs stay small and fast while still
+// covering colliding hashes, NULL/empty/NUL-byte/large strings, all aggregate
+// kinds, spill fallback, and memory/file cleanup.
+void PartitionedSingleTextKeyHandoverAndSpill() {
+  using namespace quixote::detail;
+  const std::string first = "ordinarykeys-123";
+  const std::string second = "EFjLVIcoc!/)/r{8";
+  const Schema schema{{
+      {"k", Type::LargeUtf8(), true, {}},
+      {"v", Type::Int64, true, {}},
+      {"s", Type::Utf8, true, {}},
+      {"tag", Type::Utf8, false, {}},
+  }, {}};
+
+  auto run_case = [&](bool spill) {
+    const auto spill_dir = spill ? MakeTestDirectory("quixote-radix-single-text-spill") : std::filesystem::path{};
+    const size_t key_count = spill ? 2500 : 128;
+    const std::string pad = spill ? std::string(2048, 'p') : std::string{};
+    std::vector<StringValue> keys;
+    keys.reserve(key_count + 1);
+    keys.push_back(first);
+    std::vector<std::string> key_storage;
+    key_storage.reserve(key_count);
+    for (size_t i = 0; i < key_count; ++i) {
+      key_storage.push_back("item-" + std::to_string(i) + pad);
+      keys.push_back(key_storage.back());
+    }
+    const std::string nul_key("a\0b", 3);
+    const std::string big64k(65537, 'x');
+    const std::string big1m((size_t{1} << 20) + 1, 'x');
+    std::vector<StringValue> late = {second, std::string_view(""), {}, "late-11", nul_key, "a"};
+    if (!spill) {
+      late.push_back(big64k);
+      late.push_back(big1m);
+    }
+    std::vector<StringValue> all = keys;
+    all.insert(all.end(), late.begin(), late.end());
+
+    auto src_ledger = std::make_shared<MemoryLedger>();
+    auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
+    std::vector<Batch> batches;
+    auto add_wave = [&](const std::vector<StringValue>& names, std::optional<int64_t> val, StringValue text) {
+      const size_t chunk_size = spill ? 128 : 16;
+      for (size_t off = 0; off < names.size(); off += chunk_size) {
+        const size_t n = std::min(chunk_size, names.size() - off);
+        auto vbuf = MutableBuffer::Allocate(src_budget, n * 8);
+        auto vval = MutableBuffer::Allocate(src_budget, (n + 7) / 8);
+        std::memset(vbuf.data(), 0, vbuf.size());
+        std::memset(vval.data(), 0, vval.size());
+        if (val) {
+          for (size_t r = 0; r < n; ++r) {
+            std::memcpy(vbuf.data() + r * 8, &*val, 8);
+            vval.data()[r / 8] |= std::byte(1u << (r % 8));
+          }
+        }
+        std::vector<std::string> tags(n);
+        for (size_t r = 0; r < n; ++r) {
+          tags[r] = names[off + r].has_value() ? ("tag-" + std::to_string(names[off + r]->size())) : std::string{};
+        }
+        auto kcol = MakeStrings(src_budget, n, 8, [&](size_t r) { return names[off + r]; });
+        auto scol = MakeStrings(src_budget, n, 4, [&](size_t) { return text; });
+        auto tcol = MakeStrings(src_budget, n, 4, [&](size_t r) -> StringValue { return tags[r]; });
+        Column vcol{std::move(vbuf).Freeze(), std::move(vval).Freeze()};
+        std::vector<Column> cols{std::move(kcol), std::move(vcol), std::move(scol), std::move(tcol)};
+        batches.push_back(MakeBatch(src_budget, schema, n, cols));
+      }
+    };
+    add_wave(keys, -2, "z");
+    add_wave(late, 20, "b");
+    add_wave(all, std::nullopt, {});
+    add_wave(all, 4, "a");
+
+    auto table = Table::FromBatches(schema, std::move(batches));
+    auto runtime = MakeTestRuntime({2, 1, 128 << 20, spill_dir});
+    Session session(runtime, 96 << 20);
+    auto make_query = [&] {
+      const auto v = Col("v");
+      return session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy(
+          {Col("k")},
+          {CountRows().Alias("rows"), v.Count().Alias("n"), v.Sum().Alias("total"), v.Avg().Alias("mean"),
+           v.Min().Alias("lo"), v.Max().Alias("hi"), Col("s").Min().Alias("first"), Col("s").Max().Alias("last"),
+           Col("tag").AnyValue().Alias("tag")});
+    };
+
+    const auto ref = SortedTextRows(make_query().Collect({.memory_limit = 96 << 20, .max_contexts = 1}));
+    std::vector<std::vector<std::string>> actual;
+    std::optional<QueryProfile> prof;
+    {
+      const uint64_t limit = spill ? (8ULL << 20) : (64ULL << 20);
+      auto stream = make_query().Stream({.memory_limit = limit, .max_contexts = 2, .profile = true});
+      while (auto batch = stream.Next()) {
+        auto rows = SortedTextRows(Table::FromBatches(stream.schema(), {*batch}));
+        actual.insert(actual.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
+      }
+      prof = stream.profile();
+    }
+    std::sort(actual.begin(), actual.end());
+    CHECK(!kPartitionedGrouping || HasSpan(prof, "GroupBy.RadixBuild"));
+    CHECK(prof && (prof->total_spilled_bytes > 0) == spill);
+    CHECK(actual == ref);
+    const auto stats = runtime->stats();
+    CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
+    if (spill) {
+      CHECK(std::filesystem::is_empty(spill_dir));
+      std::filesystem::remove_all(spill_dir);
+    }
+  };
+
+  const size_t saved = PartitionedGroupingActivationGroups().exchange(16);
+  try {
+    run_case(false);
+    run_case(true);
+  } catch (...) {
+    PartitionedGroupingActivationGroups().store(saved);
+    throw;
+  }
+  PartitionedGroupingActivationGroups().store(saved);
+}
+
 // Two nullable keys (Int64 strided by 256, and Utf8) across four contexts. The keys pass
 //    the activation threshold, and the rows after them repeat keys that the contexts
 //    grouped before the partitions were made.
@@ -2818,6 +3072,7 @@ int main(int argc, char** argv) {
       PartitionedFilteredAndComputedInputs();
       quixote::detail::PartitionedGroupingActivationGroups() = 1;
       PartitionedTextKeysAcrossHandover();
+      PartitionedSingleTextKeyHandoverAndSpill();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-floats") {
@@ -2858,6 +3113,7 @@ int main(int argc, char** argv) {
     DistinctCountBesideSumFitsTightMemoryInOneRun();
     AnyValueStringsAreShared();
     StringPoolKeepsStringsInPlace();
+    StringPoolWidensIdsAcrossTagBoundary();
     HashText64BoundariesAndDiffusion();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
