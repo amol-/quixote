@@ -3,6 +3,7 @@
 #include <map>
 #include <set>
 #include "array_fixture.h"
+#include "batches_source.h"
 #include "utf8.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
@@ -1104,6 +1105,57 @@ struct MergeInput : quixote::detail::ScanPlan {
     return std::make_unique<State>(*this);
   }
 };
+
+// Hold the input distribution fixed and take memory away only after both
+// contexts finish scanning. The first spill frame must still fit.
+void SpillAtGroupMerge() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  constexpr int64_t sums = 8;
+  std::vector<Expr> aggregates;
+  for (int64_t j = 0; j < sums; ++j)
+    aggregates.push_back(Col("k").Add(Lit(j)).Sum().Alias("s" + std::to_string(j)));
+  std::vector<Cell> keys;
+  Rows expected;
+  // Just over a power of two, so the projected merge needs another doubling.
+  for (int64_t i = 0; i < 257; ++i) {
+    const auto key = i << 20;
+    keys.emplace_back(key);
+    expected.push_back({key});
+    for (int64_t j = 0; j < sums; ++j) expected.back().push_back(2 * (key + j));
+  }
+  const auto path = MakeTestDirectory("quixote-group-merge");
+  constexpr size_t limit = 1 << 20, headroom = 96 << 10;
+  for (bool pressure : {false, true}) {
+    // One worker runs both contexts, so only one invocation can see the transition.
+    auto runtime = MakeTestRuntime({1, 1, 8 << 20, path});
+    Session session(runtime, limit);
+    auto input = std::make_shared<MergeInput>(FixtureBatch(schema, {keys}));
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, aggregates));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, 2, limit).invoke;
+    bool merging = false;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      MutableBuffer held;
+      if (!merging && input->finished == 2) {
+        merging = true;
+        CHECK(runtime->stats().total_spilled_bytes == 0);
+        if (pressure) {
+          const auto used = state.budget()->state()->used.load();
+          CHECK(used + headroom < limit);
+          held = MutableBuffer::Allocate(state.budget(), limit - used - headroom);
+        }
+      }
+      const auto result = invoke(state, index);
+      return output->table ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, 2);
+    query->Wait();
+    CHECK(merging && output->table && SortedRows(*output->table) == expected);
+    CHECK((runtime->stats().total_spilled_bytes > 0) == pressure);
+    CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
+  }
+  CHECK(std::filesystem::remove(path));
+}
 
 void MergeYieldsAndCancels(bool cancel) {
   using namespace quixote::detail;
@@ -2528,25 +2580,6 @@ std::vector<std::vector<std::string>> SortedTextRows(const Table& table) {
   return rows;
 }
 
-// Gives a query the batches of a table one at a time. A table of a few thousand rows is
-// read by one context, and a grouping needs two to become partitioned; a source is read by
-// as many contexts as the query asks for.
-class BatchesSource : public BatchSource {
- public:
-  explicit BatchesSource(const Table& table)
-      : schema_(table.schema()), batches_(table.batches().begin(), table.batches().end()) {}
-  const Schema& schema() const override { return schema_; }
-  std::optional<Batch> Next() override {
-    if (next_ == batches_.size()) return {};
-    return batches_[next_++];
-  }
-  void RequestCancel() noexcept override {}
- private:
-  Schema schema_;
-  std::vector<Batch> batches_;
-  size_t next_ = 0;
-};
-
 bool HasSpan(const std::optional<QueryProfile>& profile, std::string_view name) {
   if (!profile) return false;
   return std::ranges::any_of(profile->spans, [&](const TraceSpan& s) { return s.name == name; });
@@ -3236,6 +3269,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "merge") {
       MergeAcrossManyContexts();
+      SpillAtGroupMerge();
       DistinctPrefixStreamClosedEarly();
       MergeInputsFreedBeforeOutput();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
