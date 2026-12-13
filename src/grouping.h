@@ -88,6 +88,7 @@ class NumericPartitions {
     explicit Partition(std::pmr::memory_resource* resource) : frames(resource) {}
     std::pmr::vector<Batch> frames;
     MutableBuffer storage;
+    std::byte* data = nullptr;
     size_t bytes = 0, rows = 0;
   };
   std::pmr::vector<Partition> partitions;
@@ -121,8 +122,19 @@ struct SumFilter;
 struct GroupDistinctSummary;
 struct GroupTopK {
   static constexpr size_t max_rows = 128;
-  size_t aggregate, rows;
-  bool descending, nulls_first;
+  struct CountFilter {
+    int64_t constant = 0;
+    uint32_t aggregate = UINT32_MAX;
+    bool swapped = false, inclusive = false;
+    explicit operator bool() const { return aggregate != UINT32_MAX; }
+    bool Accepts(int64_t count) const {
+      return count == constant ? inclusive : (count < constant) != swapped;
+    }
+  };
+  uint32_t column;
+  uint16_t rows;
+  bool descending, nulls_first, keep_ties = false;
+  CountFilter having{};
 };
 
 // Dense payloads are independent of SwissTable slot order.
@@ -367,6 +379,9 @@ class GroupState {
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;
   std::size_t decimal_count_ = 0;
+  // A secondary sort key can require every group at the primary cutoff.
+  // First find the cutoff, then compact in source order in bounded steps.
+  size_t top_cursor_ = 0, top_output_ = SIZE_MAX;
 };
 // Keep the downstream predicate in place. For sparse HAVING results the
 // group publisher can avoid constructing rows that the next stage discards.
@@ -382,6 +397,7 @@ struct SumFilter {
   std::optional<Batch> Reduce(const std::shared_ptr<QueryBudget>&, BudgetResource*,
                               const GroupState&, size_t begin, size_t count) const;
 };
+static_assert(sizeof(GroupTopK) <= sizeof(SumFilter));
 
 // Pool small interned strings and map nodes. An oversized key must not set
 // the arena's next chunk size when the map then allocates a small node.
