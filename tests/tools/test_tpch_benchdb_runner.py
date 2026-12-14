@@ -1,4 +1,4 @@
-"""Tests for the three-phase kenn-bench (`kind = "command"`) TPC-H driver."""
+"""Tests for the three-phase BenchDB TPC-H runner."""
 from __future__ import annotations
 
 import importlib.util
@@ -13,27 +13,27 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.tpch import kenn_bench
+from benchmarks.tpch import benchdb_runner
 
 
 def test_parse_scale_specs_and_cpu_list() -> None:
-    assert kenn_bench._parse_scale_specs("sf1:1,sf10:10,sf100:100") == [
+    assert benchdb_runner._parse_scale_specs("sf1:1,sf10:10,sf100:100") == [
         ("sf1", "1"),
         ("sf10", "10"),
         ("sf100", "100"),
     ]
-    assert kenn_bench._parse_scale_specs("sf1:0.01,sf10:0.01") == [
+    assert benchdb_runner._parse_scale_specs("sf1:0.01,sf10:0.01") == [
         ("sf1", "0.01"),
         ("sf10", "0.01"),
     ]
     with pytest.raises(ValueError, match="duplicate"):
-        kenn_bench._parse_scale_specs("sf1:1,sf1:10")
+        benchdb_runner._parse_scale_specs("sf1:1,sf1:10")
     with pytest.raises(ValueError, match="positive"):
-        kenn_bench._parse_scale_specs("sf1:0")
+        benchdb_runner._parse_scale_specs("sf1:0")
 
-    assert kenn_bench._parse_cpu_list("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
+    assert benchdb_runner._parse_cpu_list("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
     with pytest.raises(ValueError, match="invalid CPU range"):
-        kenn_bench._parse_cpu_list("4-2")
+        benchdb_runner._parse_cpu_list("4-2")
 
 
 def test_corpus_phase_generates_deterministic_parquet_and_goldens_and_verifies_digests(
@@ -41,32 +41,32 @@ def test_corpus_phase_generates_deterministic_parquet_and_goldens_and_verifies_d
 ) -> None:
     first = tmp_path / "corpus-1"
     second = tmp_path / "corpus-2"
-    kenn_bench.main(["corpus", "--output", str(first), "--scales", "sf1:0.01"])
-    kenn_bench.main(["corpus", "--output", str(second), "--scales", "sf1:0.01"])
+    benchdb_runner.main(["corpus", "--output", str(first), "--scales", "sf1:0.01"])
+    benchdb_runner.main(["corpus", "--output", str(second), "--scales", "sf1:0.01"])
 
     slot_dir = first / "sf1"
     d1 = json.loads((slot_dir / "dataset.json").read_text(encoding="utf-8"))
     d2 = json.loads((second / "sf1" / "dataset.json").read_text(encoding="utf-8"))
     assert d1["scale"] == "0.01"
-    assert set(d1["tables"]) == set(kenn_bench.TPCH_TABLES)
+    assert set(d1["tables"]) == set(benchdb_runner.TPCH_TABLES)
     assert len(d1["queries"]) == 22
     assert d1 == d2
 
-    kenn_bench._verify_scale_corpus(slot_dir, d1)
+    benchdb_runner._verify_scale_corpus(slot_dir, d1)
 
     # Altering a table file breaks SHA-256 verification before warmup.
     nation_path = slot_dir / "tables" / "nation.parquet"
     original_nation = nation_path.read_bytes()
     nation_path.write_bytes(original_nation + b"tampered")
     with pytest.raises(ValueError, match="table nation sha256 mismatch"):
-        kenn_bench._verify_scale_corpus(slot_dir, d1)
+        benchdb_runner._verify_scale_corpus(slot_dir, d1)
     nation_path.write_bytes(original_nation)
 
     # Altering a golden output file also breaks SHA-256 verification.
     q01_path = slot_dir / "golden" / "q01.parquet"
     q01_path.write_bytes(q01_path.read_bytes() + b"tampered")
     with pytest.raises(ValueError, match="golden Q01 sha256 mismatch"):
-        kenn_bench._verify_scale_corpus(slot_dir, d1)
+        benchdb_runner._verify_scale_corpus(slot_dir, d1)
 
 
 def test_import_staged_quixote_bypasses_editable_finder_and_cached_modules(
@@ -106,7 +106,7 @@ def test_import_staged_quixote_bypasses_editable_finder_and_cached_modules(
     monkeypatch.setattr(sys, "path", list(sys.path))
     sys.modules["quixote"] = stale
     try:
-        loaded = kenn_bench._import_staged_quixote(staged_python)
+        loaded = benchdb_runner._import_staged_quixote(staged_python)
         assert loaded.MARKER == "staged"
         assert Path(loaded.__file__).resolve().is_relative_to(staged_pkg.resolve())
         assert Path(sys.modules["quixote._native"].__file__).resolve().is_relative_to(
@@ -135,7 +135,7 @@ def test_audited_context_rejects_unverified_scans_and_from_arrow(tmp_path: Path)
         def scan_parquet(self, path, *, columns=None):
             return _FakeQuery(f"parquet -> {path}")
 
-    audited, resolve = kenn_bench._make_audited_context(None, _FakeSession(), {allowed_file.resolve()})
+    audited, resolve = benchdb_runner._make_audited_context(None, _FakeSession(), {allowed_file.resolve()})
     with pytest.raises(PermissionError, match="from_arrow"):
         audited.from_arrow(None)
     with pytest.raises(PermissionError, match="disallowed scan path"):
@@ -192,7 +192,7 @@ def test_execute_query_disables_spilling_and_rejects_transient_spill(tmp_path: P
     fake_pa = types.SimpleNamespace(table=lambda result: result)
 
     with pytest.raises(RuntimeError, match="total_spilled_bytes=4096"):
-        kenn_bench._execute_query(
+        benchdb_runner._execute_query(
             fake_qe,
             fake_pa,
             lambda session, tables_dir: session.scan_parquet(tables_dir / "lineitem.parquet"),
@@ -204,3 +204,63 @@ def test_execute_query_disables_spilling_and_rejects_transient_spill(tmp_path: P
             query_memory_limit="1 GiB",
         )
     assert runtime_kwargs == [{"cpu_threads": 1, "io_threads": 1, "memory_limit": "2 GiB"}]
+
+
+def test_runtime_prefix_discovers_symlinked_venv_and_honors_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_prefix = tmp_path / "base-python"
+    (base_prefix / "bin").mkdir(parents=True)
+    base_python = base_prefix / "bin" / "python3"
+    base_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    base_python.chmod(0o755)
+
+    venv_prefix = tmp_path / "runtime-venv"
+    (venv_prefix / "bin").mkdir(parents=True)
+    venv_python = venv_prefix / "bin" / "python3"
+    venv_python.symlink_to(base_python)
+    for tool in ("cmake", "ninja"):
+        tool_path = venv_prefix / "bin" / tool
+        tool_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        tool_path.chmod(0o755)
+    venv_ext = venv_prefix / "share" / "duckdb" / "extensions"
+    venv_ext.mkdir(parents=True)
+
+    env_override = tmp_path / "env-override"
+    (env_override / "bin").mkdir(parents=True)
+    (env_override / "bin" / "cmake").write_text("#!/bin/sh\n", encoding="utf-8")
+    (env_override / "bin" / "cmake").chmod(0o755)
+    env_ext = env_override / "share" / "duckdb" / "extensions"
+    env_ext.mkdir(parents=True)
+
+    explicit_override = tmp_path / "explicit-override"
+    (explicit_override / "bin").mkdir(parents=True)
+    (explicit_override / "bin" / "cmake").write_text("#!/bin/sh\n", encoding="utf-8")
+    (explicit_override / "bin" / "cmake").chmod(0o755)
+    explicit_ext = explicit_override / "share" / "duckdb" / "extensions"
+    explicit_ext.mkdir(parents=True)
+
+    scratch = tmp_path / "scratch"
+    monkeypatch.delenv("BENCHDB_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(sys, "prefix", str(venv_prefix))
+    monkeypatch.setattr(sys, "executable", str(venv_python))
+
+    # Auto-discovery picks the active symlinked virtualenv prefix, not the base interpreter.
+    assert benchdb_runner._runtime_prefix() == venv_prefix.resolve()
+    assert benchdb_runner._resolve_tool("cmake") == str((venv_prefix / "bin" / "cmake").resolve())
+    assert benchdb_runner._resolve_tool("ninja") == str((venv_prefix / "bin" / "ninja").resolve())
+    assert benchdb_runner._duckdb_extension_dir(scratch) == venv_ext.resolve()
+
+    # BENCHDB_RUNTIME_DIR overrides auto-discovery.
+    monkeypatch.setenv("BENCHDB_RUNTIME_DIR", str(env_override))
+    assert benchdb_runner._runtime_prefix() == env_override.resolve()
+    assert benchdb_runner._resolve_tool("cmake") == str((env_override / "bin" / "cmake").resolve())
+    assert benchdb_runner._duckdb_extension_dir(scratch) == env_ext.resolve()
+
+    # Explicit --runtime-dir overrides both BENCHDB_RUNTIME_DIR and auto-discovery.
+    assert benchdb_runner._runtime_prefix(explicit_override) == explicit_override.resolve()
+    assert benchdb_runner._resolve_tool("cmake", explicit_override) == str(
+        (explicit_override / "bin" / "cmake").resolve()
+    )
+    assert benchdb_runner._duckdb_extension_dir(scratch, explicit_override) == explicit_ext.resolve()
