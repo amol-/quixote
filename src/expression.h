@@ -317,6 +317,9 @@ struct ScanProjection {
   bool scalar_reduction = false;
   bool grouped_reduction = false;
   std::span<const std::shared_ptr<const BoundExpr>> predicates{};
+  // Physical columns whose output slots receive Int64 byte lengths. Filter
+  // slots continue to see the original column.
+  std::vector<size_t> byte_lengths;
 };
 // Predicates and values are remapped to their respective input column lists.
 ScanProjection PruneInput(BoundPlan& plan);
