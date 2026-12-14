@@ -27,8 +27,9 @@ files. ADBC connections do not support Vortex.
   A multi-file scan requires the same type for each selected column in every
   file; selecting all columns also requires every file to have the same column
   set. An empty column list counts rows from metadata without reading data.
-- Output keeps file order, and files are read in the given order. Directories
-  expand to their `.vortex` files sorted by name.
+- `scan_vortex` and `ScanVortex` read files in the given order. SQL
+  `read_vortex` and table registration also accept directories and expand
+  them to their `.vortex` files sorted by name.
 - Files must stay unchanged while a scan or a query derived from it exists.
   Queries share one Vortex session. When a path names a different file than
   before (device, inode, size, modification or change time), later plans use a
@@ -127,16 +128,66 @@ Vortex handles file I/O internally, so Quixote cannot report physical requests
 or bytes for those calls. `VortexWrite` reports how many batches and rows
 arrived and how many the writer accepted. Late materialization still uses `Fetch`.
 
+## Compare SQL speed on Parquet and Vortex
+
+Start with a clean checkout and a [build with both readers](development.md#optional-vortex-scan-and-writer).
+Use the same installed Quixote package for both formats. The TPC-H runner
+also needs the matching CMake build directory for its SIMD check. Pass
+`--build-dir` if the runner cannot find it under `build/wheel` or `build/dev`.
+
+Generate the [benchmark datasets](user/benchmarks.md#run-it-yourself) once.
+Skip the first two commands if you already have them. The converter uses
+the upstream Vortex 0.93.0 writer in an isolated environment. It preserves
+the rows and file boundaries, records hashes and writes to a new `vortex/`
+directory beside each dataset's `tables/` directory.
+
+```sh
+uv run --no-project benchmarks/tpch/generate.py build/tpch-data/sf100 --scale 100 --threads 16
+uv run --no-project benchmarks/clickbench/prepare.py build/clickbench-data/partitioned --download --threads 16
+uv run --no-project benchmarks/prepare_vortex.py --data-dir build/tpch-data/sf100
+uv run --no-project benchmarks/prepare_vortex.py --data-dir build/clickbench-data/partitioned
+```
+
+On Linux with `numactl`, run each suite on the same 16 physical cores.
+The suites check the file hashes before timing and reject a changed
+dataset when resuming. Each query gets one checked warmup and three
+timed runs. The timer starts after table registration and covers SQL
+planning through Arrow export. Both readers get the same 64 GiB query
+budget because TPC-H Q18 on Vortex exceeded the default 8 GiB at SF 100.
+
+```sh
+uv run --no-sync python benchmarks/tpch/suite.py \
+  --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/formats \
+  --engines quixote-sql,quixote-sql-vortex --threads 16 --runs 3 \
+  --memory-limit "96 GiB" --query-memory-limit "64 GiB" \
+  --io-threads 8 --pin physical --numa-node 0 --max-background-cpus 0.1
+uv run --no-sync python benchmarks/clickbench/suite.py \
+  --data-dir build/clickbench-data/partitioned --out-dir build/clickbench-results/formats \
+  --engines quixote-sql-vortex,quixote-sql --threads 16 --runs 3 \
+  --memory-limit "96 GiB" --query-memory-limit "64 GiB" \
+  --io-threads 8 --pin physical --numa-node 0 --max-background-cpus 0.1
+```
+
+To redraw the published chart, use a checkout of the `benchmark-data`
+branch at `build/benchmark-data`. The renderer checks the report hashes,
+query results, CPU placement and background CPU use.
+
+```sh
+uv run --no-sync python scripts/render_benchmark_charts.py --format-comparison \
+  build/benchmark-data/tpch/sf100-scaling/2026-12-14-d016077-formats \
+  build/benchmark-data/clickbench/epyc-7763/2026-12-14-d016077-formats
+```
+
 ## Known gaps
 
 - Vortex 0.93 never fully frees a session that has run a scan (about 90 KB).
   The shared session avoids this per query; each file replacement that forces a
   new session still retains one. Not yet reported upstream.
-- Memory Vortex allocates internally (decode scratch, read-ahead) is not charged
-  to the query budget. Only the copied batches are. Converting string views and
-  dictionaries also allocates before that copy; it is capped at the budget's
-  remaining bytes but not charged. A pushed filter's columns are decoded inside
-  Vortex, one range at a time per context, and are not charged either.
+- Quixote charges copied batches and the Vortex buffers it holds to the
+  query budget. Vortex's internal allocations for decoding, reading ahead
+  and evaluating pushed filters fall outside that budget. Quixote caps
+  temporary storage for converting string views and dictionaries at the
+  budget's remaining bytes but does not charge it to the budget.
 - Nested columns with string or binary values (see Contracts).
 - Vortex performs its own file reads, so they bypass Quixote's I/O scheduling.
   A CPU thread waits while Vortex reads, so cold storage can leave it idle.
