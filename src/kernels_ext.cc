@@ -254,7 +254,21 @@ void UpdateStringExtremum(const BoundExpr& e, std::string_view candidate, Accumu
 void AddDouble(Accumulator& a, double value) {
   a.sum = std::bit_cast<uint64_t>(std::bit_cast<double>(a.sum) + value);
 }
+Int128 AverageTotal(const Accumulator& a, const AggregateStorage& storage, const Type& input) {
+  if (a.count > kInlineAverageRows) return storage.numbers[a.sum].total;
+  return input.is_unsigned_integer() ? Int128{a.sum} : Int128{std::bit_cast<int64_t>(a.sum)};
+}
 }  // namespace
+
+void AddLargeAverage(Accumulator& a, AggregateStorage& storage, const Type& input, Int128 sum, uint64_t count) {
+  if (count > UINT64_MAX - a.count) throw EngineError(ErrorCode::Invalid, "average row count overflow");
+  if (a.count <= kInlineAverageRows) {
+    a.sum = storage.Keep({.total = AverageTotal(a, storage, input)});
+  }
+  storage.numbers[a.sum].total += sum;
+  a.count += count;
+}
+
 size_t KeptStrings::Keep(std::pmr::vector<std::pmr::string>& strings, std::string_view text, const void* column) {
   // At least twice as many slots as kinds keeps a lookup to a probe or two,
   // and the largest table, of 128 KiB, fits the second-level cache.
@@ -403,10 +417,9 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
     if (IsVariance(e.op)) {
       const auto x = Number(value, e.left->type);
       if (!a.count) {
-        a.sum = aggregate_storage.moments.size();
-        aggregate_storage.moments.push_back({x, 0.});
+        a.sum = aggregate_storage.Keep({.moments = {x, 0.}});
       } else {
-        auto& m = aggregate_storage.moments[a.sum];
+        auto& m = aggregate_storage.numbers[a.sum].moments;
         const auto delta = x - m.mean;
         m.mean += delta / (a.count + 1);
         m.m2 += delta * (x - m.mean);
@@ -418,6 +431,8 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
       if (!a.count || Extreme(e, value, Stored(e, a, wide))) Store(e, value, a, wide);
     } else if (e.left->type.is_floating())
       AddDouble(a, Number(value, e.left->type));
+    else if (!wide)
+      return AddNarrowAverage(a, aggregate_storage, e.left->type, value, 1);
     else
       wide->Add(value);
   }
@@ -429,12 +444,11 @@ void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, Aggrega
   if (e.type.has_byte_offsets() || e.type.is_nested()) {
     UpdateStringExtremum(e, source.strings[b.sum], a, aggregate_storage, kept);
   } else if (IsVariance(e.op)) {
-    const auto& from = source.moments[b.sum];
+    const auto& from = source.numbers[b.sum].moments;
     if (!a.count) {
-      a.sum = aggregate_storage.moments.size();
-      aggregate_storage.moments.push_back(from);
+      a.sum = aggregate_storage.Keep({.moments = from});
     } else {
-      auto& m = aggregate_storage.moments[a.sum];
+      auto& m = aggregate_storage.numbers[a.sum].moments;
       m = MergeMoments(m, a.count, from, b.count);
     }
   } else if (e.op == Op::AnyValue) {
@@ -444,15 +458,17 @@ void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, Aggrega
     if (!a.count || Extreme(e, value, Stored(e, a, wide))) Store(e, value, a, wide);
   } else if (e.left->type.is_floating())
     AddDouble(a, std::bit_cast<double>(b.sum));
+  else if (!wide)
+    return AddNarrowAverage(a, aggregate_storage, e.left->type, AverageTotal(b, source, e.left->type), b.count);
   else
     wide->Merge(*other);
   a.count += b.count;
 }
 Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum* wide,
-                      std::span<const Moments> moments) {
+                      const AggregateStorage* storage) {
   if (!AggregateValid(e.op, a)) return 0;
   if (IsVariance(e.op)) {
-    const auto m2 = moments[a.sum].m2;
+    const auto m2 = storage->numbers[a.sum].moments.m2;
     const bool sample = e.op == Op::VarSamp || e.op == Op::StddevSamp;
     double variance = m2 / (a.count - sample);
     if (e.op == Op::StddevSamp || e.op == Op::StddevPop) {
@@ -463,7 +479,9 @@ Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum
   }
   if (e.op != Op::Avg) return Stored(e, a, wide);
   double sum = std::bit_cast<double>(a.sum);
-  if (!e.left->type.is_floating()) {
+  if (!e.left->type.is_floating() && !wide) {
+    sum = static_cast<double>(AverageTotal(a, *storage, e.left->type));
+  } else if (!e.left->type.is_floating()) {
     const bool negative = (wide->high >> 127) != 0;
     UInt128 lo = wide->low, hi = wide->high;
     if (negative) {
