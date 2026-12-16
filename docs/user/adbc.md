@@ -1,9 +1,10 @@
 # ADBC
 
-Quixote ships an [ADBC](https://arrow.apache.org/adbc/) 1.1 driver, so tools that
-speak Arrow Database Connectivity can run [SQL](sql.md) on Quixote and receive Arrow
-results. The driver is a standalone library inside the Python package; it does not
-load Python, Arrow C++ or Parquet libraries.
+Quixote ships an [ADBC](https://arrow.apache.org/adbc/) 1.1 driver, so programs and
+tools in many languages can run [SQL](sql.md) on Quixote and receive Arrow results.
+Install it from the ADBC driver registry with `dbc install quixote`, or use the copy
+that comes with the Python package. The driver is a standalone library; it does not load
+Python, Arrow C++ or Parquet libraries.
 
 ## Python
 
@@ -36,12 +37,6 @@ load Python, Arrow C++ or Parquet libraries.
     --8<-- "examples/adbc_dbc.py"
     ```
 
-    Once installed with `dbc`, any ADBC driver manager can load `quixote`
-    without the Python wheel. See
-    [ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts) for
-    examples in 9+ other languages (C++, C#, Go, Java, JavaScript/TypeScript,
-    Kotlin, R, Ruby, Rust, and Scala).
-
 `quixote.adbc.connect()` opens a DB-API connection to a new in-memory database.
 `quixote.adbc.driver_path()` returns the driver library for other driver managers;
 its entry point is `AdbcDriverInit`.
@@ -53,25 +48,41 @@ limits on Linux): available CPU cores for `quixote.cpu_threads`,
 Pass overrides with `connect(db_kwargs={...})` as strings, and read the resolved
 values back with `AdbcDatabaseGetOption` or `AdbcDatabaseGetOptionInt`.
 
+## Other languages
+
+Install the driver with [dbc](https://docs.columnar.tech/dbc/):
+
+```sh
+dbc install quixote
+```
+
+The ADBC driver manager for your language can then load it by the name
+`quixote`, without Python.
+[ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts/tree/by-database/quixote)
+has short examples for C++, C#, Go, Java, JavaScript, Kotlin, R, Ruby, Rust and
+Scala.
+
 ## Other ADBC tools
 
 Tools such as [databow](https://github.com/columnar-tech/databow) find drivers by
-name through a driver manifest. Write one for this installation, then refer to
-the driver as `quixote` or with a `quixote://` URI:
+name through a driver manifest, which `dbc install quixote` writes. Refer to the
+driver as `quixote` or with a `quixote://` URI:
 
 ```sh
-python -m quixote.adbc install
 databow --driver quixote --query "SELECT count(*) FROM read_parquet('data.parquet')"
 databow --uri quixote://
 ```
 
-`install` writes `quixote.toml` to your user ADBC driver directory
-(`~/.config/adbc/drivers` on Linux, `~/Library/Application Support/ADBC/Drivers`
-on macOS, and `%LOCALAPPDATA%\ADBC\Drivers` on Windows). Pass `--dir` to choose
-another directory listed in `ADBC_DRIVER_PATH`. The manifest points at this
-Python environment, so run it again after moving or recreating the environment.
-`python -m quixote.adbc path` prints the driver library, which any tool can
-also load directly.
+If you installed the Python package rather than using dbc, run
+`python -m quixote.adbc install` so these tools can find the driver that comes
+with it. It writes `quixote.toml` to your user ADBC
+driver directory (`~/.config/adbc/drivers` on Linux,
+`~/Library/Application Support/ADBC/Drivers` on macOS, and
+`%LOCALAPPDATA%\ADBC\Drivers` on Windows), replacing the manifest that `dbc`
+writes there. Pass `--dir` to choose another directory listed in
+`ADBC_DRIVER_PATH`. The manifest points at this Python environment, so run it
+again after moving or recreating the environment. `python -m quixote.adbc path`
+prints the driver library, which any tool can also load directly.
 
 Each connection starts with an empty in-memory database. Query files,
 directories or globs directly with `FROM 'data/*.parquet'` or
@@ -108,6 +119,11 @@ tables with `CREATE TABLE ... AS`. A statement that returns no rows reports a
 
 ## C and C++
 
-Link `Quixote::adbc` and pass `QuixoteAdbcDriverInit` to a driver manager, or
-load `libquixote_adbc` from the SDK's library directory. Include
-`<quixote/adbc.h>`; it includes the standard `<arrow-adbc/adbc.h>`.
+C and C++ programs can load the driver from `dbc install quixote` by name, like
+[other languages](#other-languages). To build the driver into your program
+instead of loading a shared library at run time, link the static
+`Quixote::adbc` target from the [C++ SDK](installation.md#c20-sdk) and pass
+`QuixoteAdbcDriverInit` to the driver manager with
+`AdbcDriverManagerDatabaseSetInitFunc`. Include `<quixote/adbc.h>`; it includes
+the standard `<arrow-adbc/adbc.h>`. The SDK also installs the shared library
+`libquixote_adbc` in its library directory, which you can load by path.

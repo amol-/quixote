@@ -166,7 +166,7 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
 
         Once installed with [dbc](https://docs.columnar.tech/dbc/), any ADBC
         driver manager can load `quixote` directly. See
-        [ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts)
+        [ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts/tree/by-database/quixote)
         to use it in 9+ other languages (C++, C#, Go, Java, JavaScript/TypeScript,
         Kotlin, R, Ruby, Rust, and Scala).
 
@@ -235,7 +235,8 @@ optional Vortex component to use local files in Python, SQL or C++.
 
 **Plans SQL and speaks ADBC.** Write PostgreSQL-style queries, views, tables,
 and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect from
-external tools through the bundled [ADBC 1.1 driver](adbc.md). The
+other languages and tools through the [ADBC 1.1 driver](adbc.md), which installs
+with `dbc install quixote`. The
 [SQL optimizer](sql.md#query-optimizer) reorders joins from Parquet metadata,
 prunes columns top-down, scopes correlated subqueries, and pushes `BETWEEN` and
 `OR` predicates into Parquet scans.
