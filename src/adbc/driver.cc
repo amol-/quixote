@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// ADBC 1.1 driver over Session::Sql/Execute. Every entry point is noexcept at
+// ADBC 1.1 driver over Quixote queries. Every entry point is noexcept at
 // the C boundary and converts exceptions to ADBC status codes.
 #include "adbc/internal.h"
 
@@ -18,8 +18,10 @@
 #include "quixote/adbc.h"
 #include "quixote/interchange.h"
 #include "quixote/sql.h"
+#include "quixote/substrait.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
+#include "substrait/plan.pb.h"
 #include "utf8.h"
 
 #ifdef QUIXOTE_ADBC_PARQUET
@@ -267,6 +269,7 @@ struct BoundData {
 struct StatementState {
   ConnectionState* connection = nullptr;
   std::optional<std::string> sql;
+  std::unique_ptr<::substrait::Plan> substrait_plan;
   std::optional<std::vector<sql::StatementAst>> prepared;
   std::unique_ptr<BoundData> bound;
   std::optional<std::string> target_table, target_catalog, target_schema;
@@ -1026,6 +1029,21 @@ Query UnionAllInOrder(const std::vector<Query>& parts, size_t begin, size_t end)
   return UnionAllInOrder(parts, begin, middle).UnionAll(UnionAllInOrder(parts, middle, end));
 }
 
+Query PlanSubstrait(const StatementState& st) {
+  if (st.bound) Fail(ADBC_STATUS_NOT_IMPLEMENTED, "Substrait parameter binding is not supported");
+  auto& session = *st.connection->session;
+  const auto snapshot = detail::CatalogAccess::Get(session)->Snapshot();
+  return ImportSubstrait(*st.substrait_plan, [&](std::string_view name) {
+    auto object = snapshot.FindTemp(name);
+    if (!object) object = snapshot.FindMain(snapshot.main_catalog->default_schema(), name);
+    if (!object) Fail(ADBC_STATUS_NOT_FOUND, "Substrait table not found: " + std::string(name));
+    if (const auto* table = std::get_if<detail::TableCatalogEntry>(&object->payload)) {
+      return session.FromTable(table->table);
+    }
+    Fail(ADBC_STATUS_NOT_IMPLEMENTED, "Substrait reads require a materialized catalog table");
+  });
+}
+
 void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affected) {
   st.InvalidateActive();
   if (rows_affected) *rows_affected = -1;
@@ -1034,6 +1052,21 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     Operation operation(st, st.binding);
     const auto rows = Ingest(st, operation);
     if (rows_affected) *rows_affected = rows;
+    return;
+  }
+  if (st.substrait_plan) {
+    Operation operation(st, st.executing);
+    const auto query = PlanSubstrait(st);
+    if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+    auto execution = StartStream(query, *st.connection);
+    st.SetActive(execution);
+    if (operation.Cancelled()) {
+      st.InvalidateActive();
+      execution->CloseStream();
+      Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+    }
+    if (out) ExportExecution(execution, out);
+    else Drain(*execution);
     return;
   }
   auto& session = *st.connection->session;
@@ -1161,6 +1194,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
 }
 
 Schema ExecuteSchema(StatementState& st) {
+  if (st.substrait_plan) return PlanSubstrait(st).schema();
   const auto& statements = Parsed(st);
   const auto& stmt = statements.back();
   if (std::holds_alternative<sql::ExplainAst>(stmt.body)) return Schema{{{"plan", Type::Utf8, false, {}}}, {}};
@@ -1499,6 +1533,7 @@ AdbcStatusCode QxStatementSetSqlQuery(AdbcStatement* statement, const char* quer
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
     st->sql = std::string(Required(query, "query"));
+    st->substrait_plan.reset();
     st->prepared.reset();
     st->target_table.reset();
     st->bound.reset();  // bindings belong to the previous query
@@ -1511,6 +1546,10 @@ AdbcStatusCode QxStatementPrepare(AdbcStatement* statement, AdbcError* error) {
     std::lock_guard lock(st->connection->mutex);
     st->InvalidateActive();
     if (st->target_table) return;
+    if (st->substrait_plan) {
+      (void)PlanSubstrait(*st);
+      return;
+    }
     st->prepared.reset();
     (void)Parsed(*st);
   });
@@ -1540,9 +1579,13 @@ AdbcStatusCode QxStatementGetParameterSchema(AdbcStatement* statement, ArrowSche
     auto* st = LiveStatement(statement);
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
     std::lock_guard lock(st->connection->mutex);
-    const auto& statements = Parsed(*st);
-    const auto& stmt = statements.back();
-    auto types = sql::InferParameterTypes(*st->connection->session, stmt);
+    std::vector<std::optional<Type>> types;
+    if (st->substrait_plan) {
+      (void)PlanSubstrait(*st);
+    } else {
+      const auto& statements = Parsed(*st);
+      types = sql::InferParameterTypes(*st->connection->session, statements.back());
+    }
     ArrowSchemaInit(schema);
     if (ArrowSchemaSetTypeStruct(schema, static_cast<int64_t>(types.size())) != NANOARROW_OK) {
       schema->release(schema);
@@ -1688,6 +1731,7 @@ AdbcStatusCode QxStatementSetOption(AdbcStatement* statement, const char* key, c
     if (k == ADBC_INGEST_OPTION_TARGET_TABLE) {
       st->target_table = std::string(Required(value, "target table"));
       st->sql.reset();
+      st->substrait_plan.reset();
       st->prepared.reset();
     } else if (k == ADBC_INGEST_OPTION_TARGET_CATALOG) {
       st->target_catalog = OptionalString(value);
@@ -1717,9 +1761,23 @@ AdbcStatusCode QxStatementExecutePartitions(AdbcStatement*, ArrowSchema*, AdbcPa
   return ADBC_STATUS_NOT_IMPLEMENTED;
 }
 
-AdbcStatusCode QxStatementSetSubstraitPlan(AdbcStatement*, const uint8_t*, size_t, AdbcError* error) {
-  SetError(error, ADBC_STATUS_NOT_IMPLEMENTED, "Substrait plans are not supported");
-  return ADBC_STATUS_NOT_IMPLEMENTED;
+AdbcStatusCode QxStatementSetSubstraitPlan(AdbcStatement* statement, const uint8_t* bytes, size_t length,
+                                            AdbcError* error) {
+  return Guard(error, [&] {
+    auto* st = LiveStatement(statement);
+    if (!bytes || length == 0 || length > (1U << 20)) {
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, "expected a Substrait plan of 1 byte to 1 MiB");
+    }
+    auto plan = std::make_unique<::substrait::Plan>();
+    if (!plan->ParseFromArray(bytes, static_cast<int>(length))) {
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, "malformed Substrait plan");
+    }
+    st->substrait_plan = std::move(plan);
+    st->sql.reset();
+    st->prepared.reset();
+    st->target_table.reset();
+    st->bound.reset();
+  });
 }
 
 AdbcStatusCode QxStatementCancel(AdbcStatement* statement, AdbcError* error) {

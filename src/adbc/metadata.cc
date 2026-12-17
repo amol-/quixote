@@ -112,7 +112,9 @@ std::vector<InfoValue> SupportedInfo() {
       {ADBC_INFO_VENDOR_NAME, kString, "Quixote"},
       {ADBC_INFO_VENDOR_VERSION, kString, QUIXOTE_ADBC_VERSION},
       {ADBC_INFO_VENDOR_SQL, kBool, {}, 0, true},
-      {ADBC_INFO_VENDOR_SUBSTRAIT, kBool, {}, 0, false},
+      {ADBC_INFO_VENDOR_SUBSTRAIT, kBool, {}, 0, true},
+      {ADBC_INFO_VENDOR_SUBSTRAIT_MIN_VERSION, kString, "0.85.0"},
+      {ADBC_INFO_VENDOR_SUBSTRAIT_MAX_VERSION, kString, "0.85.0"},
       {ADBC_INFO_DRIVER_NAME, kString, "ADBC Quixote Driver"},
       {ADBC_INFO_DRIVER_VERSION, kString, QUIXOTE_ADBC_VERSION},
       // The Arrow implementation the driver builds its results with.

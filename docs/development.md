@@ -69,7 +69,10 @@ QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
 
 The lock includes build dependencies and optional Arrow/Polars test consumers.
 The package itself has no Python runtime dependencies. Native configuration uses
-the venv's Python and installed nanobind; it never downloads dependencies.
+the venv's Python and installed nanobind. The default ADBC build also fetches
+pinned Substrait schemas, Protobuf and Abseil sources on first configuration;
+CMake's `FETCHCONTENT_SOURCE_DIR_*` variables can point at local copies. Build
+with `QUIXOTE_BUILD_ADBC=OFF` to omit the driver and its Substrait dependencies.
 
 The `dev` preset builds PIC static `Quixote::core`, `Quixote::thread_pool`,
 `Quixote::interchange` and the Python extension.

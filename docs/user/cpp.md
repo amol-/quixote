@@ -68,6 +68,17 @@ the query uses them.
   `Stream()` for a move-only cursor; both accept `ExecutionOptions` with
   `memory_limit` and `max_contexts`.
 
+## Import a Substrait plan
+
+Request the `substrait` SDK component and link `Quixote::substrait`. Include
+`<quixote/substrait.h>` and `<substrait/plan.pb.h>`. Pass a `substrait::Plan`
+to `quixote::ImportSubstrait` with a callback that returns a Quixote `Query`
+for the named input table. Import resolves the name but does not execute the
+query. Collect or stream the returned `Query` as usual.
+
+The component is built with the ADBC driver and accepts the same
+[plan subset](adbc.md#substrait-plans).
+
 ## Profile and memory stats
 
 Capture a query profile with `auto profile = query.Collect({.profile = true}).profile();`.

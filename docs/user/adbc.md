@@ -115,7 +115,19 @@ tables with `CREATE TABLE ... AS`. A statement that returns no rows reports a
   dictionary columns (ingested or bound) are stored as strings, binary, float32
   and the dictionary's value type. Those layouts are not supported inside a
   struct or list, and dictionaries of nested values are not supported.
-- Partitioned results, Substrait plans and statistics are not supported.
+- Partitioned results and statistics are not supported.
+
+## Substrait plans
+
+Pass serialized Substrait 0.85.0 plan bytes to `AdbcStatementSetSubstraitPlan`
+where you would otherwise call `AdbcStatementSetSqlQuery`. Prepare and execute
+through the same statement API. The driver resolves one-part table names on
+that connection, checking temporary tables before the default schema.
+
+The supported slice is a read of a materialized table with matching Int64
+columns and, optionally, one `column > int64 literal` filter. Root names must
+match the table schema. Parameters, SQL views, files and other relations are
+not supported. Plans are limited to 1 MiB.
 
 ## C and C++
 
