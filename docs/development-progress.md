@@ -1972,6 +1972,12 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   suite against candidate wheels on Linux, macOS and Windows. Parquet does not
   yet read or write non-microsecond timestamps, zones other than UTC or
   time-of-day types.
+- Native Substrait slice: one importer lowers an explicit C++ `substrait::Plan`
+  or an ADBC binary plan to a lazy `Query`. Version 0.85.0 supports an Int64
+  named-table read with an optional greater-than filter. On Linux x86-64, all
+  four focused CTest suites and a relocated SDK consumer passed. The installed
+  ADBC driver loads without a shared Protobuf, Arrow or Python library. Wheels
+  and non-Linux builds were not qualified locally.
 
 ## Vortex scan and writer
 
